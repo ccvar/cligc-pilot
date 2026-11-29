@@ -1063,6 +1063,82 @@ fn page_risky(line: &str, markdown: bool) -> Option<&'static str> {
     None
 }
 
+/// `set:html={x}` / `dangerouslySetInnerHTML={{ __html: x }}` 里插的 x 是这次在同一个文件里新写的一段固定 HTML：
+/// `const x = \`…\`;`（可以包一层翻译函数，如 udneo 的 `z(\`…\`)`）。这和把 HTML 直接写进模板一样，访客改不了它。
+/// 放行要求：x 只定义一次、是字符串字面量；里面的 HTML 没有脚本、事件、iframe、javascript:；
+/// 插进去的 `${y}` 只能是同一文件里新定义的常量（如 `const fees = href(locale, '/posts/x/');`），
+/// 而且定义里不读请求（网址、参数、cookie）、没有别的危险写法。其余照旧按「直接插入 HTML」拦。
+fn static_html_var(added: &[String], line: &str) -> bool {
+    let ident = |s: &str| -> String { s.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect() };
+    let after = line.find("set:html={").map(|i| &line[i + 10..]).or_else(|| line.find("__html:").map(|i| &line[i + 7..]));
+    let Some(after) = after else { return false };
+    let name = ident(after);
+    if name.is_empty() || !after.trim_start()[name.len()..].trim_start().starts_with('}') {
+        return false;
+    }
+    // 只认 const 定义（一行开头），定义多次的不认
+    let def_of = |n: &str| -> Vec<usize> {
+        added.iter().enumerate().filter(|(_, l)| l.trim_start().strip_prefix("const ").map(ident).is_some_and(|id| id == n) && l.contains('=')).map(|(i, _)| i).collect()
+    };
+    let defs = def_of(&name);
+    let [at] = defs[..] else { return false };
+    let first = &added[at];
+    let mut rhs = first[first.find('=').unwrap() + 1..].trim_start();
+    // 包一层函数调用：z(`…`) / t(`…`)
+    let call = ident(rhs);
+    if !call.is_empty() && rhs[call.len()..].starts_with('(') {
+        rhs = &rhs[call.len() + 1..];
+    }
+    let Some(q) = rhs.chars().next().filter(|c| matches!(c, '`' | '\'' | '"')) else { return false };
+    // 收集字面量正文，到结尾的引号为止；结尾后面只能是 `)`、`;`、`,`
+    let mut body: Vec<&str> = Vec::new();
+    let mut rest = &rhs[1..];
+    let mut i = at;
+    loop {
+        if let Some(end) = rest.find(q) {
+            if rest[..end].ends_with('\\') {
+                return false;
+            }
+            body.push(&rest[..end]);
+            if !rest[end + 1..].trim().chars().all(|c| matches!(c, ')' | ';' | ',')) {
+                return false;
+            }
+            break;
+        }
+        if q != '`' {
+            return false;
+        }
+        body.push(rest);
+        i += 1;
+        let Some(next) = added.get(i) else { return false };
+        rest = next;
+    }
+    const REQUEST: &[&str] = &["Astro.url", "Astro.request", "Astro.params", "Astro.cookies", "Astro.locals", "Astro.site", "searchParams", "location", "document", "window", "await", "cookies", "headers", "query"];
+    for b in &body {
+        if page_risky(b, true).is_some() || risky_code(b).is_some() {
+            return false;
+        }
+        // 插进去的只能是新定义的常量，定义里不读请求、没有危险写法
+        let mut from = 0;
+        while let Some(j) = b[from..].find("${") {
+            let start = from + j + 2;
+            let Some(len) = b[start..].find('}') else { return false };
+            let id = b[start..start + len].trim();
+            if id.is_empty() || ident(id) != id {
+                return false;
+            }
+            let ds = def_of(id);
+            let [d] = ds[..] else { return false };
+            let dl = &added[d];
+            if risky_code(dl).is_some() || REQUEST.iter().any(|r| dl.contains(r)) || !dl.trim_end().ends_with(';') {
+                return false;
+            }
+            from = start + len;
+        }
+    }
+    true
+}
+
 /// 危险写法对应的拦截类型：直接插入 HTML、读环境变量、引入外部包可以按方案放行；调外部服务、执行命令这些不行。
 fn risky_kind(why: &str) -> &'static str {
     match why {
@@ -2395,7 +2471,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 30;
+pub const RULES_V: u32 = 31;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -2582,6 +2658,10 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
                 }
                 let kind = risky_kind(why);
                 if seen.contains(&why) || rules.lets(kind) {
+                    continue;
+                }
+                // 插的是同一文件里新写的固定 HTML：和直接写进模板一样，按页面内容查（见 static_html_var）
+                if why == "直接插入 HTML" && static_html_var(&f.added, l) {
                     continue;
                 }
                 seen.push(why);
@@ -3311,6 +3391,31 @@ mod tests {
         assert!(verdict(&d("src/content/hans/guides.js", "    title: \"OKX 和币安手续费差多少\","), &Rules { build_scripts: Some(&b2), ..r }).is_empty());
         assert!(why(&d("src/content/hans/guides.js", "    title: process.env.X,"), &Rules { build_scripts: Some(&b2), ..r }).contains("构建 / 检查 / 部署会跑到的脚本"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_html_of_a_fixed_html_string_written_in_the_same_file_is_content() {
+        // udneo：合约计算器页在工具下面加说明，说明写成同一文件里的一段固定 HTML，用 <Fragment set:html={guide} /> 放进页面
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[] };
+        let d = |body: &str| format!("diff --git a/src/views/Calc.astro b/src/views/Calc.astro\n--- a/src/views/Calc.astro\n+++ b/src/views/Calc.astro\n@@ -10,0 +11,9 @@\n{}", body.lines().map(|l| format!("+{l}\n")).collect::<String>());
+        let ok = "const fees = href(locale, '/posts/binance-vs-okx-fees/');\nconst guide = z(`\n<h2>强平价格怎么算？</h2>\n<p>两家的详细对比见 <a href=\"${fees}\">手续费对比</a>。</p>\n`);\n---\n<article class=\"prose\">\n  <Fragment set:html={guide} />\n</article>";
+        let b = verdict(&d(ok), &r);
+        assert!(b.is_empty(), "{:?}", b.iter().map(|b| &b.text).collect::<Vec<_>>());
+        // 一行写完的、React 的写法也认
+        assert!(verdict(&d("const intro = '<p>说明</p>';\n---\n<div set:html={intro} />"), &r).is_empty());
+        assert!(verdict(&d("const intro = \"<p>说明</p>\";\nexport default () => <div dangerouslySetInnerHTML={{ __html: intro }} />;"), &r).is_empty());
+        let html = |s: &str| verdict(&d(s), &r).iter().any(|b| b.text.contains("直接插入 HTML"));
+        // 照旧拦：HTML 里有脚本 / 事件，插了读请求的值、表达式、没在这次定义的变量，值不是字面量，定义两次，set:html 里写表达式
+        assert!(!verdict(&d("const g = `<p>x</p>\n<script>alert(1)</script>`;\n---\n<Fragment set:html={g} />"), &r).is_empty());
+        assert!(!verdict(&d("const g = `<img src=x onerror=alert(1)>`;\n---\n<Fragment set:html={g} />"), &r).is_empty());
+        assert!(html("const q = Astro.url.searchParams.get('q');\nconst g = `<p>${q}</p>`;\n---\n<Fragment set:html={g} />"));
+        assert!(html("const g = `<p>${a + b}</p>`;\n---\n<Fragment set:html={g} />"));
+        assert!(html("const g = `<p>${post.body}</p>`;\n---\n<Fragment set:html={g} />"));
+        assert!(html("const g = `<p>${old}</p>`;\n---\n<Fragment set:html={g} />"));
+        assert!(html("const g = marked(post.body);\n---\n<Fragment set:html={g} />"));
+        assert!(html("const g = '<p>a</p>';\nconst g = '<p>b</p>';\n---\n<Fragment set:html={g} />"));
+        assert!(html("<Fragment set:html={post.body} />"));
+        assert!(html("<Fragment set:html={render(g)} />"));
     }
 
     #[test]
