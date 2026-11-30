@@ -157,6 +157,37 @@ async fn base_failure(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, ba
     r.err().map(|e| e.lines().next().unwrap_or("").to_string())
 }
 
+/// 合并前空跑发布脚本（见 site_deploy::deploy_preflight）。没过时再拿改动前的代码空跑一次：
+/// 改动前能过，或者改动前卡在别的地方（excxh 改动前卡在没提交的数据文件，改动后提前卡在翻译检查）→ 这次改动的问题；
+/// 两边卡在同一个地方（缺环境、要读没提交的配置、断网跑不动）→ 这个站空跑只能走到这，照常往下走
+async fn preflight(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, wt: &Path, base_sha: &str, item_id: &str) -> Result<(), String> {
+    let Err(e) = crate::site_deploy::deploy_preflight(site, wt, job).await else { return Ok(()) };
+    if job.canceled() {
+        return Err(e);
+    }
+    let dir = crate::sites::build_root(site_dir).join("work").join(format!("{item_id}-base"));
+    crate::site_git::remove_worktree(&cb.main, &dir).await;
+    if crate::site_git::worktree_at(&cb.main, &dir, base_sha, None).await.is_err() {
+        return Err(e);
+    }
+    crate::site_git::share_node_modules(&cb.main, &dir);
+    job.line("用改动前的代码再空跑一次，看是这次改动的问题还是这个站没法空跑");
+    let base = crate::site_deploy::deploy_preflight(site, &dir, job).await;
+    crate::site_git::remove_worktree(&cb.main, &dir).await;
+    match base {
+        Ok(()) => Err(e),
+        // 卡在同一个地方：这个站空跑只能走到这（数据没提交进仓库、要读服务器上的配置、断网就跑不动），不算这次改动的问题
+        Err(b) if crate::site_deploy::same_failure(&b, &e) => {
+            job.line("改动前的代码空跑也卡在同一个地方：这个站的发布脚本空跑只能走到这，不算这次改动的问题，照常往下走");
+            Ok(())
+        }
+        Err(_) => {
+            job.line("改动前的代码空跑卡在别的地方，改动后提前失败了：是这次改动引起的");
+            Err(e)
+        }
+    }
+}
+
 fn save_state(site_dir: &Path, s: &OpsState) {
     if let Ok(raw) = serde_json::to_vec_pretty(s) {
         let tmp = state_path(site_dir).with_extension("json.tmp");
@@ -2473,6 +2504,14 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         }
     }
     let built = crate::site_deploy::build_and_check(site, &wt, None, job).await;
+    // 自带发布脚本的 VPS 站：脚本上传前自己还有检查（excxh 的翻译结构检查），合并前空跑一遍，没过按检查没过处理（交回 AI 修）
+    let built = match built {
+        Ok(b) if crate::site_deploy::can_preflight(site) && !job.canceled() => match preflight(site, &site_dir, job, cb, &wt, &base_sha, &item.id).await {
+            Err(e) => Err(e),
+            Ok(()) => Ok(b),
+        },
+        other => other,
+    };
     let diff = crate::site_git::diff_zero_context(&wt, &base_sha, &head_sha).await?;
     let diff = if crate::managed::docs_are_published(&site.app_dir(&wt), &site.build.out_dir) { diff } else { crate::managed::without_internal_docs(&diff) };
     // 上线时用最新的条目（带上 AI 报告的页面）

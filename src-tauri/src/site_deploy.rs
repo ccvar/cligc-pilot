@@ -385,6 +385,16 @@ fn routes_only_failure(log: &str) -> bool {
 #[cfg(test)]
 mod routes_failure_tests {
     #[test]
+    fn preflight_failures_compare_by_where_they_stopped() {
+        let base = "退出码 1\n自检结果: 6 通过 / 0 失败\n还原后: clean ✓\n2026/11/30 10:14:48 build: open data/snapshot.json: no such file or directory";
+        let same = "退出码 1\n自检结果: 6 通过 / 0 失败\n还原后: clean ✓\n2026/11/30 11:02:01 build: open data/snapshot.json: no such file or directory";
+        let head = "退出码 1\n  vi: 2 guide(s) not translated\n\ni18n: 6 problem(s) across 6 locale(s)";
+        assert!(super::same_failure(base, same), "时间不一样不算区别");
+        assert!(!super::same_failure(base, head), "卡在更前面的检查，是这次改动的问题");
+        assert!(super::same_failure("x\nopen /var/folders/ab/T/tickmark-publish.Q1/x: denied", "x\nopen /var/folders/zz/T/tickmark-publish.R9/x: denied"));
+    }
+
+    #[test]
     fn upload_ok_but_routes_forbidden_counts_as_shipped() {
         let log = "Uploaded iosur (6.92 sec)\nNo targets deployed for iosur (2.30 sec)\n✘ [ERROR] Trigger configuration for \"iosur\" was only partially updated:\n  Routes:\n    - A request to the Cloudflare API (/accounts/x/workers/scripts/iosur/routes) failed.\n      - No access to the specified resource.\n";
         assert!(super::routes_only_failure(log));
@@ -971,6 +981,77 @@ async fn deploy_vps(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, 
     job.step("indexnow", "skipped", "VPS 站点由服务器上的程序自己推送");
     rec.indexnow = "skipped".into();
     Ok(())
+}
+
+/// 发布脚本空跑时的沙盒：不许连任何网络地址（本机代理也不行，不然 curl 经 127.0.0.1 的代理照样出得去），只留 unix socket。
+/// sandbox-exec 是 macOS 自带的
+const PREFLIGHT_SANDBOX: &str = "(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote unix-socket))";
+/// 空跑时换成「记一笔就停」的命令：连服务器、传文件、调云服务的。走到它们就说明上传前的本地步骤都过了
+const PREFLIGHT_STOPS: &[&str] = &["ssh", "scp", "sftp", "rsync", "sshpass", "curl", "wget", "wrangler", "vercel", "netlify", "firebase", "aws", "gcloud", "gsutil", "az", "fly", "flyctl", "heroku", "docker", "kubectl", "lftp", "ftp", "rclone", "s3cmd", "nc"];
+
+/// 能不能在合并前空跑这个站的发布脚本：自带发布脚本的 VPS 站（Pilot 托管的服务器另有流程），只在 macOS 上（要 sandbox-exec 断网）
+pub fn can_preflight(site: &Site) -> bool {
+    cfg!(target_os = "macos") && site.deploy.mode == "vps" && !crate::site_vps_host::managed(site) && !site.deploy.command.trim().is_empty() && Path::new("/usr/bin/sandbox-exec").is_file()
+}
+
+/// 合并前把发布脚本空跑一遍：断网，ssh / scp / rsync / curl 这些换成只记一笔就停的假命令，git 只拦 push / fetch 这类。
+/// 发布脚本上传前自己跑的检查（excxh 的 tickmark i18n 翻译检查、构建、verify）照常执行，走到第一次连服务器就停。
+/// 原来这些检查只在合并进主分支之后、真发布时才跑，没过就成了「已合并进主分支，上线没完成」，主分支卡住，之后每次发布都失败。
+/// Ok＝走到了连服务器那一步（或者断网也跑完了）；Err＝没走到就失败了（输出在日志里）
+pub async fn deploy_preflight(site: &Site, dir: &Path, job: &Job) -> Result<(), String> {
+    let tmp = tempfile::Builder::new().prefix("pilot-preflight-").tempdir().map_err(|e| e.to_string())?;
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
+    let mark = tmp.path().join("reached");
+    let stop = format!("echo \"$(basename \"$0\") $*\" > '{}'\necho '[Pilot 空跑] 到这一步要连服务器了，空跑到此为止' >&2\nexit 97\n", mark.display());
+    let write = |name: &str, body: &str| -> Result<(), String> {
+        let p = bin.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}")).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    for n in PREFLIGHT_STOPS {
+        write(n, &stop)?;
+    }
+    let git = crate::brains::resolve_bin("git");
+    let git = if Path::new(&git).is_file() { git } else { "/usr/bin/git".to_string() };
+    write("git", &format!("case \"$1\" in push|fetch|pull|clone|ls-remote)\n{stop};;\nesac\nexec '{git}' \"$@\"\n"))?;
+    let mut env = build_env(site, dir, job);
+    let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+    env.push(("PATH".into(), format!("{}:{path}", bin.display())));
+    let app_dir = site.app_dir(dir);
+    let cmd = confirmed_command(&site.deploy.command, &site.domain, &script_text(&site.deploy.command, &app_dir)).unwrap_or_else(|| site.deploy.command.clone());
+    job.line(&format!("合并前空跑一遍发布脚本（{}）：断网，上传前的本地检查照常跑，走到连服务器那一步就停", cmd.trim()));
+    let r = job.shell(&format!("/usr/bin/sandbox-exec -p '{PREFLIGHT_SANDBOX}' /bin/sh -c '{}'", cmd.replace('\'', "'\\''")), &app_dir, &env, STEP_TIMEOUT).await;
+    if let Ok(at) = std::fs::read_to_string(&mark) {
+        job.line(&format!("发布脚本的本地检查都过了，空跑停在「{}」", at.trim().chars().take(80).collect::<String>()));
+        return Ok(());
+    }
+    r.map_err(|e| format!("发布脚本上传前的检查没过（合并前空跑）：{e}"))
+}
+
+/// 两次空跑是不是卡在同一个地方：比最后三行输出，数字、临时目录不算区别。
+/// excxh：改动前的代码卡在「build: open data/snapshot.json」（数据没提交进仓库，检出的目录里没有，这个站空跑只能走到这），
+/// 改动后卡在更前面的翻译检查「i18n: 6 problem(s)」——不一样，就是这次改动引起的
+pub fn same_failure(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> Vec<String> {
+        let lines: Vec<String> = s
+            .lines()
+            .map(|l| {
+                l.split_whitespace()
+                    .map(|w| if w.contains("/var/folders/") || w.contains("/tmp/") || w.contains("/T/") || w.contains("pilot-preflight-") { "<tmp>".to_string() } else { w.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect() })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|l| !l.is_empty())
+            .collect();
+        lines[lines.len().saturating_sub(3)..].to_vec()
+    };
+    norm(a) == norm(b)
 }
 
 /// 发布命令第一段指向的脚本内容（读不到是空）。
