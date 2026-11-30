@@ -159,8 +159,10 @@ async fn base_failure(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, ba
 
 /// 合并前空跑发布脚本（见 site_deploy::deploy_preflight）。没过时再拿改动前的代码空跑一次：
 /// 改动前能过，或者改动前卡在别的地方（excxh 改动前卡在没提交的数据文件，改动后提前卡在翻译检查）→ 这次改动的问题；
-/// 两边卡在同一个地方（缺环境、要读没提交的配置、断网跑不动）→ 这个站空跑只能走到这，照常往下走
-async fn preflight(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, wt: &Path, base_sha: &str, item_id: &str) -> Result<(), String> {
+/// 两边卡在同一个地方（缺环境、要读没提交的配置、断网跑不动）→ 这个站空跑只能走到这，照常往下走。
+/// 修主分支上线失败的那条（`fixing`）反过来：改动前的代码本来就卡着，改动后还卡在同一个地方＝没修好；
+/// 过了那一步、停在后面（excxh 修好翻译后停在没提交的数据文件）→ 空跑只能验到这，以真正发布的结果为准
+async fn preflight(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, wt: &Path, base_sha: &str, item_id: &str, fixing: bool) -> Result<(), String> {
     let Err(e) = crate::site_deploy::deploy_preflight(site, wt, job).await else { return Ok(()) };
     if job.canceled() {
         return Err(e);
@@ -176,6 +178,15 @@ async fn preflight(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, wt: &
     crate::site_git::remove_worktree(&cb.main, &dir).await;
     match base {
         Ok(()) => Err(e),
+        Err(b) if fixing => {
+            if crate::site_deploy::same_failure(&b, &e) {
+                job.line("改动后空跑还卡在原来失败的地方：主分支上线失败的问题没修好");
+                Err(e)
+            } else {
+                job.line("改动前空跑卡在原来失败的地方，改动后过了那一步、停在别处（这个站空跑多半只能走到这）：以真正发布的结果为准");
+                Ok(())
+            }
+        }
         // 卡在同一个地方：这个站空跑只能走到这（数据没提交进仓库、要读服务器上的配置、断网就跑不动），不算这次改动的问题
         Err(b) if crate::site_deploy::same_failure(&b, &e) => {
             job.line("改动前的代码空跑也卡在同一个地方：这个站的发布脚本空跑只能走到这，不算这次改动的问题，照常往下走");
@@ -1637,6 +1648,7 @@ fn guidance(o: &Opportunity) -> &'static str {
         "slow" => "按依据里 PageSpeed 列出的问题做最小的优化：压缩或换成合适尺寸的图片、给图片标宽高、首屏以外的图片懒加载、推迟不必要的脚本。不改页面内容和外观。",
         "img_audit" => "按依据里的清单处理图片：缺的替代文字（alt）按图片内容写一句简短描述（装饰图用 alt=\"\"）；修好或删掉引用不存在的图片；过大的图片压缩或缩小尺寸。不改正文。",
         "schema" => "修好或补上页面的结构化数据（JSON-LD）：按依据里的问题改，字段和页面上显示的内容一致，不编造作者、日期和评分。不改正文。",
+        DEPLOY_FIX => "主分支上线时在本地的构建 / 检查 / 发布脚本上传前的检查就停了：按依据里的输出找到出错的文件，只修让它通过所需的地方（缺的翻译补上、结构对齐、缺的截图 / 文件补上、写错的数据改对），不改这次没涉及的内容。不要删掉或放宽检查、跳过测试，不改依赖、构建和部署配置；是本机环境或服务器的问题（网络、缺命令、权限）就不改文件，在说明里写清楚。",
         "serp_gap" => "对比依据里排在前面的页面（看它们的标题和摘要回应了什么），补上这个页面缺的要点、把标题和描述写得更对题；用自己的话写，不要照抄别人的内容。不改网址。",
         _ => change_guidance(&o.change),
     }
@@ -2506,7 +2518,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     let built = crate::site_deploy::build_and_check(site, &wt, None, job).await;
     // 自带发布脚本的 VPS 站：脚本上传前自己还有检查（excxh 的翻译结构检查），合并前空跑一遍，没过按检查没过处理（交回 AI 修）
     let built = match built {
-        Ok(b) if crate::site_deploy::can_preflight(site) && !job.canceled() => match preflight(site, &site_dir, job, cb, &wt, &base_sha, &item.id).await {
+        Ok(b) if crate::site_deploy::can_preflight(site) && !job.canceled() => match preflight(site, &site_dir, job, cb, &wt, &base_sha, &item.id, item.opp.kind == DEPLOY_FIX).await {
             Err(e) => Err(e),
             Ok(()) => Ok(b),
         },
@@ -2522,6 +2534,11 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         // 先分清是谁的问题：改动前的代码在同样环境里也不过 → 站点自己的构建 / 检查坏了（配置不对、环境缺东西、
         // 第三方工具变了），不是 AI 改坏的。不交回 AI 修（白花额度），不算失败；改动留在分支上，站点标成构建有问题，
         // 托管先不派新任务，修好（改站点设置，或下次体检通过）后自动重新检查这条
+        // 修主分支上线失败的那条：改动前的主分支本来就过不了，不拿它判是不是站点自己的问题
+        Err(e) if !job.canceled() && item.opp.kind == DEPLOY_FIX => {
+            job.line(&format!("改动后还是没过：{}", e.lines().next().unwrap_or("")));
+            job.step("check", "failed", "主分支上线失败的问题还没修好");
+        }
         Err(e) if !job.canceled() => {
             if let Some(base_err) = base_failure(site, &site_dir, job, cb, &base_sha, &item.id).await {
                 let note = format!("{}{base_err}", site_ops::ENV_BLOCKED);
@@ -3359,7 +3376,7 @@ fn page_stem(p: &str) -> String {
 
 /// 机会属于哪条道：0 修复上线后的问题、1 你手动加的、2 计划项、3 数据规则找出的
 fn lane_of(i: &QueueItem) -> usize {
-    if i.opp.kind == "followup" { 0 } else if i.opp.source == "manual" { 1 } else if i.opp.kind == "plan" { 2 } else { 3 }
+    if i.opp.kind == "followup" || i.opp.kind == DEPLOY_FIX { 0 } else if i.opp.source == "manual" { 1 } else if i.opp.kind == "plan" { 2 } else { 3 }
 }
 
 /// 按道排：修复 → 手动 → 计划项和数据机会轮着来（上一条做的是哪条道，这次先做另一条），每条道里保持原来的分数顺序
@@ -3614,7 +3631,12 @@ pub async fn accept(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: bool
                 let note = unshipped_note(ctx, site, &e);
                 let _ = site_ops::update_item(&site_dir, item_id, now(), |x| x.note = note);
                 ctx.emit_queue(&site.id);
-                return Err(e);
+                let stuck: Vec<QueueItem> = std::iter::once(item.clone()).chain(ride.iter().cloned()).collect();
+                return match repair_main(ctx, site, job, &stuck, &e).await {
+                    Some(m) if shipped_now(ctx, site, item_id) => Ok(format!("上线卡在本地的检查上（{}）；{m}", brief(&e))),
+                    Some(m) => Err(format!("{e}；{m}")),
+                    None => Err(e),
+                };
             }
         };
         record_shipped(ctx, site, item_id, &sh)?;
@@ -3674,7 +3696,12 @@ pub async fn accept(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: bool
             let note = unshipped_note(ctx, site, &e);
             let _ = site_ops::update_item(&site_dir, item_id, now(), |x| x.note = note);
             ctx.emit_queue(&site.id);
-            return Err(e);
+            let stuck: Vec<QueueItem> = std::iter::once(item.clone()).chain(ride.iter().cloned()).collect();
+            return match repair_main(ctx, site, job, &stuck, &e).await {
+                Some(m) if shipped_now(ctx, site, item_id) => Ok(format!("上线卡在本地的检查上（{}）；{m}", brief(&e))),
+                Some(m) => Err(format!("{e}；{m}")),
+                None => Err(e),
+            };
         }
     };
     record_shipped(ctx, site, item_id, &sh)?;
@@ -3771,6 +3798,80 @@ fn unshipped_note(ctx: &Ctx, site: &Site, e: &str) -> String {
         !cfg.paused && cfg.group_of(&site.id).is_some_and(|g| g.active_for(&site.id))
     };
     format!("已合并进主分支，上线没完成：{e}{}", if retries { "。Pilot 约半小时后会自动再试，也可以现在点「重新上线」" } else { "" })
+}
+
+/// 「修好主分支上线失败」的任务（见 repair_main）
+const DEPLOY_FIX: &str = "deploy_fix";
+
+/// 上线没完成是不是卡在本地：构建 / 检查没过，或者发布脚本上传前自己的检查没过——主分支上的代码有问题，之后每次上线都会这样失败，
+/// AI 能修。装依赖（多半是网络）、连不上服务器、授权、发布命令设置、文件夹没准备好这些不算。
+/// VPS 的「发布失败」分不清是脚本上传前的检查还是服务器那边：在站点文件夹里断网空跑一遍发布脚本，没走到连服务器那一步就是本地的问题
+async fn failed_locally(site: &Site, job: &Job, e: &str) -> bool {
+    if e.contains("发布命令少了参数") {
+        return false;
+    }
+    if stopped_before_upload(e) {
+        return !e.starts_with("安装依赖失败");
+    }
+    if !e.starts_with("发布失败：") || !crate::site_deploy::can_preflight(site) {
+        return false;
+    }
+    let Ok(dir) = crate::site_git::code_dir(site, None) else { return false };
+    job.line("发布脚本失败了：在站点文件夹里断网空跑一遍，看是上传前的本地检查没过，还是服务器那边的问题");
+    crate::site_deploy::deploy_preflight(site, &dir, job).await.is_err()
+}
+
+/// 兜底：合并进主分支后上线没完成、卡在本地的检查上（主分支坏了，之后谁上线都会失败）——开一条「修好主分支上线失败」的任务，
+/// 把报错交给 AI 在最新的主分支上修。全自动托管中的站点马上做：修好的改动照常检查、按规则判定、上线，卡住的那几条跟着一起上线；
+/// 别的站点排进待处理，等你点「让 AI 改」。每个主分支提交只开一次、每个站点一天最多一次；修的这条自己上线失败不再开下一条。
+/// 返回写进结果里的一句话（没开任务是 None）。装箱返回：打断 accept → AI 修 → accept 的递归类型
+fn repair_main<'a>(ctx: &'a Ctx, site: &'a Site, job: &'a Job, stuck: &'a [QueueItem], e: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+    Box::pin(async move {
+        if job.canceled() || stuck.is_empty() || stuck.iter().any(|i| i.opp.kind == DEPLOY_FIX) {
+            return None;
+        }
+        let site_dir = ctx.site_dir(&site.id);
+        if site_ops::load_queue(&site_dir).iter().any(|i| i.opp.kind == DEPLOY_FIX && (i.created_at + DAY > now() || matches!(i.status.as_str(), "open" | "working" | "proposed"))) {
+            return None;
+        }
+        if !failed_locally(site, job, e).await {
+            return None;
+        }
+        let head = match crate::site_git::code_dir(site, None) {
+            Ok(d) => crate::site_git::head_sha(&d).await,
+            Err(_) => stuck[0].merge_sha.clone(),
+        };
+        let tail = job.tail(60).join("\n");
+        let names = stuck.iter().map(|i| format!("「{}」", i.opp.title)).collect::<String>();
+        let opp = Opportunity {
+            key: format!("{DEPLOY_FIX}:{}", head.get(..12).unwrap_or(&head)),
+            kind: DEPLOY_FIX.into(),
+            title: "修好主分支：合并后上线卡在本地的检查上".into(),
+            evidence: format!("{names}已经合并进主分支，上线时在本地就停了（还没连服务器，线上没变）：{}\n主分支不修好，之后每次上线都会这样失败。上线最后的输出：\n```\n{tail}\n```", brief(e)),
+            change: "technical".into(),
+            source: "health".into(),
+            score: 3000.0,
+            ..Default::default()
+        };
+        let added = site_ops::enqueue(&site_dir, &[opp], now(), COOLDOWN).ok()?.into_iter().next()?;
+        ctx.emit_queue(&site.id);
+        let auto = group_rules(ctx, site).is_some_and(|g| g.autonomy == "auto" && g.active_for(&site.id)) && !held(&site.id);
+        if !auto {
+            log_item(ctx, site, "planned", &added, "合并后上线卡在本地的检查上，已排进待处理：点「让 AI 改」把报错交给 AI 修");
+            return Some("已开一条「修好主分支」的任务，点「让 AI 改」把报错交给 AI 修".into());
+        }
+        log_item(ctx, site, "planned", &added, "合并后上线卡在本地的检查上：把报错交给 AI 在主分支上修，修好连同卡住的改动一起上线");
+        job.line("上线卡在本地的检查上（主分支的代码有问题）：把报错交给 AI 在最新的主分支上修，修好后连同卡住的改动一起上线");
+        Some(match work_one(ctx, site, job, &added.id).await {
+            Ok(m) => format!("已交给 AI 修主分支：{m}"),
+            Err(x) => format!("交给 AI 修主分支没成功：{}", brief(&x)),
+        })
+    })
+}
+
+/// 兜底修完之后：卡住的这条上线了没有
+fn shipped_now(ctx: &Ctx, site: &Site, item_id: &str) -> bool {
+    site_ops::load_queue(&ctx.site_dir(&site.id)).iter().any(|i| i.id == item_id && i.status == "deployed")
 }
 
 /// 合并了、上线没完成的这条该不该再试：隔半小时；在等站点文件夹的不用等时间，文件夹好了就试。
@@ -3989,7 +4090,12 @@ pub async fn accept_many(ctx: &Ctx, site: &Site, job: &Job, ids: &str) -> Result
                 let _ = site_ops::update_item(&site_dir, &i.id, now(), |x| x.note = note.clone());
             }
             ctx.emit_queue(&site.id);
-            Err(e)
+            let stuck: Vec<QueueItem> = merged.iter().map(|(i, _)| i.clone()).chain(ride.iter().cloned()).collect();
+            match repair_main(ctx, site, job, &stuck, &e).await {
+                Some(m) if merged.iter().all(|(i, _)| shipped_now(ctx, site, &i.id)) => Ok(format!("{} 条上线时卡在本地的检查上（{}）；{m}{skip_note}", merged.len(), brief(&e))),
+                Some(m) => Err(format!("{e}；{m}")),
+                None => Err(e),
+            }
         }
     }
 }
@@ -5877,6 +5983,16 @@ mod dirty_advice_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fixing_a_broken_main_goes_first() {
+        let mk = |id: &str, kind: &str| super::QueueItem { id: id.into(), opp: super::Opportunity { kind: kind.into(), ..Default::default() }, ..Default::default() };
+        let out = super::order_lanes(vec![mk("p", "plan"), mk("d", "low_ctr"), mk("fix", super::DEPLOY_FIX)], 3);
+        assert_eq!(out[0].id, "fix");
+        // 网络、发布命令设置这类不交给 AI 修：只认上传前在本地停下的
+        assert!(super::stopped_before_upload("检查没通过（make test），已停止上线：exit 1"));
+        assert!(!super::stopped_before_upload(crate::site_deploy::UPLOAD_NETWORK));
+    }
+
     #[test]
     fn an_item_held_back_by_deploy_setup_resumes_later() {
         assert!(super::waiting_for_deploy(&format!("自动上线失败：{}{}", crate::site_deploy::NOT_DEPLOYABLE, crate::site_vps::NO_KEY)));
