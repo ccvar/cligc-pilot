@@ -2581,6 +2581,16 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         deps.extend(crate::managed::imported_packages(&o.stdout));
     }
     rules.deps = &deps;
+    // 翻译文字新加了具名占位符（{pair}）：找出代码里用这个键的每一处，查是不是都传了值（见 managed::key_uses）
+    let mut key_uses: Vec<(String, String)> = Vec::new();
+    for key in crate::managed::locale_placeholder_keys(&diff) {
+        let Ok(o) = crate::site_git::git(&wt, &["grep", "-l", "-F", "-e", &key, "--"], "").await else { continue };
+        for path in o.stdout.lines().take(50) {
+            let Ok(text) = std::fs::read_to_string(wt.join(path)) else { continue };
+            key_uses.extend(crate::managed::key_uses(path, &text, &key).into_iter().map(|c| (key.clone(), c)));
+        }
+    }
+    rules.key_uses = &key_uses;
     let mut blocks = if level >= 5 { crate::managed::verdict(&diff, &rules) } else { Vec::new() };
     // 只改了线上文档（content_skill）、方案不是「稳妥」：「改的是线上正文」不算拦截原因，文档照别的规则判，
     // 都过了就自动试运行、写入、验收（见下面上线那步）。content_api 照样记在条目上，自动写入没成功时卡片上还有按钮
@@ -5931,7 +5941,7 @@ mod tests {
         let diff = g::git_ok(&repo, &["diff", base.as_str(), "HEAD"], "").await.unwrap();
         let outs = crate::managed::build_outputs(&repo);
         assert_eq!(outs, vec!["serif-fonts.json"]);
-        let rules = crate::managed::Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &outs, build_scripts: None, deps: &[] };
+        let rules = crate::managed::Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &outs, build_scripts: None, deps: &[], key_uses: &[] };
         let why: Vec<String> = crate::managed::verdict(&diff, &rules).into_iter().map(|b| b.text).collect();
         assert!(why.iter().all(|w| !w.contains("woff2")), "{why:?}");
     }
