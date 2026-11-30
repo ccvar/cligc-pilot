@@ -1250,14 +1250,65 @@ fn script_json(mention: &str, dirs: [&Path; 2]) -> Option<String> {
     dirs.iter().any(|d| d.ends_with("scripts") && d.join(name).is_file()).then(|| name.to_string())
 }
 
+/// Makefile 里的目标：目标名 →（依赖的目标，命令）。第一个目标是 `make` 不带参数时跑的
+struct Makefile {
+    first: Option<String>,
+    targets: Vec<(String, Vec<String>, String)>,
+}
+
+fn read_makefile(app_dir: &Path) -> Option<Makefile> {
+    let raw = ["Makefile", "makefile", "GNUmakefile"].iter().find_map(|n| std::fs::read_to_string(app_dir.join(n)).ok())?;
+    let mut mk = Makefile { first: None, targets: Vec::new() };
+    let mut current: Vec<usize> = Vec::new();
+    for line in raw.lines() {
+        if let Some(cmd) = line.strip_prefix('\t') {
+            for &i in &current {
+                mk.targets[i].2.push_str(cmd);
+                mk.targets[i].2.push('\n');
+            }
+            continue;
+        }
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        current.clear();
+        // 变量赋值（X = y / X := y / X ?= y）不是目标
+        let Some((names, rest)) = t.split_once(':') else { continue };
+        if rest.starts_with('=') || names.contains('=') || names.ends_with(['?', '+', '!']) {
+            continue;
+        }
+        let (deps, inline) = rest.split_once(';').unwrap_or((rest, ""));
+        let deps: Vec<String> = deps.split_whitespace().map(str::to_string).collect();
+        for n in names.split_whitespace().filter(|n| !n.starts_with('.')) {
+            if mk.first.is_none() {
+                mk.first = Some(n.to_string());
+            }
+            mk.targets.push((n.to_string(), deps.clone(), format!("{inline}\n")));
+            current.push(mk.targets.len() - 1);
+        }
+    }
+    Some(mk)
+}
+
 /// 构建、检查、部署会跑到的脚本文件名：package.json 里 build / check / test / lint / deploy 一类命令（连同 pre / post 和
-/// 它们 npm run 到的命令）、站点设置里的构建和检查命令点到的脚本，这些脚本 import 的本地脚本，以及读到的 scripts/ 下的 JSON。
-/// 读不到 package.json 返回 None。
+/// 它们 npm run 到的命令）、站点设置里的构建、检查、部署命令点到的脚本（`make x` 按 Makefile 展开），
+/// 这些脚本 import / 提到的本地脚本，以及读到的 scripts/ 下的 JSON。
+/// 没有 package.json 的站（Go / Python）只按站点命令和 Makefile 查；package.json 写坏了、命令里 `make` 的目标在 Makefile 里找不到，返回 None（scripts/ 下一律拦）
 pub fn build_scripts(app_dir: &Path, commands: &[String]) -> Option<Vec<String>> {
-    let raw = std::fs::read_to_string(app_dir.join("package.json")).ok()?;
-    let pkg: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let scripts = pkg["scripts"].as_object().cloned().unwrap_or_default();
-    let ext = |t: &str| ["mjs", "js", "cjs", "ts", "mts", "py"].iter().any(|e| t.ends_with(&format!(".{e}")));
+    let scripts = match std::fs::read_to_string(app_dir.join("package.json")) {
+        Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw).ok()?["scripts"].as_object().cloned().unwrap_or_default(),
+        Err(_) => Default::default(),
+    };
+    let makefile = read_makefile(app_dir);
+    let ext = |t: &str| ["mjs", "js", "cjs", "ts", "mts", "py", "sh", "bash"].iter().any(|e| t.ends_with(&format!(".{e}")));
+    // 脚本里写成 "$root_dir/scripts/build-linux.sh" 这种拼出来的路径：按文件名认。候选是 scripts/、deploy/、bin/ 和根目录下的脚本
+    let candidates: Vec<String> = ["", "scripts", "deploy", "bin"]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(app_dir.join(d)).ok().map(|r| (d, r)))
+        .flat_map(|(d, r)| r.flatten().filter_map(move |e| e.file_name().to_str().map(|n| if d.is_empty() { n.to_string() } else { format!("{d}/{n}") })))
+        .filter(|f| ext(f) && f.rsplit('/').next().is_some_and(|n| n.len() > 4))
+        .collect();
     let mut todo: Vec<String> = commands.to_vec();
     for k in ["prebuild", "build", "postbuild", "precheck", "check", "postcheck", "test", "lint", "predeploy", "deploy", "postdeploy"] {
         if let Some(v) = scripts.get(k).and_then(|v| v.as_str()) {
@@ -1267,16 +1318,38 @@ pub fn build_scripts(app_dir: &Path, commands: &[String]) -> Option<Vec<String>>
     let scripts_dir = app_dir.join("scripts");
     let mut read_json: Vec<String> = Vec::new();
     let (mut seen_cmd, mut files): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    loop {
     while let Some(cmd) = todo.pop() {
-        if seen_cmd.contains(&cmd) || seen_cmd.len() > 50 {
+        if seen_cmd.contains(&cmd) || seen_cmd.len() > 100 {
             continue;
         }
         seen_cmd.push(cmd.clone());
-        let toks: Vec<&str> = cmd.split(|c: char| c.is_whitespace() || matches!(c, '&' | ';' | '|' | '"' | '\'')).filter(|t| !t.is_empty()).collect();
+        // 按 && ; | 换行分成一条条命令，`make a b` 的目标只取同一条命令里的
+        for part in cmd.split(['&', ';', '|', '\n']) {
+        let toks: Vec<&str> = part.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'')).filter(|t| !t.is_empty()).collect();
         for (i, t) in toks.iter().enumerate() {
             if *t == "run" && i > 0 && matches!(toks[i - 1], "npm" | "pnpm" | "yarn" | "bun") {
                 if let Some(v) = toks.get(i + 1).and_then(|n| scripts.get(*n)).and_then(|v| v.as_str()) {
                     todo.push(v.to_string());
+                }
+            }
+            if matches!(*t, "make" | "gmake" | "$(MAKE)" | "${MAKE}") {
+                let mk = makefile.as_ref()?;
+                let mut targets: Vec<String> = toks[i + 1..].iter().filter(|x| !x.starts_with('-') && !x.contains('=')).map(|x| x.to_string()).collect();
+                if targets.is_empty() {
+                    targets.push(mk.first.clone()?);
+                }
+                for tg in targets {
+                    let hits: Vec<&(String, Vec<String>, String)> = mk.targets.iter().filter(|x| x.0 == tg).collect();
+                    // 目标不在 Makefile 里（make -C 别的目录、拼出来的目标名）：查不清，scripts/ 下一律拦
+                    if hits.is_empty() && !Path::new(&app_dir.join(&tg)).exists() {
+                        return None;
+                    }
+                    for (_, deps, recipe) in hits {
+                        todo.push(recipe.clone());
+                        todo.extend(deps.iter().map(|d| format!("make {d}")));
+                    }
                 }
             }
             if ext(t) && !files.contains(&t.to_string()) {
@@ -1284,13 +1357,25 @@ pub fn build_scripts(app_dir: &Path, commands: &[String]) -> Option<Vec<String>>
             }
             read_json.extend(script_json(t, [&scripts_dir, app_dir]));
         }
+        }
     }
-    // 这些脚本 import 的本地脚本也算（最多跟三层）
-    let mut i = 0;
+    if i >= files.len() || i >= 200 {
+        break;
+    }
+    // 这些脚本 import / 提到的本地脚本也算；shell 脚本里的命令（make x、python3 x.py）接着展开
     while i < files.len() && i < 200 {
         let f = files[i].clone();
         let base = app_dir.join(&f);
         if let Ok(src) = std::fs::read_to_string(&base) {
+            for c in &candidates {
+                let name = c.rsplit('/').next().unwrap_or(c);
+                if src.contains(name) && !files.iter().any(|x| x.rsplit('/').next() == Some(name)) {
+                    files.push(c.clone());
+                }
+            }
+            if f.ends_with(".sh") || f.ends_with(".bash") {
+                todo.extend(src.lines().filter(|l| l.contains("make ") || l.contains("$(MAKE)")).map(str::to_string));
+            }
             for w in src.split(['"', '\'', '`']).skip(1).step_by(2) {
                 read_json.extend(script_json(w, [&scripts_dir, base.parent().unwrap_or(app_dir)]));
                 if w.starts_with('.') && ext(w) {
@@ -1303,6 +1388,7 @@ pub fn build_scripts(app_dir: &Path, commands: &[String]) -> Option<Vec<String>>
             }
         }
         i += 1;
+    }
     }
     let mut names: Vec<String> = files.iter().map(|f| f.rsplit('/').next().unwrap_or(f).to_string()).collect();
     names.extend(read_json);
@@ -1881,6 +1967,37 @@ pub fn new_files(diff: &str) -> Vec<String> {
     split_diff(diff).into_iter().filter(|f| f.new_file).map(|f| f.file).collect()
 }
 
+/// 代码里格式串的占位（Go / C / Python 的 %s %d %.2f %[1]s %v）换成〔数据〕数据位，%% 换回 %。
+/// coingree 资金费率页的常见问题写在 funding_faq.go 里，答案是 Sprintf 填进去的实时费率：
+/// 原样给判断模型看的是「%s当期 %s（每 %d 小时结算，年化约 %s）」，它看不出这里会是具体费率，
+/// 判「没回答 BTC 资金费率现在多少」。换成数据位后，质检那边按模板页的写法告诉它〔…〕是生成页面时填的具体值
+fn printf_slots(t: &str) -> String {
+    let b: Vec<char> = t.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == '%' {
+            if b.get(i + 1) == Some(&'%') {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_digit() || "-+#. []*".contains(b[j])) && j - i < 8 {
+                j += 1;
+            }
+            if j < b.len() && "svdfgeqxXtc".contains(b[j]) && !b[i + 1..j].contains(&' ') {
+                out.push_str("〔数据〕");
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
 pub fn content_code_prose(diff: &str) -> Vec<(String, String)> {
     split_diff(diff)
         .into_iter()
@@ -1898,7 +2015,7 @@ pub fn content_code_prose(diff: &str) -> Vec<(String, String)> {
             let mut links: Vec<String> = f.added.iter().flat_map(|l| literal_urls(l)).collect();
             links.dedup();
             let text = if links.is_empty() { text } else { format!("{text}\n来源链接：\n{}", links.join("\n")) };
-            Some((f.file, text))
+            Some((f.file, printf_slots(&text)))
         })
         .take(5)
         .collect()
@@ -2013,6 +2130,9 @@ struct FileDiff {
     deleted: bool,
     added: Vec<String>,
     removed: Vec<String>,
+    /// added 里的这些下标前面隔着没改的行或另一段改动（新文件里不和上一条新加的行挨着）
+    added_gaps: Vec<usize>,
+    gap: bool,
 }
 
 /// 这次真正新加的行。页面里有几段一样的代码时，git 会把没动的行显示成「删掉又加上」，这些不算新加的。
@@ -2045,8 +2165,13 @@ fn split_diff(diff: &str) -> Vec<FileDiff> {
             f.new_file = true;
         } else if line.starts_with("deleted file mode") {
             f.deleted = true;
-        } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") || line.starts_with("index ") {
+        } else if line.starts_with("@@") || line.starts_with(' ') || line.is_empty() {
+            f.gap = true;
+        } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") {
         } else if let Some(a) = line.strip_prefix('+') {
+            if std::mem::take(&mut f.gap) {
+                f.added_gaps.push(f.added.len());
+            }
             f.added.push(a.to_string());
         } else if let Some(r) = line.strip_prefix('-') {
             f.removed.push(r.to_string());
@@ -2079,6 +2204,56 @@ fn content_json(path: &str) -> bool {
         && !manifest_file(p)
         && p.split('/').rev().skip(1).any(|seg| matches!(seg, "data" | "content" | "contents" | "posts" | "articles"))
         && !matches!(first, ".github" | "node_modules" | "deploy")
+}
+
+/// 辅助脚本新加的多行反引号字符串（截图清单里每张图的 `js: \`…\``，截图时交给浏览器在要截的网页里执行）：
+/// 对脚本本身是一段文字，折成空字符串 ""，里面的行按空行算；字符串里有 `${…}` 插值（脚本这边的代码）、
+/// 开头或结尾不在这次连着新加的几行里，原样留着（照样按代码查）。只给构建和上线都不跑的辅助脚本用
+fn fold_template_strings(f: &FileDiff) -> Vec<String> {
+    let mut out = f.added.clone();
+    let mut open: Option<(usize, usize)> = None; // （开头的行，开头反引号在这行的字节位置）
+    for (n, line) in f.added.iter().enumerate() {
+        if f.added_gaps.contains(&n) {
+            open = None;
+        }
+        let mut quote: Option<char> = if open.is_some() { Some('`') } else { None };
+        let mut it = line.char_indices().peekable();
+        while let Some((j, c)) = it.next() {
+            match quote {
+                Some(_) if c == '\\' => {
+                    it.next();
+                }
+                Some('`') if c == '$' && it.peek().is_some_and(|x| x.1 == '{') => {
+                    // 插值：这一段不折
+                    open = None;
+                }
+                Some(q) if c == q => {
+                    quote = None;
+                    if let Some((start, at)) = open.take() {
+                        if start < n {
+                            out[start] = format!("{}\"\"", &f.added[start][..at]);
+                            for m in out.iter_mut().take(n).skip(start + 1) {
+                                m.clear();
+                            }
+                            out[n] = line[j + 1..].to_string();
+                        }
+                    }
+                }
+                Some(_) => {}
+                None if c == '/' && it.peek().is_some_and(|x| x.1 == '/') => break,
+                None if matches!(c, '"' | '\'') => quote = Some(c),
+                None if c == '`' => {
+                    quote = Some('`');
+                    open = Some((n, j));
+                }
+                None => {}
+            }
+        }
+        if quote.is_some_and(|q| q != '`') {
+            open = None;
+        }
+    }
+    out
 }
 
 /// 去掉反引号字符串里只插一个变量名的 `${B}`（辅助脚本拼网址用的），插表达式、调用的原样留着。
@@ -2620,7 +2795,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 32;
+pub const RULES_V: u32 = 34;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -2715,7 +2890,8 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
         // 截图清单里用 `${B}/support/...` 拼帮助中心网址的行也算数据（只插变量名，见 drop_var_interp）
         // Python 辅助脚本里的元组 `("图名", "说明", "网址", 1)` 是数据，不是调用（见 py_tuples）
         let py = file.ends_with(".py");
-        if idle && !f.deleted && (table_data(file) || f.added.iter().chain(&f.removed).all(|l| data_line(l) || data_line(&drop_var_interp(l)) || (py && data_line(&py_tuples(l))))) {
+        let folded = if py { f.added.clone() } else { fold_template_strings(&f) };
+        if idle && !f.deleted && (table_data(file) || folded.iter().chain(&f.removed).all(|l| data_line(l) || data_line(&drop_var_interp(l)) || (py && data_line(&py_tuples(l))))) {
             changed += f.added.len().min(f.removed.len()) + f.removed.len();
             new_lines += f.added.len().saturating_sub(f.removed.len());
             continue;
@@ -3543,6 +3719,39 @@ mod tests {
     }
 
     #[test]
+    fn go_sites_without_package_json_find_the_deploy_chain_and_shot_entries_are_data() {
+        // ngneo：Go 站没有 package.json，检查是 make test，部署是 ./scripts/publish-production.sh publish，
+        // 它再调 "$root_dir/scripts/build-linux.sh"、后者调 snapshot-db.py；截图脚本只在手动 make shots 时跑
+        let dir = std::env::temp_dir().join(format!("pilot-gochain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("Makefile"), ".PHONY: test shots\ntest:\n\tgo test ./...\n\nshots:\n\tnode scripts/build-shots.mjs\n").unwrap();
+        std::fs::write(dir.join("scripts/publish-production.sh"), "#!/bin/sh\n\"$root_dir/scripts/build-linux.sh\" \"$arch\"\n").unwrap();
+        std::fs::write(dir.join("scripts/build-linux.sh"), "#!/bin/sh\npython3 \"$root_dir/scripts/snapshot-db.py\" a b\n").unwrap();
+        for f in ["build-shots.mjs", "snapshot-db.py", "build-fonts.py"] {
+            std::fs::write(dir.join("scripts").join(f), "x\n").unwrap();
+        }
+        let b = build_scripts(&dir, &["make test".into(), "./scripts/publish-production.sh publish".into()]).unwrap();
+        assert_eq!(b, vec!["build-linux.sh", "publish-production.sh", "snapshot-db.py"]);
+        // make 的目标在 Makefile 里找不到：查不清，None
+        assert!(build_scripts(&dir, &["make deploy-all".into()]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(&b), deps: &[], key_uses: &[] };
+        let d = |file: &str, body: &str| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -165,2 +165,9 @@\n return [1, 2];` }},\n{}];\n", body.lines().map(|l| format!("+{l}\n")).collect::<String>());
+        // 截图清单新加两张图：每张的 js 是交给浏览器在要截的网页里执行的一段文字
+        let shot = "  // The region notice is hidden, never clicked through.\n  { key: \"hashkey-fees\", url: \"https://www.hashkey.com/zh-TW/support-fee\", lang: \"zh-TW\", ...desktop, wait: 9000, js: `\nall('不向您的司法管轄區提供服務').forEach(e => hideUp(e, cs => cs.position === 'fixed'));\nconst a = h1.getBoundingClientRect();\nreturn [a.left - 16, a.top + scrollY - 16, 1060, 400];` },";
+        assert!(verdict(&d("scripts/build-shots.mjs", shot), &r).is_empty(), "{:?}", verdict(&d("scripts/build-shots.mjs", shot), &r).iter().map(|b| &b.text).collect::<Vec<_>>());
+        // 照旧拦：字符串里插脚本这边的值、字符串外面写代码、改的是部署链上的脚本
+        assert!(!verdict(&d("scripts/build-shots.mjs", "  { key: \"x\", js: `\nfetch('${process.env.TOKEN}')` },"), &r).is_empty());
+        assert!(!verdict(&d("scripts/build-shots.mjs", "  { key: \"x\", js: `a` },\nawait run(`\nx`);"), &r).is_empty());
+        assert!(!verdict(&d("scripts/snapshot-db.py", "X = 1"), &r).is_empty());
+        // 字符串开头在没改的行里（改的是已有那张图的 js 中间）：查不清是不是字符串里面，按代码拦
+        let mid = "diff --git a/scripts/build-shots.mjs b/scripts/build-shots.mjs\n--- a/scripts/build-shots.mjs\n+++ b/scripts/build-shots.mjs\n@@ -1,3 +1,4 @@\n  { key: \"a\", js: `\n+document.title = 'x';\n done();` },\n";
+        assert!(!verdict(mid, &r).is_empty());
+    }
+
+    #[test]
     fn new_named_placeholders_passed_by_every_caller_count_as_content() {
         // excxh：资金费率币对页标题加上币对和主要交易所，fund.title 从「{base} … {n}」改成「{pair} … {top} ({n} …)」，
         // 同一次改动里 build_pages.go 调用时传了 pair / top
@@ -3731,6 +3940,8 @@ mod tests {
         let diff = format!("diff --git a/public/en/search-index.json b/public/en/search-index.json\n--- a/public/en/search-index.json\n+++ b/public/en/search-index.json\n@@ -1 +1 @@\n-{}\n+{}\n", idx(&entries), idx(&changed));
         assert!(content_code_prose(&diff).is_empty(), "{:?}", content_code_prose(&diff));
         assert!(template_page_file("internal/webapp/templates/region-regulation.gohtml") && template_page_file("views/templates/page.html") && !template_page_file("src/content/a.md"));
+        // 格式串的占位换成数据位（coingree funding_faq.go）；百分号、普通文字原样
+        assert_eq!(printf_slots("%s当期 %s（每 %d 小时结算，年化约 %.1f%%），第 %[1]s 次；涨了 5% 左右"), "〔数据〕当期 〔数据〕（每 〔数据〕 小时结算，年化约 〔数据〕%），第 〔数据〕 次；涨了 5% 左右");
     }
 
     #[test]

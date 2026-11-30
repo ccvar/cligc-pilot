@@ -2571,8 +2571,9 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     let mut rules = managed.rules(&site.ops.content_code);
     rules.known = &known;
     rules.generated = &generated;
-    // 构建、检查会跑到的脚本：scripts/ 里别的辅助脚本只改数据时按内容算
-    let commands: Vec<String> = std::iter::once(site.build.build.clone()).chain(site.build.checks.iter().cloned()).collect();
+    // 构建、检查、部署会跑到的脚本：scripts/ 里别的辅助脚本只改数据时按内容算
+    // 部署命令（VPS 的 ./scripts/publish-production.sh publish）跑到的脚本也算
+    let commands: Vec<String> = std::iter::once(site.build.build.clone()).chain(site.build.checks.iter().cloned()).chain(std::iter::once(site.deploy.command.clone())).filter(|c| !c.trim().is_empty()).collect();
     let scripts = crate::managed::build_scripts(&site.app_dir(&wt), &commands);
     rules.build_scripts = scripts.as_deref();
     let mut deps = crate::managed::declared_deps(&site.app_dir(&wt));
