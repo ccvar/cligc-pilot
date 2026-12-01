@@ -5444,9 +5444,12 @@ fn bytecode_cache(f: &str) -> bool {
 /// 分支上相对 base 改过的、构建脚本自动生成的数据文件（见 managed::build_outputs）：还原成 base 的版本（base 没有的就移出版本库），
 /// 单独提交一次。返回还原了哪些文件（相对仓库根目录）。
 /// 像是临时目录的顶层目录：隐藏目录（.tmpshots/ 这类）或 tmp / temp / scratch。根目录下的单个文件（.gitignore）不算
+/// 名字里有 tmp / temp / scratch 这一段的也算（gamenas 的 shots-tmp/：截图处理脚本 c.cjs 和四张原始截图，
+/// 原来只认整个名字是 tmp 的，被当成新加的代码、判成「引入了外部包 sharp」留给你确认）
 fn scratch_dir(f: &str) -> Option<&str> {
     let (top, _) = f.split_once('/')?;
-    (top.starts_with('.') || matches!(top.to_ascii_lowercase().as_str(), "tmp" | "temp" | "scratch")).then_some(top)
+    let lower = top.to_ascii_lowercase();
+    (top.starts_with('.') || lower.split(['-', '_', '.']).any(|w| matches!(w, "tmp" | "temp" | "scratch"))).then_some(top)
 }
 
 /// AI 核对时截的图、写的草稿放在新建的临时目录里没删，被收尾时的「没提交的改动由 Pilot 提交」一起带进分支
@@ -6141,6 +6144,10 @@ mod tests {
     fn scratch_dirs_are_hidden_or_tmp_top_level_dirs() {
         assert_eq!(scratch_dir(".tmpshots/bn.png"), Some(".tmpshots"));
         assert_eq!(scratch_dir("tmp/a.md"), Some("tmp"));
+        assert_eq!(scratch_dir("shots-tmp/c.cjs"), Some("shots-tmp"));
+        assert_eq!(scratch_dir("tmp_screens/a.png"), Some("tmp_screens"));
+        assert_eq!(scratch_dir("templates/a.html"), None, "只认整段是 tmp / temp");
+        assert_eq!(scratch_dir("attempts/a.md"), None);
         assert_eq!(scratch_dir(".gitignore"), None, "根目录的文件不算");
         assert_eq!(scratch_dir("internal/web/.cache/x"), None, "只看顶层");
         assert_eq!(scratch_dir("internal/web/guides/a.md"), None);

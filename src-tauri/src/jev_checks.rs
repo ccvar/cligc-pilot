@@ -80,7 +80,7 @@ fn quality_questions(has_target: bool) -> Value {
         },
         "leftover": {
             "type": "noul",
-            "instructions": "页面正文里混进了写给编辑、写给 AI 或者给自己看的话，读者不该看到，比如「此处插入图片」「TODO」「待补充」「作为 AI」「以下是改写后的内容」「根据你的要求」。",
+            "instructions": "页面正文里混进了写给编辑、写给 AI 或者给自己看的话，读者不该看到，比如「此处插入图片」「TODO」「待补充」「作为 AI」「以下是改写后的内容」「根据你的要求」。建站模板的数据位〔…〕（见 `page.data_slots`）生成页面时会填成具体值，不算占位。",
             "criteria": {
                 "true": "正文里至少有一处这样的说明、占位或对话口吻",
                 "false": "正文全部是写给读者看的内容"
@@ -253,7 +253,7 @@ async fn score_page(jev: &Jev, site: &Site, positioning: &str, target: &str, fil
 fn page_state(file: &str, title: &str, text: &str) -> Value {
     let mut page = json!({ "path": file, "title": title, "text": text });
     if text.contains('〔') {
-        page["data_slots"] = json!("这是建站模板：正文里〔…〕的地方在生成页面时按本站数据填入具体值（名称、数量、费率、网络、日期、列表等，〔〕里是取值的函数和参数），读者看到的是这些具体值。判断信息量时把〔…〕当作已经填好的具体信息。");
+        page["data_slots"] = json!("这是建站模板：正文里〔…〕的地方在生成页面时按本站数据填入具体值（名称、数量、费率、网络、日期、列表等，〔〕里是取值的函数和参数），读者看到的是这些具体值，不是没写完的占位。判断信息量、判断有没有混进写给编辑或 AI 的话时，都把〔…〕当作已经填好的具体信息。");
     }
     page
 }

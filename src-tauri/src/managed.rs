@@ -2066,16 +2066,26 @@ pub fn page_prose(src: &str, max_chars: usize) -> (String, String) {
     let mut body = String::new();
     let bare = bare_front(src);
     let (mut in_front, mut in_code, mut first) = (bare, false, !bare);
+    // 页首信息写在 HTML 注释里的（vibgg：`<!--` 换行 `title: …` `order: 70` `faq: yes` 换行 `-->`）和 `---` 一样当页首信息：
+    // 原来只去掉了 `<!--` 那一行，`order: 70`、`faq: yes`、`-->` 当正文交给 Jev，判成「混进了写给编辑或 AI 的话」80%，标题也没取到
+    let mut front_end = "---";
+    let comment_front = src.lines().map(str::trim).find(|l| !l.is_empty()) == Some("<!--") && src.lines().map(str::trim).filter(|l| !l.is_empty()).nth(1).is_some_and(|l| front_key(l).is_some());
     for line in src.lines() {
         let t = line.trim();
-        if first && t == "---" {
+        if first && (t == "---" || (comment_front && t == "<!--")) {
             in_front = true;
             first = false;
+            if t == "<!--" {
+                front_end = "-->";
+            }
+            continue;
+        }
+        if first && t.is_empty() {
             continue;
         }
         first = false;
         if in_front {
-            if t == "---" {
+            if t == front_end {
                 in_front = false;
             } else if let Some(v) = t.strip_prefix("title:") {
                 title = template_slots(v.trim().trim_matches(['"', '\'']));
@@ -2795,7 +2805,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 34;
+pub const RULES_V: u32 = 35;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3942,6 +3952,20 @@ mod tests {
         assert!(template_page_file("internal/webapp/templates/region-regulation.gohtml") && template_page_file("views/templates/page.html") && !template_page_file("src/content/a.md"));
         // 格式串的占位换成数据位（coingree funding_faq.go）；百分号、普通文字原样
         assert_eq!(printf_slots("%s当期 %s（每 %d 小时结算，年化约 %.1f%%），第 %[1]s 次；涨了 5% 左右"), "〔数据〕当期 〔数据〕（每 〔数据〕 小时结算，年化约 〔数据〕%），第 〔数据〕 次；涨了 5% 左右");
+    }
+
+    #[test]
+    fn html_comment_front_matter_is_front_matter() {
+        // vibgg 的指南：页首信息写在 HTML 注释里
+        let src = "<!--\ntitle: Crypto funding settlement times\nsummary: What time is funding paid on Binance and OKX?\npublished: 2026-09-03\norder: 70\nfaq: yes\n-->\n<p>Eight-hour contracts pay at 00:00 UTC.</p>\n";
+        let (title, body) = super::page_prose(src, 1000);
+        assert_eq!(title, "Crypto funding settlement times");
+        assert!(body.contains("summary: What time is funding paid"), "{body}");
+        assert!(!body.contains("order") && !body.contains("faq") && !body.contains("-->"), "{body}");
+        assert!(body.contains("Eight-hour contracts pay"));
+        // 正文里普通的注释不当页首
+        let (_, b) = super::page_prose("<p>Intro text here.</p>\n<!--\nnote: x y\n-->\n", 1000);
+        assert!(b.contains("Intro text"));
     }
 
     #[test]
