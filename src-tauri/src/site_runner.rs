@@ -111,6 +111,16 @@ fn set_env_broken(site_dir: &Path, why: Option<String>) {
     save_state(site_dir, &s);
 }
 
+/// 站点因为构建不过停派任务时，多久再体检一次
+const BROKEN_RECHECK: u64 = 3 * 3600;
+
+/// 该不该再体检一次：最近一次体检（或运营任务记下「改动前的代码也不过」）已经过了 3 小时
+fn broken_recheck_due(st: &OpsState, now: u64) -> bool {
+    let health = st.runs.iter().filter(|r| r.task == "health").map(|r| r.started.max(r.finished)).max().unwrap_or(0);
+    let seen = st.env_broken.as_ref().map(|(t, _)| *t).unwrap_or(0).max(health);
+    seen > 0 && now >= seen + BROKEN_RECHECK
+}
+
 fn state_path(site_dir: &Path) -> PathBuf {
     site_dir.join("ops_state.json")
 }
@@ -4421,7 +4431,16 @@ async fn health(ctx: &Ctx, site: &Site, job: &Job) -> Result<String, String> {
         _ => (crate::site_git::code_dir(site, None)?, None),
     };
     job.step("prepare", "ok", "");
-    let built = crate::site_deploy::build_and_check(site, &dir, stamp.as_deref(), job).await;
+    let mut built = crate::site_deploy::build_and_check(site, &dir, stamp.as_deref(), job).await;
+    // 没过先等一分钟再试一次：体检没过站点就停派 AI 任务，一次网络不通（cpsbee 12-01 16:00 构建要经代理取东西，
+    // 同一时刻 Search Console、Bing 也都连不上）不该让站点停一整天
+    if built.is_err() && !job.canceled() {
+        job.line("构建或检查没过：等一分钟再试一次，一时连不上网这类偶发问题不算站点坏了");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        if !job.canceled() {
+            built = crate::site_deploy::build_and_check(site, &dir, stamp.as_deref(), job).await;
+        }
+    }
     // 刚构建完：页面体检（结构化数据、图片）顺手用这份产物重查，别拿一周前的报告出任务
     if let Ok(b) = &built {
         let closed = crate::page_audit::refresh(site, &site_dir, b.out.clone()).await;
@@ -5763,6 +5782,13 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                     // AI 已经提交到分支、后面推送 / 中断才失败的：自动「重新检查」接着用（每条一次），不用你点；
                     // 因为站点自己构建不过卡住的，站点修好了也接着查
                     let env_ok = st.sites.get(id).is_ok_and(|s| site_build_broken(&s, &dir).is_none());
+                    // 站点自己构建不过、托管停派任务的：不干等明天的体检，隔 3 小时再体检一次（不用 AI），过了就接着派
+                    if !env_ok && broken_recheck_due(&load_state(&dir), now()) && start(ctx.clone(), id, "health", "schedule", None).is_ok() {
+                        if let Ok(site) = st.sites.get(id) {
+                            log(&ctx, &site, "planned", "重新体检", "站点自己的构建上次没通过：再体检一次，过了就接着派任务", "");
+                        }
+                        continue;
+                    }
                     let ai_ok = st.sites.get(id).is_ok_and(|s| site_ai_limited(&s, &st.data_dir).is_none());
                     if let Some(item) = site_ops::peek_recheckable(&dir, env_ok, ai_ok) {
                         let env = site_ops::load_queue(&dir).iter().any(|i| i.id == item && site_ops::env_blocked(i));
@@ -6001,6 +6027,17 @@ mod tests {
         assert!(super::waiting_for_deploy(&format!("自动上线失败：{}{}", crate::site_deploy::NOT_DEPLOYABLE, crate::site_vps::NO_KEY)));
         assert!(!super::waiting_for_deploy("自动上线失败：和主分支上的改动冲突了，合不进去"));
         assert!(!super::waiting_for_deploy(crate::site_vps::NO_KEY));
+    }
+
+    #[test]
+    fn a_broken_site_is_rechecked_every_few_hours_not_the_next_day() {
+        let run = |started| super::RunRecord { task: "health".into(), started, finished: started + 100, ok: false, error: "构建或检查没通过：构建失败：退出码 1".into(), ..Default::default() };
+        let st = super::OpsState { runs: vec![run(1000)], ..Default::default() };
+        assert!(!super::broken_recheck_due(&st, 1100 + 3600));
+        assert!(super::broken_recheck_due(&st, 1100 + 3 * 3600));
+        let st = super::OpsState { runs: vec![run(1000)], env_broken: Some((20_000, "x".into())), ..Default::default() };
+        assert!(!super::broken_recheck_due(&st, 1100 + 3 * 3600), "运营任务里刚发现的，从那次算");
+        assert!(!super::broken_recheck_due(&super::OpsState::default(), 99_999));
     }
 
     #[test]
