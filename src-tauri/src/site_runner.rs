@@ -179,7 +179,7 @@ async fn preflight(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, wt: &
     match base {
         Ok(()) => Err(e),
         Err(b) if fixing => {
-            if crate::site_deploy::same_failure(&b, &e) {
+            if crate::site_deploy::same_failure_in(&b, &dir, &e, wt) {
                 job.line("改动后空跑还卡在原来失败的地方：主分支上线失败的问题没修好");
                 Err(e)
             } else {
@@ -188,7 +188,7 @@ async fn preflight(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, wt: &
             }
         }
         // 卡在同一个地方：这个站空跑只能走到这（数据没提交进仓库、要读服务器上的配置、断网就跑不动），不算这次改动的问题
-        Err(b) if crate::site_deploy::same_failure(&b, &e) => {
+        Err(b) if crate::site_deploy::same_failure_in(&b, &dir, &e, wt) => {
             job.line("改动前的代码空跑也卡在同一个地方：这个站的发布脚本空跑只能走到这，不算这次改动的问题，照常往下走");
             Ok(())
         }

@@ -385,6 +385,39 @@ fn routes_only_failure(log: &str) -> bool {
 #[cfg(test)]
 mod routes_failure_tests {
     #[test]
+    fn preflight_failures_in_two_checkouts_ignore_the_checkout_dir() {
+        use std::path::Path;
+        let (a, b) = (Path::new("/x/sites/s/build/work/8783aa4e-efb2"), Path::new("/x/sites/s/build/work/8783aa4e-efb2-base"));
+        let msg = |d: &Path| format!("退出码 1\nMissing {}/deploy/publish.env\nCopy deploy/publish.env.example to deploy/publish.env and fill in the SSH fields.", d.display());
+        assert!(super::same_failure_in(&msg(a), a, &msg(b), b));
+        assert!(!super::same_failure(&msg(a), &msg(b)), "不换目录就比不上（iepto 被误判成改动引起的）");
+        assert!(!super::same_failure_in(&msg(a), a, "退出码 1\ni18n: 6 problem(s)", b));
+    }
+
+    #[tokio::test]
+    async fn the_deploy_scripts_ignored_local_config_is_lent_to_the_dry_run() {
+        let main = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let m = main.path();
+        std::fs::create_dir_all(m.join("scripts")).unwrap();
+        std::fs::create_dir_all(m.join("deploy")).unwrap();
+        std::fs::write(m.join("scripts/publish.sh"), "config_file=${CFG:-$root_dir/deploy/publish.env}\n. data/big.db\n").unwrap();
+        std::fs::write(m.join("deploy/publish.env"), "IEPTO_SSH_TARGET=deploy@example\n").unwrap();
+        std::fs::write(m.join("deploy/tracked.env"), "x").unwrap();
+        std::fs::write(m.join(".gitignore"), "deploy/publish.env\n").unwrap();
+        for a in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]] {
+            crate::site_git::git(m, a, "").await.unwrap();
+        }
+        std::fs::create_dir_all(wt.path().join("scripts")).unwrap();
+        std::fs::copy(m.join("scripts/publish.sh"), wt.path().join("scripts/publish.sh")).unwrap();
+        let site: crate::sites::Site = serde_json::from_value(serde_json::json!({"id": "s", "name": "s", "source": "local", "created_at": 0, "updated_at": 0, "local_dir": m.to_string_lossy(), "deploy": {"mode": "vps", "command": "scripts/publish.sh publish"}})).unwrap();
+        let lent = super::lend_local_config(&site, wt.path()).await;
+        assert_eq!(lent, vec!["deploy/publish.env".to_string()], "只拷 git 忽略、脚本点名的小文件");
+        assert!(wt.path().join("deploy/publish.env").is_file());
+        assert!(!wt.path().join("deploy/tracked.env").exists());
+    }
+
+    #[test]
     fn preflight_failures_compare_by_where_they_stopped() {
         let base = "退出码 1\n自检结果: 6 通过 / 0 失败\n还原后: clean ✓\n2026/11/30 10:14:48 build: open data/snapshot.json: no such file or directory";
         let same = "退出码 1\n自检结果: 6 通过 / 0 失败\n还原后: clean ✓\n2026/11/30 11:02:01 build: open data/snapshot.json: no such file or directory";
@@ -1025,8 +1058,15 @@ pub async fn deploy_preflight(site: &Site, dir: &Path, job: &Job) -> Result<(), 
     env.push(("PATH".into(), format!("{}:{path}", bin.display())));
     let app_dir = site.app_dir(dir);
     let cmd = confirmed_command(&site.deploy.command, &site.domain, &script_text(&site.deploy.command, &app_dir)).unwrap_or_else(|| site.deploy.command.clone());
+    let lent = lend_local_config(site, dir).await;
+    if !lent.is_empty() {
+        job.line(&format!("发布脚本要读的本地配置（git 不管、检出的目录里没有）从站点文件夹拷一份进来，空跑完删掉：{}", lent.join("、")));
+    }
     job.line(&format!("合并前空跑一遍发布脚本（{}）：断网，上传前的本地检查照常跑，走到连服务器那一步就停", cmd.trim()));
     let r = job.shell(&format!("/usr/bin/sandbox-exec -p '{PREFLIGHT_SANDBOX}' /bin/sh -c '{}'", cmd.replace('\'', "'\\''")), &app_dir, &env, STEP_TIMEOUT).await;
+    for f in &lent {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
     if let Ok(at) = std::fs::read_to_string(&mark) {
         job.line(&format!("发布脚本的本地检查都过了，空跑停在「{}」", at.trim().chars().take(80).collect::<String>()));
         return Ok(());
@@ -1034,9 +1074,64 @@ pub async fn deploy_preflight(site: &Site, dir: &Path, job: &Job) -> Result<(), 
     r.map_err(|e| format!("发布脚本上传前的检查没过（合并前空跑）：{e}"))
 }
 
+/// 发布脚本里点名要读、站点文件夹里有、git 忽略所以检出的目录里没有的小文件（iepto 的 deploy/publish.env：服务器地址这类连接信息）：
+/// 空跑前从站点文件夹拷进检出的目录（拷贝，脚本改不到原件），返回拷了哪些，空跑完删掉。
+/// 不然脚本第一步就停在「Missing deploy/publish.env」，后面的测试、构建一样都跑不到，空跑等于没跑
+async fn lend_local_config(site: &Site, dir: &Path) -> Vec<String> {
+    let Ok(main) = crate::site_git::code_dir(site, None) else { return Vec::new() };
+    if main == dir {
+        return Vec::new();
+    }
+    let app = site.app_dir(dir);
+    let script = script_text(&site.deploy.command, &app);
+    let mut out: Vec<String> = Vec::new();
+    for tok in script.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))) {
+        // `$root_dir/deploy/publish.env` 拆出来是 `root_dir/deploy/publish.env`：从每个 `/` 之后试，找站点文件夹里真有的那个
+        let starts = std::iter::once(0).chain(tok.match_indices('/').map(|(i, _)| i + 1));
+        for i in starts {
+            let rel = tok[i..].trim_start_matches("./");
+            if rel.is_empty() || !rel.contains('/') || rel.contains("..") || out.iter().any(|o| o == rel) {
+                continue;
+            }
+            let src = main.join(rel);
+            let small = std::fs::metadata(&src).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024);
+            if !small || dir.join(rel).exists() {
+                continue;
+            }
+            if !crate::site_git::git(&main, &["check-ignore", "-q", "--", rel], "").await.is_ok_and(|o| o.ok) {
+                continue;
+            }
+            if let Some(parent) = dir.join(rel).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&src, dir.join(rel)).is_ok() {
+                out.push(rel.to_string());
+            }
+            break;
+        }
+    }
+    out
+}
+
 /// 两次空跑是不是卡在同一个地方：比最后三行输出，数字、临时目录不算区别。
 /// excxh：改动前的代码卡在「build: open data/snapshot.json」（数据没提交进仓库，检出的目录里没有，这个站空跑只能走到这），
 /// 改动后卡在更前面的翻译检查「i18n: 6 problem(s)」——不一样，就是这次改动引起的
+/// 两边的报错里各自带着自己的检出目录（iepto：「Missing …/work/<条目>/deploy/publish.env」和「…/work/<条目>-base/…」），先把目录换掉再比
+pub fn same_failure_in(a: &str, a_dir: &Path, b: &str, b_dir: &Path) -> bool {
+    // 脚本里 `cd … && pwd` 拿到的是解析过链接的真实路径，两种写法都换
+    let strip = |s: &str, d: &Path| {
+        let mut s = s.to_string();
+        for p in [d.to_path_buf(), std::fs::canonicalize(d).unwrap_or_default()] {
+            let p = p.to_string_lossy().to_string();
+            if p.len() > 1 {
+                s = s.replace(&p, "<dir>");
+            }
+        }
+        s
+    };
+    same_failure(&strip(a, a_dir), &strip(b, b_dir))
+}
+
 pub fn same_failure(a: &str, b: &str) -> bool {
     let norm = |s: &str| -> Vec<String> {
         let lines: Vec<String> = s
