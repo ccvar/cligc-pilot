@@ -1542,6 +1542,17 @@ const MONEY_WORDS: &[&str] = &["referral", "invite", "affiliate", "promo", "coup
 /// 「推荐计划规则」这类页面，网址里天然带 referral / affiliate，但它们是给读者核对规则的来源，不是推荐链接。
 const INFO_PATHS: &[&str] = &["/help", "/support", "/faq", "/learn", "/blog", "/academy", "/announcement", "/news", "/terms", "/legal", "/docs", "/rules", "/zendesk", "/hc/"];
 
+/// 网址里含推荐词、但本身是普通英文词的段：promotion 含 promo，可它是「活动 / 推广」页（Bitget 把防钓鱼的「官方验证通道」
+/// 也放在 /promotion/official-verification 下），不带推荐人标识，挣不到钱。带 ?ref= / 推荐词参数的照样算
+const PLAIN_WORDS: &[&str] = &["promotion", "promotions", "promotional"];
+
+/// 网址里有没有推荐词：按字母数字切段，去掉 PLAIN_WORDS 里的整段再找
+fn url_has_money_word(url: &str) -> bool {
+    let kept: Vec<&str> = url.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|t| !PLAIN_WORDS.contains(t)).collect();
+    let rest = kept.join("/");
+    MONEY_WORDS.iter().any(|w| rest.contains(w))
+}
+
 /// 外部链接是不是说明页（见 INFO_PATHS）：只看路径，不看域名和查询参数
 fn info_page_url(url: &str) -> bool {
     let path = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
@@ -1560,7 +1571,7 @@ pub fn money_atoms(line: &str) -> Vec<String> {
     for t in line.split(seps).filter(|t| !t.is_empty()) {
         let l = t.to_lowercase();
         // 带推荐词的外部链接算推荐链接，但帮助中心、常见问题这类说明页不算（带 ?ref= 的照样算，不管路径）
-        if l.contains("?ref=") || l.contains("&ref=") || l.contains("/go/") || (l.starts_with("http") && MONEY_WORDS.iter().any(|w| l.contains(w)) && !info_page_url(&l)) {
+        if l.contains("?ref=") || l.contains("&ref=") || l.contains("/go/") || (l.starts_with("http") && url_has_money_word(&l) && !info_page_url(&l)) {
             out.push(drop_tracking(t.trim_end_matches(['.', ';', ':', '!'])));
         }
     }
@@ -2805,7 +2816,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 35;
+pub const RULES_V: u32 = 36;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3427,6 +3438,12 @@ mod sitemap_tests {
     fn go_links_with_another_source_tag_are_not_new_referrals() {
         // scneo：站里本来就有 /go/okx?src=别的文章，新文章用 /go/okx?src=okx-withdraw-usdt 不是新推荐链接
         assert_eq!(money_atoms("先 [注册欧易](/go/okx?src=okx-withdraw-usdt)，再看教程"), vec!["/go/okx".to_string()]);
+        // stockcex：Bitget 的防钓鱼「官方验证通道」放在 /promotion/ 下，不是推荐链接；promo 码、带推荐参数的活动页照样算
+        assert!(money_atoms("打开[官方验证通道](https://www.bitget.com/zh-CN/promotion/official-verification)。").is_empty());
+        assert_eq!(money_atoms("[领奖](https://www.bitget.com/zh-CN/promotion/welcome?ref=ABC)").len(), 1);
+        assert_eq!(money_atoms("[活动](https://x.com/promo/abc)").len(), 1);
+        assert_eq!(money_atoms("[券](https://x.com/signup?promoCode=AB12)").len(), 1);
+        assert_eq!(money_atoms("[推荐](https://www.bitget.com/zh-CN/referral/register?clacCode=AB12)").len(), 1);
         assert_eq!(money_atoms("<a href=\"/go/okx?utm_source=a&ref=ABCD\">"), vec!["/go/okx?ref=ABCD".to_string()]);
         // udneo：?l=fr 只选语言，推荐码由 Worker 按站点配置加
         assert_eq!(money_atoms("via [Binance](/go/binance?l=fr) et"), vec!["/go/binance".to_string()]);
