@@ -14,7 +14,7 @@ export const BASE_STOPS: Stop[] = [
  * Claude Code: low / medium / high / xhigh / max
  * Grok CLI: none / minimal / low / medium / high / xhigh / max
  * Codex 常规模型: low / medium / high
- * GPT-6 Astra / Sol（Codex 通道）: low / medium / high / xhigh / max / ultra
+ * GPT-6 / 6.1 / 6.2 的 Astra / Sol / Terra（Codex 通道）: low / medium / high / xhigh / max / ultra
  * GPT-6 Luna（Codex 通道）: low / medium / high / xhigh / max
  */
 export const CLAUDE_STOPS: Stop[] = [
@@ -56,8 +56,8 @@ export function stopsFor(brain: string, model: string, protocol?: ApiProtocol): 
   if (brain.startsWith('api:')) return apiStops(protocol, model);
   if (brain === 'claude') return CLAUDE_STOPS;
   if (brain === 'grok') return GROK_STOPS;
-  if (brain === 'codex' && (model === 'gpt-6-astra' || model === 'gpt-6-sol')) return CODEX_ASTRA_STOPS;
-  if (brain === 'codex' && model === 'gpt-6-luna') return CODEX_LUNA_STOPS;
+  if (brain === 'codex' && /^gpt-6(\.\d+)?-(astra|sol|terra)$/.test(model)) return CODEX_ASTRA_STOPS;
+  if (brain === 'codex' && /^gpt-6(\.\d+)?-luna$/.test(model)) return CODEX_LUNA_STOPS;
   return BASE_STOPS;
 }
 

@@ -77,7 +77,7 @@ export function permOptsFor(brain: string, ssh = false) {
   return permOpts.map((o) => (o.value === 'ask' || o.value === 'auto') ? { ...o, disabled: true, sub: 'Codex 不支持逐命令确认' } : o);
 }
 export function customsOf(b: string): string[] { return b.startsWith('api:') ? [] : (b === 'codex' ? launcher.prefs.customCodexIds : b === 'grok' ? launcher.prefs.customGrokIds : launcher.prefs.customClaudeIds) ?? []; }
-// 会话大小/用量：上下文按「厂商 + 模型」估算——Codex 暂以缓存默认窗口 272k 估算，
+// 会话大小/用量：上下文按「厂商 + 模型」估算——Codex 按缓存默认窗口估算（272k，6.2 Sol / 6.1 Sol / 6.1 Terra 是 500k），
 // 并非模型容量或当前会话确认值（Astra 缓存另有 max_context_window=872000）；Grok 4.5 / 4.6 500k
 //（ACP initialize 的 totalContextTokens 实测值）。Claude 当前 Sonnet / Opus / Fable 是 1M；
 // Haiku 4.5 仍是 200k。旧版或无法识别的自定义 Claude ID 保守按 200k。
@@ -87,7 +87,8 @@ export function customsOf(b: string): string[] { return b.startsWith('api:') ? [
 //   `-5` 这一支（sonnet-5 / opus-5 / fable-5）没有第三段版本号，别套 `-4-[6-9]` 那种写法。
 function ctxLimit(brain: string, model = ''): number {
   if (brain.startsWith('api:')) return 0; // Capability is not inferable from a custom model ID.
-  if (brain === 'codex') return 272000;
+  // codex 缓存里 GPT-6.2 Sol、6.1 Sol / Terra 的默认窗口是 500k，其余 272k
+  if (brain === 'codex') return /^gpt-6\.[12]-(sol|terra)$/.test(model.trim()) ? 500000 : 272000;
   if (brain === 'grok') return 500000;
   const id = (model.trim() || 'sonnet').toLowerCase();
   if (id === 'sonnet' || id === 'opus' || id.includes('fable') || id.includes('mythos')) return 1_000_000;
@@ -148,8 +149,10 @@ const CLAUDE_MODELS = [
   { value: 'claude-opus-5-5', label: 'Opus 5.5', sub: '最新 Opus · 1M 上下文' },
   { value: 'claude-opus-5', label: 'Opus 5', sub: '主力 · Opus 5 · 1M 上下文' },
   { value: 'claude-opus-4-8', label: 'Opus 4.8', sub: '上一代 Opus · 1M 上下文' },
-  { value: 'claude-fable-5-1', label: 'Fable 5.1', sub: '旗舰 · 最新 Fable · 1M 上下文' },
-  { value: 'claude-fable-5', label: 'Fable 5', sub: '上一代 Fable · 1M 上下文' },
+  // claude-fable-5-2 要 Claude Code ≥ 2.1.290，旧版 CLI 直接报 400「does not support this model」，升级 CLI 即可
+  { value: 'claude-fable-5-2', label: 'Fable 5.2', sub: '旗舰 · 最新 Fable · 1M 上下文' },
+  { value: 'claude-fable-5-1', label: 'Fable 5.1', sub: '上一代 Fable · 1M 上下文' },
+  { value: 'claude-fable-5', label: 'Fable 5', sub: '更早的 Fable · 1M 上下文' },
   { value: 'haiku', label: 'Haiku', sub: '最快 · 当前 Haiku 4.5 · 200k 上下文' },
 ];
 // Codex 档位 = 具体模型 ID（-c model=）。首项「跟随 Codex 默认」= 不覆盖本地 codex 配置。
@@ -157,9 +160,14 @@ const CLAUDE_MODELS = [
 const CODEX_MODELS = [
   { value: '', label: '跟随 Codex 默认', sub: '用本地 codex 配置' },
   // 菜单展示官方模型容量；不要把 Codex 缓存默认窗口当成模型上限。
+  // GPT-6.2 / 6.1 取自本机 codex 模型清单（codex 0.166，2026-12）
+  { value: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', sub: '最新旗舰 · 复杂编程与专业任务' },
+  { value: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', sub: '最新 · 编程与日常主力' },
+  { value: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', sub: '高效 · 擅长看图' },
+  { value: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', sub: '上一代 · 编程与日常' },
   // https://developers.openai.com/api/docs/models/gpt-6-astra
-  { value: 'gpt-6-astra', label: 'GPT-6 Astra', sub: '最新旗舰 · 1.05M 模型上下文' },
-  { value: 'gpt-6-sol', label: 'GPT-6 Sol', sub: '编程与复杂任务 · 1.05M 模型上下文' },
+  { value: 'gpt-6-astra', label: 'GPT-6 Astra', sub: '上一代旗舰 · 1.05M 模型上下文' },
+  { value: 'gpt-6-sol', label: 'GPT-6 Sol', sub: '更早 · 1.05M 模型上下文' },
   { value: 'gpt-6-luna', label: 'GPT-6 Luna', sub: '快速轻量 · 1.05M 模型上下文' },
   // GPT-5.6 三分档（2026-07 GA）：裸 "gpt-5.6" 在 ChatGPT 订阅通道会被拒，必须用分档 ID；
   // 且要求 codex CLI ≥0.144（旧版报「requires a newer version of Codex」，升级 CLI 即可）。
