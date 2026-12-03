@@ -2610,15 +2610,17 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     // 超大改动永远不自动；新页面按托管设置决定。第 1–4 档仍按白名单。
     let managed = crate::managed::load(&ctx.state().data_dir).rules_for(&site.id);
     // 新加的推荐链接 / 码 / 字段里，改动前的站点本来就有的（换个位置再引用）不算新增
+    // 推荐判定看的改动：链到本站自己的完整网址按站内链接算（见 managed::self_links_relative）
+    let money_diff = crate::managed::self_links_relative(&diff, &site.domain);
     let mut known = Vec::new();
     if level >= 5 {
-        for a in crate::managed::added_money_atoms(&diff).into_iter().take(40) {
+        for a in crate::managed::added_money_atoms(&money_diff).into_iter().take(40) {
             if crate::site_git::git(&wt, &["grep", "-q", "-F", "-e", &a, &base_sha, "--"], "").await.is_ok_and(|o| o.ok) {
                 known.push(a);
             }
         }
         // 这次新起的推荐字段 / 变量名（改动前的代码里从没有过这个名字）：挂不上已有的推荐码，也不用拦
-        'names: for (a, names) in crate::managed::bare_money_names(&diff).into_iter().take(20) {
+        'names: for (a, names) in crate::managed::bare_money_names(&money_diff).into_iter().take(20) {
             if known.contains(&a) {
                 continue;
             }
@@ -2658,7 +2660,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         }
     }
     rules.key_uses = &key_uses;
-    let mut blocks = if level >= 5 { crate::managed::verdict(&diff, &rules) } else { Vec::new() };
+    let mut blocks = if level >= 5 { crate::managed::verdict(&money_diff, &rules) } else { Vec::new() };
     // 只改了线上文档（content_skill）、方案不是「稳妥」：「改的是线上正文」不算拦截原因，文档照别的规则判，
     // 都过了就自动试运行、写入、验收（见下面上线那步）。content_api 照样记在条目上，自动写入没成功时卡片上还有按钮
     let docs_auto = level >= 5 && crate::managed::content_auto(&diff, rules.tier);

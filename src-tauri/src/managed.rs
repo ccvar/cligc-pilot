@@ -1657,6 +1657,36 @@ pub fn money_name_in(lines: &str, last: &str) -> bool {
     })
 }
 
+/// 指向本站自己的完整网址换成站内相对链接（https://iepto.com/en/guides/x → /en/guides/x），推荐判定前用：
+/// 站内文章链接本来就不算推荐链接（见 `money_atoms`），但 AI 有时写成带域名的完整网址，原来就被当成
+/// 「带推荐词的外部链接」拦下（iepto 的 OKX 注册教程链到自己的 /en/guides/exchange-referral-code-rules）。
+/// 本站的 /go/ 跳转、带 ?ref= 的照样算推荐链接；只认整个主机名（iepto.com.evil.com 不换）
+pub fn self_links_relative(diff: &str, domain: &str) -> String {
+    let d = domain.trim().trim_end_matches('/').to_ascii_lowercase();
+    let d = d.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+    if d.is_empty() || !d.contains('.') {
+        return diff.to_string();
+    }
+    let mut out = diff.to_string();
+    for scheme in ["https://", "http://"] {
+        for host in [format!("www.{d}"), d.to_string()] {
+            let from = format!("{scheme}{host}/");
+            // 大小写不敏感地找主机名
+            let mut res = String::with_capacity(out.len());
+            let lower = out.to_ascii_lowercase();
+            let mut i = 0;
+            while let Some(j) = lower[i..].find(&from) {
+                res.push_str(&out[i..i + j]);
+                res.push('/');
+                i += j + from.len();
+            }
+            res.push_str(&out[i..]);
+            out = res;
+        }
+    }
+    out
+}
+
 /// 改动里新加的推荐内容（链接、码、字段）：上线前查一下改动前的站点里有没有，已有的（比如换个位置再引用 refCode）不算新增。
 pub fn added_money_atoms(diff: &str) -> Vec<String> {
     let mut v: Vec<String> = split_diff(diff).iter().flat_map(|f| f.added.iter().flat_map(|a| money_atoms(a))).collect();
@@ -2816,7 +2846,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 36;
+pub const RULES_V: u32 = 37;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3449,6 +3479,14 @@ mod sitemap_tests {
         assert_eq!(money_atoms("via [Binance](/go/binance?l=fr) et"), vec!["/go/binance".to_string()]);
         assert_eq!(money_atoms("[x](/go/okx?l=fr&code=ABCD)"), vec!["/go/okx?code=ABCD".to_string()]);
         assert_eq!(money_atoms("https://www.okx.com/join?ref=ABCD"), vec!["https://www.okx.com/join?ref=ABCD".to_string()]);
+        // 链到本站自己的文章：换成相对链接后不算；本站的 /go/ 跳转和 ?ref= 照算；别的主机名不换
+        let d = "+[Binance, OKX and Bybit referral code rules](https://iepto.com/en/guides/exchange-referral-code-rules)\n+[x](https://WWW.iepto.com/go/okx?ref=AB12)\n+[y](https://iepto.com.evil.com/referral/x)";
+        let r = self_links_relative(d, "iepto.com");
+        assert!(money_atoms(r.lines().next().unwrap()).is_empty(), "{r}");
+        assert_eq!(money_atoms(r.lines().nth(1).unwrap()).len(), 1, "{r}");
+        assert!(r.contains("https://iepto.com.evil.com/referral/x"), "{r}");
+        assert_eq!(money_atoms(r.lines().nth(2).unwrap()).len(), 1);
+        assert_eq!(self_links_relative(d, ""), d);
         let d = "diff --git a/src/content/posts/new.md b/src/content/posts/new.md\nnew file mode 100644\n--- /dev/null\n+++ b/src/content/posts/new.md\n@@ -0,0 +1 @@\n+先 [注册欧易](/go/okx?src=new)。\n";
         let known = vec!["/go/okx".to_string()];
         let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &known, generated: &[], build_scripts: None, deps: &[], key_uses: &[] };
