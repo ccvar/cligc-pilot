@@ -39,6 +39,35 @@ pub struct PageQuality {
     /// 已有页面：改动前就有、这次没变差的问题（不拦，只记下来）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited: Vec<String>,
+    /// 数据页：判的正文大半是生成页面时才填的数据位（〔…〕），判断模型看不到具体数值，
+    /// 「回答问题」「信息量」两项只记分不拦（见 DATA_SLOT_SHARE）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub templated: bool,
+}
+
+/// 正文里数据位（〔…〕）占到这个比例算数据页。excxf 的币对比较页（Go 模板 + 代码里的多语种句子）判出来
+/// 「回答问题」1.5、「信息量」1.1 被拦，答案、例子、费率差全在〔数据〕里；同一页在本地跑起来、数值填好后
+/// 再判是 3.0 / 2.8。手写的页面偶尔插个站名、日期，占比在几个百分点以内
+const DATA_SLOT_SHARE: f64 = 0.1;
+
+/// 数据位占正文的比例：〔…〕的个数 /（〔…〕的个数 + 其余文字量）
+fn slot_share(text: &str) -> f64 {
+    let mut slots = 0usize;
+    let mut rest = String::with_capacity(text.len());
+    let mut it = text.split('〔');
+    rest.push_str(it.next().unwrap_or(""));
+    for part in it {
+        match part.split_once('〕') {
+            Some((_, after)) => {
+                slots += 1;
+                rest.push(' ');
+                rest.push_str(after);
+            }
+            None => rest.push_str(part),
+        }
+    }
+    let total = slots + crate::managed::text_units(&rest);
+    if total == 0 { 0.0 } else { slots as f64 / total as f64 }
 }
 
 // 初始阈值：按你的数据再调
@@ -105,12 +134,13 @@ fn quality_questions(has_target: bool) -> Value {
 /// 按阈值判一页：返回没过的原因（给人看的话）。
 fn quality_reasons(q: &PageQuality) -> Vec<String> {
     let mut r = Vec::new();
-    if let Some(a) = q.answers {
+    // 数据页：回答问题、信息量靠的是生成时填进去的数值，判断模型看不到，这两项不拦
+    if let Some(a) = q.answers.filter(|_| !q.templated) {
         if a < MIN_ANSWERS {
             r.push(format!("没把目标搜索问题讲清楚（{a:.1}/3）"));
         }
     }
-    if q.substance < MIN_SUBSTANCE {
+    if q.substance < MIN_SUBSTANCE && !q.templated {
         r.push(format!("空话多、具体信息少（{:.1}/3）", q.substance));
     }
     if q.on_topic < MIN_ON_TOPIC {
@@ -276,6 +306,7 @@ async fn score_text(jev: &Jev, site: &Site, positioning: &str, target: &str, fil
         on_topic: score(&a, "on_topic").unwrap_or(3.0),
         unsourced: noul(&a, "unsourced").unwrap_or(0.0),
         leftover: noul(&a, "leftover").unwrap_or(0.0),
+        templated: slot_share(text) >= DATA_SLOT_SHARE,
         ..Default::default()
     };
     q.reasons = quality_reasons(&q);
@@ -499,7 +530,7 @@ mod tests {
     use crate::site_ops::Opportunity;
 
     fn page(answers: Option<f64>, substance: f64, on_topic: f64, unsourced: f64, leftover: f64) -> PageQuality {
-        let mut q = PageQuality { page: "src/content/a.md".into(), answers, substance, on_topic, unsourced, leftover, reasons: vec![], inherited: vec![] };
+        let mut q = PageQuality { page: "src/content/a.md".into(), answers, substance, on_topic, unsourced, leftover, reasons: vec![], inherited: vec![], templated: false };
         q.reasons = quality_reasons(&q);
         q
     }
@@ -514,6 +545,27 @@ mod tests {
         assert!(page(None, 2.4, 2.8, 0.1, 0.8).reasons[0].contains("写给编辑或 AI"));
         let bad = page(Some(0.8), 1.0, 2.8, 0.1, 0.02);
         assert_eq!(gate_verdict(&[bad.clone(), page(None, 2.5, 2.5, 0.0, 0.0)]), format!("src/content/a.md：{}", bad.reasons.join("、")));
+    }
+
+    #[test]
+    fn data_pages_are_not_blocked_on_what_their_data_slots_hide() {
+        // excxf 币对比较页：答案、例子、费率差全是生成时填的数据，判断模型看到的是〔数据〕
+        let data = "On 〔数据〕, 〔数据〕 coins can be withdrawn from both 〔数据〕 and 〔数据〕. 〔数据〕 charges less for 〔数据〕 of them, 〔数据〕 for 〔数据〕, and 〔数据〕 cost the same.\n\
+            Taking 〔数据〕 as an example: withdrawing once a week, 〔数据〕 saves 〔数据〕 〔数据〕 each time, about 〔数据〕 〔数据〕 a year at current fees.";
+        assert!(slot_share(data) >= DATA_SLOT_SHARE, "{}", slot_share(data));
+        // 手写页面偶尔插个站名、日期：不算
+        let prose = "〔SiteName〕 compares withdrawal fees. Each exchange prices every coin and network on its own and changes those prices on its own schedule, \
+            so the two fee lists rarely match. Fees are charged in the coin you withdraw, so the two figures in a row compare directly. Updated 〔Date〕.";
+        assert!(slot_share(prose) < DATA_SLOT_SHARE, "{}", slot_share(prose));
+        assert_eq!(slot_share("没有数据位的正文"), 0.0);
+        let mut q = page(Some(1.4), 1.1, 3.0, 0.1, 0.4);
+        assert_eq!(q.reasons.len(), 2);
+        q.templated = true;
+        assert!(quality_reasons(&q).is_empty());
+        // 另外三项照拦
+        q.on_topic = 0.4;
+        q.leftover = 0.9;
+        assert_eq!(quality_reasons(&q).len(), 2);
     }
 
     #[test]

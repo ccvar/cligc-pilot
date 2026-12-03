@@ -2840,6 +2840,9 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             match crate::jev_checks::check_pages(&jev, site, &positioning, &item.opp.page, &target, &wt, &pages, &before).await {
                 Ok(quality) => {
                     let why = crate::jev_checks::gate_verdict(&quality);
+                    for q in quality.iter().filter(|q| q.templated) {
+                        job.line(&format!("{} 的正文大半是生成页面时才填的数据（〔…〕），判断模型看不到具体数值：「回答问题」「信息量」只记分不拦，相关度、来源、遗留说明照查", q.page));
+                    }
                     let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| i.quality = quality.clone());
                     let inherited: Vec<String> = quality.iter().flat_map(|q| q.inherited.iter().map(move |r| format!("{}：{r}", q.page))).collect();
                     if why.is_empty() {
