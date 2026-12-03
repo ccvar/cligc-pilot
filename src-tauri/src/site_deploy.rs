@@ -385,6 +385,26 @@ fn routes_only_failure(log: &str) -> bool {
 #[cfg(test)]
 mod routes_failure_tests {
     #[test]
+    fn the_dry_run_sandbox_blocks_ports_that_were_already_listening() {
+        let ns = "Active Internet connections (including servers)\nProto Recv-Q Send-Q  Local Address          Foreign Address        (state)\ntcp4       0      0  127.0.0.1.7897         *.*                    LISTEN\ntcp46      0      0  *.8080                 *.*                    LISTEN\ntcp6       0      0  ::1.631                *.*                    LISTEN\ntcp4       0      0  192.168.1.5.50000      1.2.3.4.443            ESTABLISHED\n";
+        assert_eq!(super::listening_ports(ns).into_iter().collect::<Vec<_>>(), vec![631, 7897, 8080]);
+        #[cfg(target_os = "macos")]
+        {
+            let p = super::preflight_sandbox();
+            assert!(p.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
+            // 真跑一次：本机临时起的服务连得上，外网连不上
+            if std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = l.local_addr().unwrap().port();
+                let p = p.replace(&format!("(deny network-outbound (remote ip \"localhost:{port}\"))"), "");
+                let ok = |target: &str| std::process::Command::new("/usr/bin/sandbox-exec").args(["-p", &p, "/usr/bin/nc", "-z", "-G", "3", target.split(':').next().unwrap(), target.split(':').nth(1).unwrap()]).status().is_ok_and(|s| s.success());
+                assert!(ok(&format!("127.0.0.1:{port}")), "测试自己起的本机服务要连得上");
+                assert!(!ok("1.1.1.1:443"), "外网不许连");
+            }
+        }
+    }
+
+    #[test]
     fn preflight_failures_in_two_checkouts_ignore_the_checkout_dir() {
         use std::path::Path;
         let (a, b) = (Path::new("/x/sites/s/build/work/8783aa4e-efb2"), Path::new("/x/sites/s/build/work/8783aa4e-efb2-base"));
@@ -1016,9 +1036,29 @@ async fn deploy_vps(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, 
     Ok(())
 }
 
-/// 发布脚本空跑时的沙盒：不许连任何网络地址（本机代理也不行，不然 curl 经 127.0.0.1 的代理照样出得去），只留 unix socket。
-/// sandbox-exec 是 macOS 自带的
-const PREFLIGHT_SANDBOX: &str = "(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote unix-socket))";
+/// 发布脚本空跑时的沙盒（sandbox-exec 是 macOS 自带的）：不许连外网；本机的连接放行——测试自己起的服务（stocknas 的 Go 测试用
+/// httptest 在 127.0.0.1 上起服务再去连，全拦掉测试就成片失败，改动前的代码也一样，判成了改动引起的）；
+/// 但空跑开始前本机已经在监听的端口（代理 127.0.0.1:7897、开着的开发服务器、数据库）都拦掉，不然经本机代理照样出得去。
+/// 端口用 netstat 列（lsof 看不到别的用户起的进程，代理常常就是那样跑的）
+fn preflight_sandbox() -> String {
+    let mut p = String::from("(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote unix-socket))(allow network-outbound (remote ip \"localhost:*\"))");
+    let out = std::process::Command::new("/usr/sbin/netstat").args(["-an", "-p", "tcp"]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    for port in listening_ports(&out) {
+        p.push_str(&format!("(deny network-outbound (remote ip \"localhost:{port}\"))"));
+    }
+    p
+}
+
+/// netstat -an 里正在监听的 TCP 端口（127.0.0.1.7897、*.8080、::1.631 这些的末段）
+fn listening_ports(netstat: &str) -> std::collections::BTreeSet<u16> {
+    netstat
+        .lines()
+        .filter(|l| l.split_whitespace().last() == Some("LISTEN"))
+        .filter_map(|l| l.split_whitespace().nth(3)?.rsplit('.').next()?.parse().ok())
+        .collect()
+}
+
+
 /// 空跑时换成「记一笔就停」的命令：连服务器、传文件、调云服务的。走到它们就说明上传前的本地步骤都过了
 const PREFLIGHT_STOPS: &[&str] = &["ssh", "scp", "sftp", "rsync", "sshpass", "curl", "wget", "wrangler", "vercel", "netlify", "firebase", "aws", "gcloud", "gsutil", "az", "fly", "flyctl", "heroku", "docker", "kubectl", "lftp", "ftp", "rclone", "s3cmd", "nc"];
 
@@ -1048,7 +1088,9 @@ pub async fn deploy_preflight(site: &Site, dir: &Path, job: &Job) -> Result<(), 
         Ok(())
     };
     for n in PREFLIGHT_STOPS {
-        write(n, &stop)?;
+        // ssh -G（只解析配置就退出）、-V（版本）不连服务器：stocknas 的发布脚本测试拿真的 ssh -G 核对拼出来的参数
+        let body = if *n == "ssh" { format!("for a in \"$@\"; do case \"$a\" in -G|-V) exec /usr/bin/ssh \"$@\";; esac; done\n{stop}") } else { stop.clone() };
+        write(n, &body)?;
     }
     let git = crate::brains::resolve_bin("git");
     let git = if Path::new(&git).is_file() { git } else { "/usr/bin/git".to_string() };
@@ -1056,6 +1098,8 @@ pub async fn deploy_preflight(site: &Site, dir: &Path, job: &Job) -> Result<(), 
     let mut env = build_env(site, dir, job);
     let path = env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
     env.push(("PATH".into(), format!("{}:{path}", bin.display())));
+    // 代理变量去掉：外网本来就断了，留着只会让程序去连本机的代理端口（已拦）
+    env.extend(PROXY_VARS.iter().map(|k| (k.to_string(), crate::site_jobs::UNSET_ENV.to_string())));
     let app_dir = site.app_dir(dir);
     let cmd = confirmed_command(&site.deploy.command, &site.domain, &script_text(&site.deploy.command, &app_dir)).unwrap_or_else(|| site.deploy.command.clone());
     let lent = lend_local_config(site, dir).await;
@@ -1063,7 +1107,7 @@ pub async fn deploy_preflight(site: &Site, dir: &Path, job: &Job) -> Result<(), 
         job.line(&format!("发布脚本要读的本地配置（git 不管、检出的目录里没有）从站点文件夹拷一份进来，空跑完删掉：{}", lent.join("、")));
     }
     job.line(&format!("合并前空跑一遍发布脚本（{}）：断网，上传前的本地检查照常跑，走到连服务器那一步就停", cmd.trim()));
-    let r = job.shell(&format!("/usr/bin/sandbox-exec -p '{PREFLIGHT_SANDBOX}' /bin/sh -c '{}'", cmd.replace('\'', "'\\''")), &app_dir, &env, STEP_TIMEOUT).await;
+    let r = job.shell(&format!("/usr/bin/sandbox-exec -p '{}' /bin/sh -c '{}'", preflight_sandbox(), cmd.replace('\'', "'\\''")), &app_dir, &env, STEP_TIMEOUT).await;
     for f in &lent {
         let _ = std::fs::remove_file(dir.join(f));
     }
