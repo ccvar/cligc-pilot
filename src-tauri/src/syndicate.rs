@@ -246,8 +246,16 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// 站点最近一次构建的产物（GitHub 来源在 `<站点数据>/deploy` 里构建；本地来源在代码目录里）。
+/// 优先使用最近一次成功发布留下的产物，手动构建的本地站点仍从代码目录读。
 pub(crate) fn built_out(state: &AppState, site: &crate::sites::Site) -> Result<PathBuf, String> {
+    let site_dir = state.sites.data_dir(&site.id);
+    if site.source == "local" && crate::site_deploy::load_history(&site_dir).into_iter().find(|r| r.ok).is_some_and(|r| r.isolated) {
+        let dir = crate::site_deploy::isolated_deploy_dir(&site_dir);
+        let out = crate::site_make::out_dir(&site.app_dir(&dir), &site.build.out_dir);
+        if out.join("index.html").is_file() {
+            return Ok(out);
+        }
+    }
     let deploy = state.sites.build_dir(&site.id).join("deploy");
     let from_deploy = crate::site_make::out_dir(&site.app_dir(&deploy), &site.build.out_dir);
     if from_deploy.join("index.html").is_file() {

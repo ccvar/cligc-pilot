@@ -1,6 +1,6 @@
 //! 站点构建与上线：由 Pilot 自己执行（模型拿不到 Cloudflare Token）。
 //! 流程：准备代码 → 安装依赖 → 构建 → 检查（任何一条失败都不上传）→ 上传（wrangler）→ IndexNow。
-//! GitHub 来源在 `<站点数据>/deploy` 的工作树里构建默认分支的最新提交；本地来源直接在用户文件夹里构建。
+//! GitHub 来源和本地托管发布用独立工作树；手动「构建并上线」仍能发布本地文件夹当前内容。
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +34,9 @@ pub struct DeployRecord {
     pub duration: u64,
     #[serde(default)]
     pub dirty: bool,
+    /// 本地站点按指定提交在独立工作树里构建。
+    #[serde(default)]
+    pub isolated: bool,
     /// 线上验收的结果；attention＝不回滚、但要核对的问题。
     #[serde(default)]
     pub checks: Vec<crate::site_verify::Check>,
@@ -297,6 +300,42 @@ pub async fn prepare_github(site: &Site, gh: &Connection, site_dir: &Path, job: 
     Ok(dir)
 }
 
+pub(crate) fn isolated_deploy_dir(site_dir: &Path) -> PathBuf {
+    crate::sites::build_root(site_dir).join("deploy-local")
+}
+
+async fn prepare_local_commit(repo: &Path, dir: &Path, commit: &str) -> Result<(), String> {
+    // 只接受已解析的提交，避免空提交或其他 ref 让发布静默换成主分支最新版本。
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("没有可构建的明确提交".into());
+    }
+    crate::site_git::worktree_at(repo, dir, commit, None).await?;
+    crate::site_git::clean_ignored(dir).await;
+    Ok(())
+}
+
+async fn prepare_deploy_code(
+    site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, commit: Option<&str>,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let gh = conns.get(&site.gh_conn_id).ok();
+    if site.source == "local" {
+        let main = crate::site_git::code_dir(site, None)?;
+        if let Some(commit) = commit {
+            let dir = isolated_deploy_dir(site_dir);
+            job.line(&format!("在独立工作目录构建提交 {}", commit.chars().take(7).collect::<String>()));
+            prepare_local_commit(&main, &dir, commit).await?;
+            return Ok((dir, Some(site_dir.join("install-local.stamp"))));
+        }
+        return Ok((main, None));
+    }
+    if site.source == "github" && site.deploy.mode != "vps" {
+        let gh = gh.ok_or("站点的 GitHub 连接不存在")?;
+        let dir = prepare_github(site, &gh, site_dir, job).await?;
+        return Ok((dir, Some(site_dir.join("install.stamp"))));
+    }
+    Ok((crate::site_git::code_dir(site, gh.as_ref())?, None))
+}
+
 pub struct BuildOutcome {
     pub dir: PathBuf,
     pub out: PathBuf,
@@ -558,19 +597,20 @@ pub async fn run_deploy(
     job: Job,
     trigger: &str,
 ) -> Result<DeployRecord, String> {
-    let r = deploy_with(&site, &conns, &site_dir, &job, trigger, None).await;
+    let r = deploy_with(&site, &conns, &site_dir, &job, trigger, None, None).await;
     job.finish(&r.as_ref().map(|_| ()).map_err(|e| e.clone()));
     r
 }
 
 /// 在一个已有作业里构建并上线（运营任务、回滚复用它）；不结束作业。记录写进部署历史。
 /// `spec`：这次要验收的页面（运营改动由调用方给出）；没给就只验收首页和构建产物里有变化的页面。
-pub async fn deploy_with(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, trigger: &str, spec: Option<crate::site_verify::Spec>) -> Result<DeployRecord, String> {
+pub async fn deploy_with(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, trigger: &str, spec: Option<crate::site_verify::Spec>, commit: Option<&str>) -> Result<DeployRecord, String> {
     let started = now();
     let mut rec = DeployRecord { id: uuid::Uuid::new_v4().to_string(), ts: started, trigger: trigger.into(), ..Default::default() };
     // 只有「构建并上线」（run_deploy，不带 spec）弹过确认框。运营上线也可能记成 manual（调度自动重新上线就是），它没人确认过，不能替你提交
     let confirmed = spec.is_none() && trigger == "manual";
-    let result = deploy_inner(site, conns, site_dir, job, &mut rec, spec.unwrap_or_default()).await;
+    rec.isolated = site.source == "local" && commit.is_some();
+    let result = deploy_inner(site, conns, site_dir, job, &mut rec, spec.unwrap_or_default(), commit).await;
     if result.is_ok() && rec.dirty && confirmed {
         commit_shipped(site, &mut rec, job).await;
     }
@@ -707,12 +747,20 @@ pub async fn live_build(site: &Site, site_dir: &Path) -> Result<(BuildOutcome, D
     if last.commit.is_empty() || last.dirty {
         return Err("上次上线的不是一个干净的提交".into());
     }
-    let code = if site.source == "github" { crate::sites::build_root(site_dir).join("deploy") } else { crate::site_git::code_dir(site, None)? };
+    let code = if site.source == "github" {
+        crate::sites::build_root(site_dir).join("deploy")
+    } else {
+        let main = crate::site_git::code_dir(site, None)?;
+        if crate::site_git::head_sha(&main).await != last.commit {
+            return Err("代码在上次上线后有新提交".into());
+        }
+        if !crate::site_git::is_clean(&main).await {
+            return Err("代码有没提交的改动".into());
+        }
+        if last.isolated { isolated_deploy_dir(site_dir) } else { main }
+    };
     if crate::site_git::head_sha(&code).await != last.commit {
-        return Err("代码在上次上线后有新提交".into());
-    }
-    if site.source != "github" && !crate::site_git::is_clean(&code).await {
-        return Err("代码有没提交的改动".into());
+        return Err("构建目录不再是上次上线的提交".into());
     }
     let dir = site.app_dir(&code);
     let out = dir.join(&site.build.out_dir);
@@ -733,6 +781,7 @@ pub async fn run_republish(site: Site, conns: ConnStore, site_dir: PathBuf, job:
         let (built, last) = live_build(&site, &site_dir).await.inspect_err(|_| job.step("prepare", "failed", ""))?;
         rec.commit = last.commit.clone();
         rec.message = last.message.clone();
+        rec.isolated = last.isolated;
         job.step("prepare", "ok", &format!("和线上同一版 {}，不重新构建", last.commit.get(..7).unwrap_or_default()));
         add_verify_files(&site, &site_dir, &built.out, &job);
         let cf = conns.get(&site.deploy.cf_conn_id).map_err(|_| "请先在站点设置里选择 Cloudflare 连接".to_string())?;
@@ -791,12 +840,12 @@ pub async fn run_check(site: Site, conns: ConnStore, site_dir: PathBuf, job: Job
     result
 }
 
-async fn deploy_inner(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, rec: &mut DeployRecord, mut spec: crate::site_verify::Spec) -> Result<(), String> {
+async fn deploy_inner(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, rec: &mut DeployRecord, mut spec: crate::site_verify::Spec, commit: Option<&str>) -> Result<(), String> {
     if !matches!(site.deploy.mode.as_str(), "direct" | "workers" | "vps") {
         return Err("这个站点不是由 Pilot 直接上传部署的".into());
     }
     if site.deploy.mode == "vps" {
-        deploy_vps(site, conns, site_dir, job, rec).await?;
+        deploy_vps(site, conns, site_dir, job, rec, commit).await?;
         spec.domain = site.domain.clone();
         let rep = crate::site_verify::run(&spec, job, true).await;
         return finish_verify(job, rec, &rep);
@@ -807,19 +856,12 @@ async fn deploy_inner(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job
     let cf = conns.get(&site.deploy.cf_conn_id).map_err(|_| "请先在站点设置里选择 Cloudflare 连接".to_string())?;
     // 准备代码
     job.step("prepare", "running", "");
-    let (dir, stamp) = match site.source.as_str() {
-        "github" => {
-            let gh = conns.get(&site.gh_conn_id).map_err(|_| "站点的 GitHub 连接不存在".to_string())?;
-            let dir = prepare_github(site, &gh, site_dir, job).await.inspect_err(|_| job.step("prepare", "failed", ""))?;
-            (dir, Some(site_dir.join("install.stamp")))
-        }
-        _ => (crate::site_git::code_dir(site, None).inspect_err(|_| job.step("prepare", "failed", ""))?, None),
-    };
-    let is_git = dir.join(".git").exists();
-    if is_git {
+    let (dir, stamp) = prepare_deploy_code(site, conns, site_dir, job, commit).await
+        .inspect_err(|_| job.step("prepare", "failed", ""))?;
+    if dir.join(".git").exists() {
         rec.commit = crate::site_git::head_sha(&dir).await;
         rec.message = crate::site_git::head_subject(&dir).await;
-        rec.dirty = site.source == "local" && !crate::site_git::is_clean(&dir).await;
+        rec.dirty = site.source == "local" && !rec.isolated && !crate::site_git::is_clean(&dir).await;
     }
     job.step(
         "prepare",
@@ -989,17 +1031,18 @@ pub fn deploy_blocker(site: &Site, conns: &ConnStore) -> Option<String> {
     Some(format!("{NOT_DEPLOYABLE}{why}"))
 }
 
-async fn deploy_vps(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, rec: &mut DeployRecord) -> Result<(), String> {
+async fn deploy_vps(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, rec: &mut DeployRecord, commit: Option<&str>) -> Result<(), String> {
     let ssh = conns.get(&site.deploy.ssh_conn_id).map_err(|_| "请先在站点设置里选择部署用的 SSH 连接".to_string())?;
     job.step("prepare", "running", "");
-    let dir = crate::site_git::code_dir(site, conns.get(&site.gh_conn_id).ok().as_ref()).inspect_err(|_| job.step("prepare", "failed", ""))?;
+    let (dir, stamp) = prepare_deploy_code(site, conns, site_dir, job, commit).await
+        .inspect_err(|_| job.step("prepare", "failed", ""))?;
     if dir.join(".git").exists() {
         rec.commit = crate::site_git::head_sha(&dir).await;
         rec.message = crate::site_git::head_subject(&dir).await;
-        rec.dirty = !crate::site_git::is_clean(&dir).await;
+        rec.dirty = !rec.isolated && !crate::site_git::is_clean(&dir).await;
     }
     job.step("prepare", "ok", rec.commit.get(..7).unwrap_or("非 git 目录"));
-    let built = build_and_check(site, &dir, None, job).await?;
+    let built = build_and_check(site, &dir, stamp.as_deref(), job).await?;
     job.step("upload", "running", &format!("{}@{}", ssh.ssh_user, ssh.ssh_host));
     // Pilot 托管：打包上传、原子切换、换跳转规则（服务器由「配置服务器」配好）
     if crate::site_vps_host::managed(site) {
@@ -1228,6 +1271,46 @@ fn missing_args(cmd: &str, out: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn local_deploy_builds_the_requested_commit_without_dirtying_main() {
+        use super::*;
+        use crate::site_git as git;
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("source");
+        let deploy = temp.path().join("deploy-local");
+        let thumbnail = "public/guide-960.webp";
+        std::fs::create_dir_all(main.join("public")).unwrap();
+        git::git_ok(&main, &["init", "-q", "-b", "main"], "").await.unwrap();
+        std::fs::write(main.join(thumbnail), "committed thumbnail").unwrap();
+        std::fs::write(main.join("index.html"), "first version").unwrap();
+        git::git_ok(&main, &["add", "-A"], "").await.unwrap();
+        git::git_commit_ok(&main, &["commit", "-qm", "publish"]).await.unwrap();
+        let release = git::head_sha(&main).await;
+        std::fs::write(main.join("index.html"), "later version").unwrap();
+        git::git_ok(&main, &["add", "index.html"], "").await.unwrap();
+        git::git_commit_ok(&main, &["commit", "-qm", "later version"]).await.unwrap();
+
+        prepare_local_commit(&main, &deploy, &release).await.unwrap();
+        assert_eq!(git::head_sha(&deploy).await, release);
+        assert_eq!(std::fs::read_to_string(deploy.join("index.html")).unwrap(), "first version");
+        // 缩略图生成器重写已跟踪的图片，只会使发布工作树变脏。
+        std::fs::write(deploy.join(thumbnail), "regenerated thumbnail").unwrap();
+        assert!(!git::is_clean(&deploy).await);
+        assert!(git::is_clean(&main).await);
+        assert_eq!(std::fs::read_to_string(main.join(thumbnail)).unwrap(), "committed thumbnail");
+
+        std::fs::write(main.join(thumbnail), "a manual edit").unwrap();
+        let site: Site = serde_json::from_value(serde_json::json!({
+            "id": "test", "name": "test", "source": "local", "created_at": 0, "updated_at": 0,
+        })).unwrap();
+        let (changed, generated) = crate::site_runner::dirty_files(&site, &main).await.unwrap();
+        assert_eq!(changed, vec![thumbnail]);
+        assert!(!generated);
+        prepare_local_commit(&main, &deploy, &release).await.unwrap();
+        assert_eq!(std::fs::read_to_string(deploy.join(thumbnail)).unwrap(), "committed thumbnail");
+        assert_eq!(std::fs::read_to_string(main.join(thumbnail)).unwrap(), "a manual edit");
+    }
+
     #[test]
     fn usage_output_suggests_the_full_command() {
         let out = "退出码 2\nUsage:\n  ./scripts/publish-production.sh prepare\n  ./scripts/publish-production.sh publish --confirm cexqa.com\n  ./scripts/publish-production.sh rollback RELEASE_ID --confirm cexqa.com\n";

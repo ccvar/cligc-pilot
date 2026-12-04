@@ -3124,7 +3124,7 @@ async fn ship_inner(ctx: &Ctx, site: &Site, job: &Job, spec: crate::site_verify:
     let site_dir = ctx.site_dir(&site.id);
     match site.deploy.mode.as_str() {
         "direct" | "workers" | "vps" => {
-            let rec = crate::site_deploy::deploy_with(site, &st.conns, &site_dir, job, trigger, Some(spec)).await?;
+            let rec = crate::site_deploy::deploy_with(site, &st.conns, &site_dir, job, trigger, Some(spec), Some(commit)).await?;
             // 上线的这份产物重新做一次页面体检：修好的结构化数据 / 图片问题立刻从报告里消失，排着的同类任务动手前就知道不用改了
             if let Ok(out) = crate::syndicate::built_out(&st, site) {
                 if crate::page_audit::refresh(site, &site_dir, out).await > 0 {
