@@ -49,6 +49,10 @@ class SettingsState {
   cliUpd = $state<CliUpdateInfo | null>(null);
   cliUpdBusy = $state(false);
   cliUpgrading = $state(false);
+  codexLatest = $state('');
+  codexUpdateRefresh = $state(0);
+  codexUpgradePhase = $state<'idle' | 'confirming' | 'running'>('idle');
+  codexUpgradeResult = $state<{ text: string; error: boolean } | null>(null);
 }
 
 export const settings = new SettingsState();
@@ -109,7 +113,14 @@ export async function copyCmd(cmd: string) {
   catch { say('复制失败，请手动选中命令复制', 'err'); }
 }
 // 手动重新检测：走 redetect_brains（后端先重读登录 shell 的 PATH，再探测）——治「装/登录完仍显示未安装/未登录」。
-export async function refreshBrainsManual() { settings.brainsBusy = true; try { app.brains = await invoke('redetect_brains'); } catch (e) { say(String(e), 'err'); } finally { settings.brainsBusy = false; } void verifyClaude(true); }
+export async function refreshBrainsManual() {
+  settings.brainsBusy = true;
+  try { app.brains = await invoke('redetect_brains'); }
+  catch (e) { say(String(e), 'err'); }
+  finally { settings.brainsBusy = false; }
+  settings.codexUpdateRefresh += 1;
+  void verifyClaude(true);
+}
 function stopAuthWait() { settings.authWaiting = ''; if (settings.authTimer) { clearInterval(settings.authTimer); settings.authTimer = undefined; } }
 export async function authorize(b: Brain) {
   try {
@@ -195,6 +206,35 @@ export async function upgradeCli() {
   } catch (e) { say(String(e), 'err'); }
   finally { settings.cliUpgrading = false; }
 }
+export async function upgradeCodex() {
+  const current = app.brains?.codex;
+  const latest = settings.codexLatest;
+  if (!current?.path || !latest || settings.codexUpgradePhase !== 'idle') return;
+  settings.codexUpgradePhase = 'confirming';
+  try {
+    const yes = await confirmDialog(
+      `升级 Pilot 正在使用的 Codex CLI？\n\n当前：${current.version}\n最新稳定版：${latest}\n路径：${current.path}\n\n安装完成后，请完全退出并重新打开 Pilot，让已有的 Codex 会话使用新版。`,
+      { title: '升级 Codex CLI', kind: 'warning', confirmText: '下载并安装' },
+    );
+    if (!yes) return;
+    settings.codexUpgradeResult = null;
+    settings.codexUpgradePhase = 'running';
+    const output = await invoke<string>('upgrade_codex_cli', { target: current.path });
+    await refreshBrains();
+    settings.codexUpdateRefresh += 1;
+    const installed = app.brains?.codex.version;
+    if (installed && installed !== current.version) {
+      settings.codexUpgradeResult = { text: `已更新到 ${installed}。请重新打开 Pilot。`, error: false };
+    } else {
+      const detail = output.trim().split('\n').filter(Boolean).slice(-2).join(' · ');
+      settings.codexUpgradeResult = { text: `未检测到 Codex 版本变化。${detail ? ` ${detail}` : '请刷新后再检查。'}`, error: true };
+    }
+  } catch (e) {
+    settings.codexUpgradeResult = { text: `升级失败：${String(e)}`, error: true };
+  } finally {
+    settings.codexUpgradePhase = 'idle';
+  }
+}
 /** 重新绑定：先 headless 退出当前账号，再走原有授权终端登录新账号（等待轮询复用 authorize）。 */
 export async function rebind(b: Brain) {
   const ok = await confirmDialog('先退出当前账号，再在终端里登录新账号。退出后，正在用这个客户端的对话要等新账号登录好才能继续。', { title: '重新绑定账号', kind: 'warning', confirmText: '退出并重新绑定' });
@@ -208,6 +248,7 @@ export async function rebind(b: Brain) {
 }
 
 export function initSettings() {
+  const installedCodex = $derived(app.brains?.codex.version);
   $effect(() => {
     if (!settings.setupAddOpen) return;
     const onDoc = (e: MouseEvent) => {
@@ -246,4 +287,16 @@ export function initSettings() {
   // 尤其 checkCliUpdate 查不到（离线 / 没有 npm）时 cliUpd 一直是 null，会无限重查、把页面卡死。
   $effect(() => { if (settings.setupOpen) untrack(() => void verifyClaude()); });
   $effect(() => { if (settings.setupOpen && app.brains?.claude.found && !settings.cliUpd) untrack(() => void checkCliUpdate()); });
+  $effect(() => {
+    if (!settings.setupOpen) return;
+    void settings.codexUpdateRefresh;
+    const installed = installedCodex;
+    settings.codexLatest = '';
+    if (!installed) return;
+    let active = true;
+    void invoke<string | null>('check_codex_update', { installed }).then((latest) => {
+      if (active) settings.codexLatest = latest ?? '';
+    }).catch(() => { /* 离线时保留本机版本。 */ });
+    return () => { active = false; };
+  });
 }

@@ -3481,6 +3481,37 @@ async fn check_claude_update() -> Result<CliUpdateInfo, String> {
     })
 }
 
+/// 只查询 Codex 的稳定发布版本。用户安装独立 CLI 时也不需要 npm。
+#[tauri::command]
+async fn check_codex_update(installed: String) -> Result<Option<String>, String> {
+    let Some((version, current)) = installed
+        .split_whitespace()
+        .find_map(|part| agent::parse_version_triplet(part).map(|version| (part, version)))
+    else {
+        return Ok(None);
+    };
+    #[derive(serde::Deserialize)]
+    struct PublishedVersion {
+        version: String,
+    }
+    let published = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?
+        .get("https://registry.npmjs.org/@openai%2Fcodex/latest")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| e.to_string())?
+        .json::<PublishedVersion>()
+        .await
+        .map_err(|e| e.to_string())?;
+    let prerelease = version.split('+').next().is_some_and(|v| v.contains('-'));
+    let newer = agent::parse_version_triplet(&published.version)
+        .is_some_and(|latest| latest > current || (latest == current && prerelease));
+    Ok(newer.then_some(published.version))
+}
+
 /// 执行升级：对 **PATH 里第一个** claude 跑它自带的 `update`。
 /// 前端必须先弹确认（会改本机环境），这里只负责执行并把原始输出回传 —— 包括多安装警告那类
 /// 信息，别替用户吞掉。
@@ -3490,7 +3521,20 @@ async fn upgrade_claude_cli() -> Result<String, String> {
         .first()
         .cloned()
         .ok_or_else(|| "PATH 上找不到 claude".to_string())?;
-    let out = tokio::process::Command::new(&target)
+    run_cli_update(&target).await
+}
+
+#[tauri::command]
+async fn upgrade_codex_cli(target: String) -> Result<String, String> {
+    let current = brains::resolve_bin("codex");
+    if target != current || !std::path::Path::new(&current).is_file() {
+        return Err("Pilot 使用的 Codex 路径已变化。请刷新本地客户端后再升级。".into());
+    }
+    run_cli_update(&current).await
+}
+
+async fn run_cli_update(target: &str) -> Result<String, String> {
+    let out = tokio::process::Command::new(target)
         .arg("update")
         .output()
         .await
@@ -5058,7 +5102,9 @@ pub fn run() {
             set_conversation_effort,
             set_conversation_fast,
             check_claude_update,
+            check_codex_update,
             upgrade_claude_cli,
+            upgrade_codex_cli,
             list_pending_permits,
             respond_permit,
             site_cmds::detect_site_folder,

@@ -17,7 +17,7 @@
   import RefreshIcon from '$lib/components/icons/RefreshIcon.svelte';
   import UpdateIcon from '$lib/components/icons/UpdateIcon.svelte';
   import ConnectionMark from '$lib/components/icons/ConnectionMark.svelte';
-  import { settings, refreshBrainsManual, authorize, rebind, upgradeCli, saveClaudeToken, closeClaudeToken, installClaude, installCodex, installGrok, copyCmd, removeCustom, addCustom } from '$lib/state/settings.svelte.js';
+  import { settings, refreshBrainsManual, authorize, rebind, upgradeCli, upgradeCodex, saveClaudeToken, closeClaudeToken, installClaude, installCodex, installGrok, copyCmd, removeCustom, addCustom } from '$lib/state/settings.svelte.js';
   import { SHEET_WIDTH, CLAUDE_INSTALL_CMD, GROK_INSTALL_CMD, keystoreName, isMainWindow } from '$lib/state/env';
   import { openCfConnect } from '$lib/state/cloudflare.svelte.js';
   import { openGhConnect } from '$lib/state/github.svelte.js';
@@ -172,9 +172,18 @@
           <div class="brain-row">
             <span class="brain-ic"><BrainIcon brain={r.b} size={18} /></span>
             <span class="brain-main"><b>{r.name}</b>
-              <small>{#if !r.st.found}未安装{:else if r.st.logged_in === false}未登录{:else}{r.st.version || '已就绪'}{#if r.b === 'claude' && settings.cliUpd?.has_update} · <span class="cli-new">新版 {settings.cliUpd.latest}</span>{/if}{/if}</small></span>
+              <small>
+                {#if !r.st.found}未安装{:else if r.st.logged_in === false}未登录{:else}{r.st.version || '已就绪'}{/if}
+                {#if r.b === 'claude' && r.st.found && r.st.logged_in !== false && settings.cliUpd?.has_update}
+                  · <span class="cli-new">新版 {settings.cliUpd.latest}</span>
+                {:else if r.b === 'codex' && r.st.found && settings.codexLatest}
+                  · <span class="cli-new">新版 {settings.codexLatest}</span>
+                {/if}
+              </small></span>
             <span class="brain-dot"><span class="dot {r.st.found && r.st.logged_in && !(r.b === 'claude' && settings.claudeVerify === 'bad') ? 'ok' : r.st.found ? 'warn' : 'off'}"></span></span>
-            {#if r.st.found && r.st.logged_in === false}
+            {#if r.b === 'codex' && settings.codexUpgradePhase === 'running'}
+              <span class="cli-progress" role="status"><span class="wr-spin" aria-hidden="true"></span>升级中…</span>
+            {:else if r.st.found && r.st.logged_in === false}
               {#if r.b === 'claude'}
                 <span class="brain-auth-actions">
                   <button
@@ -202,8 +211,18 @@
                 aria-label={`升级 Claude Code 到 ${settings.cliUpd.latest}`}
                 data-tip={`升级到 ${settings.cliUpd.latest}\n${settings.cliUpd.target}${settings.cliUpd.all.length > 1 ? `\nPATH 上有 ${settings.cliUpd.all.length} 份，只有这个生效` : ''}`}>
                 {#if settings.cliUpgrading}<span class="wr-spin"></span>{:else}<UpdateIcon size={14} />{/if}
-              </button>{/if}
+              </button>
+            {:else if r.b === 'codex' && r.st.found && settings.codexLatest}
+              <button class="cli-upg" onclick={() => void upgradeCodex()} disabled={settings.codexUpgradePhase !== 'idle'}
+                aria-label={`升级 Codex 到 ${settings.codexLatest}`}
+                data-tip={`升级到 ${settings.codexLatest}\n${r.st.path}`}>
+                <UpdateIcon size={14} />
+              </button>
+            {/if}
           </div>
+          {#if r.b === 'codex'}
+            <div class="cli-result" role="status" class:err={settings.codexUpgradeResult?.error}>{settings.codexUpgradeResult?.text ?? ''}</div>
+          {/if}
           {#if r.b === 'claude' && settings.claudeTokenOpen}
             <div class="claude-token-form">
               <div class="claude-token-copy">
@@ -456,6 +475,11 @@
   .cli-upg { flex: none; width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; border: none; background: none; border-radius: 7px; color: var(--ok); cursor: pointer; }
   .cli-upg:hover:not(:disabled) { background: #f1efe9; }
   .cli-upg:disabled { color: var(--faint); cursor: default; }
+  .cli-progress { flex: none; display: inline-flex; align-items: center; color: var(--ok); font-size: 12px; white-space: nowrap; }
+  .cli-progress .wr-spin, .cli-upg .wr-spin { border-color: currentColor; border-right-color: transparent; }
+  .cli-upg .wr-spin { margin-right: 0; }
+  .cli-result:not(:empty) { padding: 0 14px 8px 46px; color: var(--ok); font-size: 12px; overflow-wrap: anywhere; }
+  .cli-result.err { color: var(--err); }
   .verify-bad { color: #b45309; font-size: 10px; font-weight: 550; white-space: nowrap; }
   .verify-checking { color: var(--faint); font-size: 10px; white-space: nowrap; }
   .brain-ic { flex: none; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; }
