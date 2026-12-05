@@ -454,13 +454,13 @@ mod routes_failure_tests {
     }
 
     #[tokio::test]
-    async fn the_deploy_scripts_ignored_local_config_is_lent_to_the_dry_run() {
+    async fn isolated_vps_scripts_can_read_local_publish_config_and_it_is_removed_afterward() {
         let main = tempfile::tempdir().unwrap();
         let wt = tempfile::tempdir().unwrap();
         let m = main.path();
         std::fs::create_dir_all(m.join("scripts")).unwrap();
         std::fs::create_dir_all(m.join("deploy")).unwrap();
-        std::fs::write(m.join("scripts/publish.sh"), "config_file=${CFG:-$root_dir/deploy/publish.env}\n. data/big.db\n").unwrap();
+        std::fs::write(m.join("scripts/publish.sh"), "root_dir=$(pwd)\nconfig_file=${CFG:-$root_dir/deploy/publish.env}\n. \"$config_file\"\ntest \"$IEPTO_SSH_TARGET\" = deploy@example\n").unwrap();
         std::fs::write(m.join("deploy/publish.env"), "IEPTO_SSH_TARGET=deploy@example\n").unwrap();
         std::fs::write(m.join("deploy/tracked.env"), "x").unwrap();
         std::fs::write(m.join(".gitignore"), "deploy/publish.env\n").unwrap();
@@ -472,8 +472,13 @@ mod routes_failure_tests {
         let site: crate::sites::Site = serde_json::from_value(serde_json::json!({"id": "s", "name": "s", "source": "local", "created_at": 0, "updated_at": 0, "local_dir": m.to_string_lossy(), "deploy": {"mode": "vps", "command": "scripts/publish.sh publish"}})).unwrap();
         let lent = super::lend_local_config(&site, wt.path()).await;
         assert_eq!(lent, vec!["deploy/publish.env".to_string()], "只拷 git 忽略、脚本点名的小文件");
-        assert!(wt.path().join("deploy/publish.env").is_file());
+        assert_eq!(std::fs::read_to_string(wt.path().join("deploy/publish.env")).unwrap(), "IEPTO_SSH_TARGET=deploy@example\n");
         assert!(!wt.path().join("deploy/tracked.env").exists());
+        #[cfg(unix)]
+        assert!(std::process::Command::new("/bin/sh").arg("scripts/publish.sh").current_dir(wt.path()).status().unwrap().success());
+        super::remove_lent_config(wt.path(), &lent);
+        assert!(!wt.path().join("deploy/publish.env").exists());
+        assert!(m.join("deploy/publish.env").is_file());
     }
 
     #[test]
@@ -1063,7 +1068,11 @@ async fn deploy_vps(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, 
     if confirmed.is_some() {
         job.line(&format!("发布脚本要求确认域名，这次带上 --confirm {}", site.domain));
     }
-    job.shell(confirmed.as_deref().unwrap_or(&site.deploy.command), &app_dir, &env, STEP_TIMEOUT).await.map_err(|e| {
+    // Git 检出里没有本机的 publish.env；和合并前空跑一样，只临时提供脚本点名的配置。
+    let lent = if rec.isolated { lend_local_config(site, &dir).await } else { Vec::new() };
+    let result = job.shell(confirmed.as_deref().unwrap_or(&site.deploy.command), &app_dir, &env, STEP_TIMEOUT).await;
+    remove_lent_config(&dir, &lent);
+    result.map_err(|e| {
         job.step("upload", "failed", "");
         match missing_args(&site.deploy.command, &e) {
             Some(full) => format!("发布失败：发布命令少了参数。脚本的用法是「{full}」，现在设的是「{}」。改好发布命令再重新上线（脚本的完整输出见日志）", site.deploy.command.trim()),
@@ -1151,9 +1160,7 @@ pub async fn deploy_preflight(site: &Site, dir: &Path, job: &Job) -> Result<(), 
     }
     job.line(&format!("合并前空跑一遍发布脚本（{}）：断网，上传前的本地检查照常跑，走到连服务器那一步就停", cmd.trim()));
     let r = job.shell(&format!("/usr/bin/sandbox-exec -p '{}' /bin/sh -c '{}'", preflight_sandbox(), cmd.replace('\'', "'\\''")), &app_dir, &env, STEP_TIMEOUT).await;
-    for f in &lent {
-        let _ = std::fs::remove_file(dir.join(f));
-    }
+    remove_lent_config(dir, &lent);
     if let Ok(at) = std::fs::read_to_string(&mark) {
         job.line(&format!("发布脚本的本地检查都过了，空跑停在「{}」", at.trim().chars().take(80).collect::<String>()));
         return Ok(());
@@ -1162,7 +1169,7 @@ pub async fn deploy_preflight(site: &Site, dir: &Path, job: &Job) -> Result<(), 
 }
 
 /// 发布脚本里点名要读、站点文件夹里有、git 忽略所以检出的目录里没有的小文件（iepto 的 deploy/publish.env：服务器地址这类连接信息）：
-/// 空跑前从站点文件夹拷进检出的目录（拷贝，脚本改不到原件），返回拷了哪些，空跑完删掉。
+/// 执行脚本前从站点文件夹拷进检出的目录（拷贝，脚本改不到原件），调用方执行完删除。
 /// 不然脚本第一步就停在「Missing deploy/publish.env」，后面的测试、构建一样都跑不到，空跑等于没跑
 async fn lend_local_config(site: &Site, dir: &Path) -> Vec<String> {
     let Ok(main) = crate::site_git::code_dir(site, None) else { return Vec::new() };
@@ -1198,6 +1205,12 @@ async fn lend_local_config(site: &Site, dir: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+fn remove_lent_config(dir: &Path, lent: &[String]) {
+    for rel in lent {
+        let _ = std::fs::remove_file(dir.join(rel));
+    }
 }
 
 /// 两次空跑是不是卡在同一个地方：比最后三行输出，数字、临时目录不算区别。
