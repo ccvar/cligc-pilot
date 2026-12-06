@@ -3509,14 +3509,25 @@ async fn verify_failed(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, reason:
     log_item(ctx, site, "watch_failed", &item, &format!("上线后验收没通过：{why}，自动回滚"));
     job.line(&format!("线上验收没通过（{why}），自动回滚"));
     if let Err(e) = rollback(ctx, site, job, item_id).await {
-        pause_site(ctx, site, &format!("自动回滚失败：{e}"));
-        ctx.notify(&format!("{} · 回滚失败，已暂停托管", site.name), &item.opp.title);
+        // 回滚上去了、改动前的代码照样打不开同样的页面：问题不在这次改动，是站点自己（服务器、数据库、数据采集）。
+        // dexgc 币安页上线后 503，回滚后还是 503，十几分钟后自己好了；原来写成「自动回滚也失败了」，像是改动把站点弄坏了
+        let site_side = same_pages_broken(&why, &e);
+        let (title, note) = if site_side {
+            (
+                "站点自己出了问题，已暂停托管",
+                format!("上线后验收没通过（{why}）。回滚到改动前的代码后还是一样（{e}），所以不是这次改动造成的，是站点本身（服务器、数据库或数据采集）出了问题。已暂停这个站点的托管：先看看线上，页面恢复后到托管里恢复这个站点，这条改动可以再让 AI 改一次重新上线。"),
+            )
+        } else {
+            ("回滚失败，已暂停托管", format!("上线后验收没通过（{why}），自动回滚也失败了（{e}）。已暂停这个站点的托管，请尽快检查线上。"))
+        };
+        pause_site(ctx, site, &if site_side { format!("上线后验收没通过，回滚后同样的页面还是打不开（{e}）：站点自己的问题") } else { format!("自动回滚失败：{e}") });
+        ctx.notify(&format!("{} · {title}", site.name), &item.opp.title);
         let _ = site_ops::update_item(&site_dir, item_id, now(), |i| {
             i.status = "failed".into();
-            i.note = format!("上线后验收没通过（{why}），自动回滚也失败了（{e}）。已暂停这个站点的托管，请尽快检查线上。");
+            i.note = note.clone();
         });
         ctx.emit_queue(&site.id);
-        return Err(format!("{reason}；自动回滚也失败了：{e}。已暂停这个站点的托管，请尽快检查线上"));
+        return Err(note);
     }
     // 这次一起上线的「之前合并没上线」的条目也可能就是坏的那条：在主条回退之后按合并的先后倒着一并回退（先退新的不容易冲突），
     // 标失败，再上线一次；不然下一次上线它又搭车、再把无辜的改动回滚一遍
@@ -3575,6 +3586,24 @@ async fn verify_failed(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, reason:
 }
 
 /// 暂停一个站点的托管（回滚都失败了，网站可能处在坏的状态，需要人来看）。
+/// 验收报的打不开的页面（「/en/venues/binance 返回 503；/zh/… 返回 503」里「返回」前面那个路径）
+fn broken_pages(s: &str) -> std::collections::BTreeSet<String> {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    words
+        .windows(2)
+        .filter(|w| w[1] == "返回")
+        .filter_map(|w| w[0].rsplit(['：', '（', '；', ':', '(', ';']).next())
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 回滚后的验收报的打不开的页面，上线后的验收也都报过：改动前的代码一样坏，不是改动的问题
+fn same_pages_broken(after_deploy: &str, after_rollback: &str) -> bool {
+    let back = broken_pages(after_rollback);
+    !back.is_empty() && back.is_subset(&broken_pages(after_deploy))
+}
+
 fn pause_site(ctx: &Ctx, site: &Site, why: &str) {
     let data_dir = ctx.state().data_dir.clone();
     let _ = crate::managed::modify(&data_dir, |c| {
@@ -6032,6 +6061,16 @@ mod tests {
         assert!(super::waiting_for_deploy(&format!("自动上线失败：{}{}", crate::site_deploy::NOT_DEPLOYABLE, crate::site_vps::NO_KEY)));
         assert!(!super::waiting_for_deploy("自动上线失败：和主分支上的改动冲突了，合不进去"));
         assert!(!super::waiting_for_deploy(crate::site_vps::NO_KEY));
+    }
+
+    #[test]
+    fn a_rollback_that_breaks_the_same_pages_clears_the_change() {
+        let deploy = "/en/venues/binance 返回 503；/zh/venues/binance 返回 503";
+        assert_eq!(broken_pages(deploy).into_iter().collect::<Vec<_>>(), vec!["/en/venues/binance", "/zh/venues/binance"]);
+        assert!(same_pages_broken(deploy, "线上验收没通过：/en/venues/binance 返回 503"));
+        // 回滚后坏的是别的页面、或者回滚本身没做成（合并冲突、发布失败）：照原来说回滚失败
+        assert!(!same_pages_broken(deploy, "线上验收没通过：/en/venues/okx 返回 500"));
+        assert!(!same_pages_broken(deploy, "发布失败：退出码 1"));
     }
 
     #[test]

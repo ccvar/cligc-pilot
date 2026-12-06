@@ -173,6 +173,10 @@ export function friendly(e: unknown): string {
  *  和对话里的 turnErrorHint 同一组判断，只是说法按「让 AI 改」这个场景写。 */
 export function opsErrorHint(text: string): { text: string; billing: string; settings: boolean } | null {
   if (!text) return null;
+  // 上线、发布、验收这些步骤的失败不是模型服务的错：dexgc 上线后验收「/en/venues/binance 返回 503」
+  // 原来被认成「模型服务商那边暂时出了问题」。页面状态码（「返回 503」）也先去掉再认
+  if (/^(上线后验收没通过|线上验收没通过|发布失败|已合并进主分支|合并前空跑|自动回滚)/.test(text.trim())) return null;
+  text = text.replace(/返回\s*\d{3}/g, '');
   const billing = /anthropic/i.test(text) ? 'https://console.anthropic.com/settings/billing'
     : /openai|gpt/i.test(text) ? 'https://platform.openai.com/settings/organization/billing/overview'
     : /deepseek/i.test(text) ? 'https://platform.deepseek.com/top_up'
