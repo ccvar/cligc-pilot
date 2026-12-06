@@ -100,6 +100,59 @@ pub struct OpsState {
     /// 运营任务里发现站点自己构建不过（改动前的代码在同样环境里也不过）：（时间，原因）。之后有一次构建通过就清掉
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_broken: Option<(u64, String)>,
+    /// 上线后验收没过、回滚后同样的页面还是打不开（站点自己的问题）而暂停的托管：（暂停时间，打不开的页面网址）。
+    /// 调度每 15 分钟复查一次这些页面，都能打开了就自动恢复托管（见 site_down_recheck）；你手动启停托管时清掉
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_down: Option<(u64, Vec<String>)>,
+}
+
+/// 站点自己出问题暂停托管后，多久复查一次那几个页面
+const SITE_DOWN_RECHECK: u64 = 15 * 60;
+
+/// 手动启停托管时调用：之后不再自动恢复（你停的就是你停的）
+pub fn clear_site_down(site_dir: &Path) {
+    let mut s = load_state(site_dir);
+    if s.site_down.take().is_some() {
+        save_state(site_dir, &s);
+    }
+}
+
+/// 该复查了吗：记着站点自己出问题的暂停，离上次复查（或暂停）过了 15 分钟
+fn site_down_due(st: &OpsState, now: u64) -> bool {
+    let Some((at, pages)) = &st.site_down else { return false };
+    let last = st.last.get("site_down_check").copied().unwrap_or(0).max(*at);
+    !pages.is_empty() && now >= last + SITE_DOWN_RECHECK
+}
+
+/// 复查站点自己出问题而暂停托管的那几个页面：都能打开了就恢复托管；托管已经不在暂停（你手动恢复过）就清掉记录
+async fn site_down_recheck(ctx: Ctx, site_id: String) {
+    let st = ctx.state();
+    let dir = st.sites.data_dir(&site_id);
+    let mut state = load_state(&dir);
+    let Some((_, pages)) = state.site_down.clone() else { return };
+    state.last.insert("site_down_check".into(), now());
+    save_state(&dir, &state);
+    let Ok(site) = st.sites.get(&site_id) else { return };
+    let cfg = crate::managed::load(&st.data_dir);
+    let stopped = cfg.groups.iter().any(|g| g.sites.contains(&site_id) && g.stopped.contains(&site_id));
+    if !stopped {
+        clear_site_down(&dir);
+        return;
+    }
+    for u in &pages {
+        if !crate::site_verify::opens(u).await {
+            return;
+        }
+    }
+    let _ = crate::managed::modify(&st.data_dir, |c| {
+        if let Some(g) = c.groups.iter_mut().find(|g| g.sites.contains(&site_id)) {
+            g.stopped.retain(|x| x != &site_id);
+        }
+    });
+    clear_site_down(&dir);
+    let paths = pages.iter().map(|u| path_of(u)).collect::<Vec<_>>().join("、");
+    log(&ctx, &site, "resumed", "自动恢复托管", &format!("之前打不开的 {paths} 都能打开了，站点恢复正常，接着托管"), "");
+    ctx.notify(&format!("{} · 站点恢复正常，已自动恢复托管", site.name), &paths);
 }
 
 fn set_env_broken(site_dir: &Path, why: Option<String>) {
@@ -3515,11 +3568,17 @@ async fn verify_failed(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, reason:
         let (title, note) = if site_side {
             (
                 "站点自己出了问题，已暂停托管",
-                format!("上线后验收没通过（{why}）。回滚到改动前的代码后还是一样（{e}），所以不是这次改动造成的，是站点本身（服务器、数据库或数据采集）出了问题。已暂停这个站点的托管：先看看线上，页面恢复后到托管里恢复这个站点，这条改动可以再让 AI 改一次重新上线。"),
+                format!("上线后验收没通过（{why}）。回滚到改动前的代码后还是一样（{e}），所以不是这次改动造成的，是站点本身（服务器、数据库或数据采集）出了问题。已暂停这个站点的托管：先看看线上，页面恢复后 Pilot 会自动恢复托管（每 15 分钟复查一次那几个页面），这条改动可以再让 AI 改一次重新上线。"),
             )
         } else {
             ("回滚失败，已暂停托管", format!("上线后验收没通过（{why}），自动回滚也失败了（{e}）。已暂停这个站点的托管，请尽快检查线上。"))
         };
+        if site_side && !site.domain.is_empty() {
+            let pages: Vec<String> = broken_pages(&e).into_iter().map(|p| format!("https://{}{p}", site.domain.trim_end_matches('/'))).collect();
+            let mut st = load_state(&site_dir);
+            st.site_down = Some((now(), pages));
+            save_state(&site_dir, &st);
+        }
         pause_site(ctx, site, &if site_side { format!("上线后验收没通过，回滚后同样的页面还是打不开（{e}）：站点自己的问题") } else { format!("自动回滚失败：{e}") });
         ctx.notify(&format!("{} · {title}", site.name), &item.opp.title);
         let _ = site_ops::update_item(&site_dir, item_id, now(), |i| {
@@ -5801,6 +5860,14 @@ pub fn start_scheduler(app: tauri::AppHandle) {
             crate::serp::schedule(&app);
             // 托管站点里原因和任务无关的失败（中断、没建 git 仓库、模型临时用不了）：不等下一轮，这会儿就放回排队，
             // 不在「需要你」里挂着；真正重做还是按方案节奏
+            // 站点自己出问题暂停的托管：隔 15 分钟复查那几个页面，好了就自动恢复（见 site_down_recheck）
+            for g in mcfg.groups.iter() {
+                for id in g.stopped.iter().filter(|id| g.sites.contains(id)) {
+                    if site_down_due(&load_state(&st.sites.data_dir(id)), now()) {
+                        tauri::async_runtime::spawn(site_down_recheck(ctx.clone(), id.clone()));
+                    }
+                }
+            }
             for g in mcfg.groups.iter().filter(|g| !mcfg.paused && !g.paused) {
                 for id in g.sites.iter().filter(|id| g.active_for(id) && !st.site_jobs.running(id)) {
                     let ready = || st.sites.get(id).is_ok_and(|s| repo_ready(&s));
@@ -6061,6 +6128,17 @@ mod tests {
         assert!(super::waiting_for_deploy(&format!("自动上线失败：{}{}", crate::site_deploy::NOT_DEPLOYABLE, crate::site_vps::NO_KEY)));
         assert!(!super::waiting_for_deploy("自动上线失败：和主分支上的改动冲突了，合不进去"));
         assert!(!super::waiting_for_deploy(crate::site_vps::NO_KEY));
+    }
+
+    #[test]
+    fn a_site_paused_for_its_own_outage_is_rechecked_every_15_minutes() {
+        let mut st = super::OpsState { site_down: Some((1000, vec!["https://dexgc.com/en/venues/binance".into()])), ..Default::default() };
+        assert!(!super::site_down_due(&st, 1000 + 60));
+        assert!(super::site_down_due(&st, 1000 + 15 * 60));
+        st.last.insert("site_down_check".into(), 2000);
+        assert!(!super::site_down_due(&st, 2000 + 60));
+        assert!(super::site_down_due(&st, 2000 + 15 * 60));
+        assert!(!super::site_down_due(&super::OpsState::default(), 99_999));
     }
 
     #[test]

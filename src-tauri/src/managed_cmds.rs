@@ -179,6 +179,8 @@ pub fn set_site_managed_active(state: tauri::State<'_, AppState>, site_id: Strin
     let mut c = managed::load(&state.data_dir);
     let g = c.groups.iter_mut().find(|g| g.sites.contains(&site_id)).ok_or("这个站点不在任何托管方案里")?;
     g.stopped.retain(|x| x != &site_id);
+    // 手动启停过：站点自己出问题时记下的「好了自动恢复」作废（你停的就是你停的）
+    crate::site_runner::clear_site_down(&state.sites.data_dir(&site_id));
     if !active {
         g.stopped.push(site_id.clone());
     }
