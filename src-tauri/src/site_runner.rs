@@ -2545,6 +2545,17 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             }
             ctx.emit_queue(&site.id);
             job.step("ship", "skipped", "AI 查完认为不用改");
+            // 修主分支的任务查完说代码没问题（多半是构建时下载字体 / 依赖之类的网络临时失败）：卡住的改动马上重新上线一次，
+            // 不用等调度半小时后再试、卡片一直挂着「失败了」。再失败不会再开修复任务（同一天只开一次），不会来回打转
+            if item.opp.kind == DEPLOY_FIX {
+                if let Some(s) = site_ops::load_queue(&site_dir).into_iter().filter(stuck_unshipped).max_by_key(|i| i.updated_at) {
+                    job.line("AI 确认主分支的代码本身没问题，上次多半是网络之类的临时失败：马上重新上线卡住的改动");
+                    return match Box::pin(accept(ctx, site, job, &s.id, s.auto)).await {
+                        Ok(m) => Ok(format!("{note}；重新上线：{m}")),
+                        Err(e) => Err(format!("{note}；重新上线还是没成功：{}", brief(&e))),
+                    };
+                }
+            }
             return Ok(note);
         }
         return Err("AI 没有做出任何改动（详见会话）".into());
@@ -3977,9 +3988,14 @@ fn shipped_now(ctx: &Ctx, site: &Site, item_id: &str) -> bool {
     site_ops::load_queue(&ctx.site_dir(&site.id)).iter().any(|i| i.id == item_id && i.status == "deployed")
 }
 
+/// 已经合并进主分支、还没上线的改动
+fn stuck_unshipped(i: &QueueItem) -> bool {
+    i.status == "merged" && i.deployed_at == 0 && !i.merge_sha.is_empty()
+}
+
 /// 合并了、上线没完成的这条该不该再试：隔半小时；在等站点文件夹的不用等时间，文件夹好了就试。
 fn reship_due(i: &QueueItem, now: u64) -> bool {
-    i.status == "merged" && i.deployed_at == 0 && !i.merge_sha.is_empty() && (i.note.contains(LOCAL_NOT_READY) || i.updated_at + 1800 < now)
+    stuck_unshipped(i) && (i.note.contains(LOCAL_NOT_READY) || i.updated_at + 1800 < now)
 }
 
 /// 同样的失败提醒多久内不重复
