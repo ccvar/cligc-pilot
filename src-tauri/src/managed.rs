@@ -2816,7 +2816,8 @@ fn data_line(line: &str) -> bool {
         let ok_lhs = lhs.trim().chars().all(|c| c.is_alphanumeric() || "_$:[]<> ".contains(c));
         // 一行写完的常量对象 / 数组（dzpto 的来源条目 `const OKX_FUNDING = { title: "…", url: "…" };`）：右边照数据行的规矩查
         let rhs = rhs.trim();
-        return ok_lhs && (matches!(rhs, "[" | "{" | "[];" | "{};") || (rhs.starts_with(['{', '[']) && literal_code(rhs)));
+        // 一个字符串常量（dzpto 文章模块开头的 `const description = "…";`，下面对象里再用简写 `description,` 引用）也是数据
+        return ok_lhs && (matches!(rhs, "[" | "{" | "[];" | "{};" | "\"\"" | "\"\";") || (rhs.starts_with(['{', '[']) && literal_code(rhs)));
     }
     literal_code(code)
 }
@@ -2850,7 +2851,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 39;
+pub const RULES_V: u32 = 40;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3791,6 +3792,11 @@ mod tests {
         b2.push("guides.js".into());
         assert!(verdict(&d("src/content/hans/guides.js", "    title: \"OKX 和币安手续费差多少\","), &Rules { build_scripts: Some(&b2), ..r }).is_empty());
         assert!(why(&d("src/content/hans/guides.js", "    title: process.env.X,"), &Rules { build_scripts: Some(&b2), ..r }).contains("构建 / 检查 / 部署会跑到的脚本"));
+        // 文章模块开头的字符串常量：数据；拼了别的东西的照样拦
+        assert!(verdict(&d("src/content/hans/guides.js", "const description = \"OKX 永续合约资金费率几点收？\";"), &Rules { build_scripts: Some(&b2), ..r }).is_empty());
+        for bad in ["const description = \"a\" + process.env.X;", "const description = `${x}`;", "const description = f(\"a\");"] {
+            assert!(why(&d("src/content/hans/guides.js", bad), &Rules { build_scripts: Some(&b2), ..r }).contains("构建 / 检查 / 部署会跑到的脚本"), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
