@@ -1718,7 +1718,11 @@ pub fn leak_marker(text: &str) -> Option<&'static str> {
         let (hay, needle) = if code { (text, m.to_string()) } else { (lower.as_str(), m.to_lowercase()) };
         hay.match_indices(needle.as_str()).any(|(i, _)| {
             let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-            !hay[..i].chars().next_back().is_some_and(word) && !hay[i + needle.len()..].chars().next().is_some_and(word)
+            let (before, after) = (&hay[..i], &hay[i + needle.len()..]);
+            // HTML 属性 / 组件参数 / 对象键（placeholder="USDT, BTC…"、placeholder={…}、placeholder: …）和 CSS 的 ::placeholder 是代码写法，不是正文
+            // （excxf 的交易所页模板整页一行，加一段 FAQ 就整行算新加的，搜索框原有的 placeholder 属性被当成了占位）
+            let syntax = !code && (matches!(after.trim_start().chars().next(), Some('=' | ':')) || before.ends_with(':'));
+            !before.chars().next_back().is_some_and(word) && !after.chars().next().is_some_and(word) && !syntax
         })
     })
 }
@@ -2846,7 +2850,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 38;
+pub const RULES_V: u32 = 39;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3619,6 +3623,13 @@ mod tests {
         // 正常说法：认证还没补
         assert_eq!(leak_marker("提示需要补充身份认证 认证待补充 完成认证"), None);
         assert!(leak_marker("img https://via.placeholder.com/300").is_some());
+        // 搜索框的 placeholder 属性、组件参数、CSS 伪类是代码，不是正文里的占位
+        assert_eq!(leak_marker(r#"<input id="dir-search" type="search" data-dir-search placeholder="USDT, BTC, ETH…" autocomplete="off">"#), None);
+        assert_eq!(leak_marker("<Input placeholder={t('search')} />"), None);
+        assert_eq!(leak_marker("input::placeholder { color: #999 }"), None);
+        assert_eq!(leak_marker("{ placeholder: 'Search' }"), None);
+        assert_eq!(leak_marker("<p>Placeholder text, replace before launch</p>"), Some("placeholder"));
+        assert_eq!(leak_marker(r#"<img alt="placeholder">"#), Some("placeholder"));
     }
 
     /// 动态文件长过两倍上限就只留最新的一段；读的时候只看尾部，新的在前。
