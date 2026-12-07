@@ -357,7 +357,7 @@
         <!-- 判断模型（Jev）的内容质检：每页一行分数，没过的标出原因 -->
         <div class="quality">
           {#each i.quality as q, qi (`${q.page}:${qi}`)}
-            <p class:bad={q.reasons.length > 0}><span class="qp">{q.page.split('/').pop()}</span>{#if q.answers != null}<span>回答问题 {q.answers.toFixed(1)}/3</span>{/if}<span>信息量 {q.substance.toFixed(1)}/3</span><span>相关 {q.on_topic.toFixed(1)}/3</span>{#if q.unsourced >= 0.5}<span data-tip="判断模型觉得可能有没写来源的数字，只供你核对时参考，不拦上线：事实写得越密分越高，跟有没有写来源关系不大">数据来源存疑 {Math.round(q.unsourced * 100)}%</span>{/if}{#if q.leftover >= 0.5}<span>遗留说明 {Math.round(q.leftover * 100)}%</span>{/if}{#if q.templated}<span class="inh" data-tip="这页的正文大半是生成页面时才填的数据，判断模型看不到具体数值，回答问题和信息量两项只记分不拦">数据页</span>{/if}{#if q.inherited?.length}<span class="inh" data-tip={`这些问题改动前的页面就有，这次没有变差，所以不拦：${q.inherited.join('；')}`}>原来就有的问题不算</span>{/if}</p>
+            <p class:bad={q.reasons.length > 0}><span class="qp">{q.page.split('/').pop()}</span>{#if q.answers != null}<span>回答问题 {q.answers.toFixed(1)}/3</span>{/if}<span>信息量 {q.substance.toFixed(1)}/3</span><span>相关 {q.on_topic.toFixed(1)}/3</span>{#if q.unsourced >= 0.5}<span data-tip="判断模型觉得可能有没写来源的数字，只供你核对时参考，不拦上线：事实写得越密分越高，跟有没有写来源关系不大">数据来源存疑 {Math.round(q.unsourced * 100)}%</span>{/if}{#if q.leftover >= 0.5}<span>遗留说明 {Math.round(q.leftover * 100)}%</span>{/if}{#if q.templated}<span class="inh" data-tip="这页的正文大半是生成页面时才填的数据，判断模型看不到具体数值，回答问题和信息量两项只记分不拦">数据页</span>{:else if q.answer_slotted}<span class="inh" data-tip="这页对目标搜索问题的答案是生成页面时才填的数据（比如实时价格），判断模型看不到具体数值，回答问题一项只记分不拦">答案是实时数据</span>{/if}{#if q.inherited?.length}<span class="inh" data-tip={`这些问题改动前的页面就有，这次没有变差，所以不拦：${q.inherited.join('；')}`}>原来就有的问题不算</span>{/if}</p>
           {/each}
         </div>
       {/if}

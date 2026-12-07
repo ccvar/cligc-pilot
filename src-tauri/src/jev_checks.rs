@@ -43,6 +43,12 @@ pub struct PageQuality {
     /// 「回答问题」「信息量」两项只记分不拦（见 DATA_SLOT_SHARE）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub templated: bool,
+    /// 目标问题的直接答案（价格、数量、名称这类具体值）写在数据位〔…〕里：判断模型看不到填进去的值，
+    /// 「回答问题」只记分不拦。按答案在不在数据位里判，不看数据位占全页的比例：otcby 人民币换算页
+    /// 「1U 等于多少人民币」答案是实时 U 价，补了 850 字说明后数据位只占 9%，没够上 DATA_SLOT_SHARE，
+    /// 「买 1U 约〔Buy〕元」被判 1.3 拦下，重写一次还是一样
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answer_slotted: bool,
 }
 
 /// 正文里数据位（〔…〕）占到这个比例算数据页。excxf 的币对比较页（Go 模板 + 代码里的多语种句子）判出来
@@ -80,7 +86,7 @@ const MIN_ON_TOPIC: f64 = 1.0;
 // 前 4 条你都原样上线了。vibcg 那页逐节判 0.6–0.8，补上截图说明和链接也只从 0.82 降到 0.77
 const MAX_LEFTOVER: f64 = 0.75;
 
-fn quality_questions(has_target: bool) -> Value {
+fn quality_questions(has_target: bool, has_slots: bool) -> Value {
     let mut q = json!({
         "substance": {
             "type": "score",
@@ -130,6 +136,12 @@ fn quality_questions(has_target: bool) -> Value {
                 "完整回答了这个问题：给出明确答案，并有读者需要的步骤、条件、例子或对比"
             ]
         });
+        if has_slots {
+            q["answer_slotted"] = json!({
+                "type": "noul",
+                "instructions": "搜索 `target_query` 的读者要的直接答案（具体的价格、数值、数量、名称或清单），在页面正文（`page.text`）里是不是写成了〔…〕数据位？〔…〕是生成页面时按本站数据填进去的值（见 `page.data_slots`），比如「现在 1U 约〔Buy〕元」。回答这个问题的关键值落在〔…〕里算是；答案用普通文字直接写出来了，或者页面根本没有回答这个问题，都算否。"
+            });
+        }
     }
     q
 }
@@ -137,8 +149,9 @@ fn quality_questions(has_target: bool) -> Value {
 /// 按阈值判一页：返回没过的原因（给人看的话）。
 fn quality_reasons(q: &PageQuality) -> Vec<String> {
     let mut r = Vec::new();
-    // 数据页：回答问题、信息量靠的是生成时填进去的数值，判断模型看不到，这两项不拦
-    if let Some(a) = q.answers.filter(|_| !q.templated) {
+    // 数据页：回答问题、信息量靠的是生成时填进去的数值，判断模型看不到，这两项不拦；
+    // 答案本身在数据位里的页面，「回答问题」也不拦
+    if let Some(a) = q.answers.filter(|_| !q.templated && !q.answer_slotted) {
         if a < MIN_ANSWERS {
             r.push(format!("没把目标搜索问题讲清楚（{a:.1}/3）"));
         }
@@ -298,7 +311,8 @@ async fn score_text(jev: &Jev, site: &Site, positioning: &str, target: &str, fil
         "target_query": target,
         "page": page_state(file, title, text),
     });
-    let a = jev.ask(state, quality_questions(!target.trim().is_empty())).await?;
+    let has_target = !target.trim().is_empty();
+    let a = jev.ask(state, quality_questions(has_target, text.contains('〔'))).await?;
     let mut q = PageQuality {
         page: file.to_string(),
         answers: if target.trim().is_empty() { None } else { score(&a, "answers") },
@@ -307,6 +321,7 @@ async fn score_text(jev: &Jev, site: &Site, positioning: &str, target: &str, fil
         unsourced: noul(&a, "unsourced").unwrap_or(0.0),
         leftover: noul(&a, "leftover").unwrap_or(0.0),
         templated: slot_share(text) >= DATA_SLOT_SHARE,
+        answer_slotted: has_target && noul(&a, "answer_slotted").is_some_and(|p| p >= 0.5),
         ..Default::default()
     };
     q.reasons = quality_reasons(&q);
@@ -529,7 +544,7 @@ mod tests {
     use crate::site_ops::Opportunity;
 
     fn page(answers: Option<f64>, substance: f64, on_topic: f64, unsourced: f64, leftover: f64) -> PageQuality {
-        let mut q = PageQuality { page: "src/content/a.md".into(), answers, substance, on_topic, unsourced, leftover, reasons: vec![], inherited: vec![], templated: false };
+        let mut q = PageQuality { page: "src/content/a.md".into(), answers, substance, on_topic, unsourced, leftover, reasons: vec![], inherited: vec![], templated: false, answer_slotted: false };
         q.reasons = quality_reasons(&q);
         q
     }
@@ -565,6 +580,18 @@ mod tests {
         q.on_topic = 0.4;
         q.leftover = 0.9;
         assert_eq!(quality_reasons(&q).len(), 2);
+    }
+
+    #[test]
+    fn answer_written_as_a_data_slot_is_not_blocked_on_answers() {
+        // otcby 人民币换算页：「1U 等于多少人民币」答案是〔Buy〕，数据位只占全页 9%，不算数据页
+        let mut q = page(Some(1.3), 1.7, 3.0, 0.1, 0.5);
+        assert_eq!(q.reasons, vec!["没把目标搜索问题讲清楚（1.3/3）".to_string()]);
+        q.answer_slotted = true;
+        assert!(quality_reasons(&q).is_empty());
+        // 信息量照拦（答案在数据位里不代表全页都是数据）
+        q.substance = 1.0;
+        assert_eq!(quality_reasons(&q).len(), 1);
     }
 
     #[test]
@@ -605,8 +632,12 @@ mod tests {
 
     #[test]
     fn page_without_a_target_query_skips_the_answer_question() {
-        assert!(quality_questions(false).get("answers").is_none());
-        assert!(quality_questions(true).get("answers").is_some());
+        assert!(quality_questions(false, true).get("answers").is_none());
+        assert!(quality_questions(true, false).get("answers").is_some());
+        // 只有正文里有数据位时才问答案在不在数据位里
+        assert!(quality_questions(true, false).get("answer_slotted").is_none());
+        assert!(quality_questions(true, true).get("answer_slotted").is_some());
+        assert!(quality_questions(false, true).get("answer_slotted").is_none());
     }
 
     fn opp(key: &str, kind: &str, score: f64, rel: Option<f64>) -> Opportunity {

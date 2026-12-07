@@ -2906,6 +2906,9 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             match crate::jev_checks::check_pages(&jev, site, &positioning, &item.opp.page, &target, &wt, &pages, &before).await {
                 Ok(quality) => {
                     let why = crate::jev_checks::gate_verdict(&quality);
+                    for q in quality.iter().filter(|q| q.answer_slotted && !q.templated) {
+                        job.line(&format!("{} 对目标搜索问题的答案是生成页面时才填的数据（〔…〕），判断模型看不到具体数值：「回答问题」只记分不拦", q.page));
+                    }
                     for q in quality.iter().filter(|q| q.templated) {
                         job.line(&format!("{} 的正文大半是生成页面时才填的数据（〔…〕），判断模型看不到具体数值：「回答问题」「信息量」只记分不拦，相关度、来源、遗留说明照查", q.page));
                     }
