@@ -535,7 +535,7 @@ fn package_manager(dir: &Path) -> &'static str {
     }
 }
 
-fn install_cmd(dir: &Path) -> String {
+pub(crate) fn install_cmd(dir: &Path) -> String {
     match package_manager(dir) {
         "pnpm" => "pnpm install --frozen-lockfile".into(),
         "yarn" => "yarn install --frozen-lockfile".into(),

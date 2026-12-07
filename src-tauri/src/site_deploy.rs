@@ -215,6 +215,10 @@ fn needs_install(dir: &Path, stamp: Option<&Path>) -> bool {
     if !dir.join("node_modules").exists() {
         return true;
     }
+    // 软链到站点文件夹的依赖：锁文件一样才会链过来（变了会先拆掉），不能在这装——npm ci 会顺着链接把站点文件夹里的依赖删了重装
+    if std::fs::read_link(dir.join("node_modules")).is_ok() {
+        return false;
+    }
     let Some(stamp) = stamp else { return false };
     let lock = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"]
         .iter()
@@ -304,14 +308,19 @@ pub(crate) fn isolated_deploy_dir(site_dir: &Path) -> PathBuf {
     crate::sites::build_root(site_dir).join("deploy-local")
 }
 
-async fn prepare_local_commit(repo: &Path, dir: &Path, commit: &str) -> Result<(), String> {
+/// 按提交检出到独立目录，再从站点文件夹带上 git 不管的本地东西：依赖（node_modules）和采集的数据、本地配置这类被忽略的文件。
+/// 不隔离时构建一直在站点文件夹里跑，这些都在；只检出提交的话 dzpto 缺 postcss（依赖没装）、excxh 缺 data/snapshot.json，每次都构建失败。
+/// `out`：构建产物目录（相对仓库根），不带旧的，免得构建没产出也被当成产物。返回带进来的文件。
+async fn prepare_local_commit(repo: &Path, dir: &Path, commit: &str, out: &[PathBuf]) -> Result<Vec<String>, String> {
     // 只接受已解析的提交，避免空提交或其他 ref 让发布静默换成主分支最新版本。
     if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("没有可构建的明确提交".into());
     }
     crate::site_git::worktree_at(repo, dir, commit, None).await?;
     crate::site_git::clean_ignored(dir).await;
-    Ok(())
+    crate::site_git::unshare_node_modules_if_changed(dir);
+    crate::site_git::share_node_modules(repo, dir);
+    Ok(crate::site_git::seed_ignored(repo, dir, out).await)
 }
 
 async fn prepare_deploy_code(
@@ -323,7 +332,13 @@ async fn prepare_deploy_code(
         if let Some(commit) = commit {
             let dir = isolated_deploy_dir(site_dir);
             job.line(&format!("在独立工作目录构建提交 {}", commit.chars().take(7).collect::<String>()));
-            prepare_local_commit(&main, &dir, commit).await?;
+            let app = site.app_dir(Path::new(""));
+            let out: PathBuf = app.join(&site.build.out_dir).components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
+            let out: Vec<PathBuf> = Some(out).filter(|p| !p.as_os_str().is_empty()).into_iter().collect();
+            let seeded = prepare_local_commit(&main, &dir, commit, &out).await?;
+            if !seeded.is_empty() {
+                job.line(&format!("从站点文件夹带上 git 不管的本地文件（数据、配置、缓存）：{}", seeded.iter().take(12).cloned().collect::<Vec<_>>().join("、")));
+            }
             return Ok((dir, Some(site_dir.join("install-local.stamp"))));
         }
         return Ok((main, None));
@@ -347,10 +362,15 @@ pub async fn build_and_check(site: &Site, code: &Path, stamp: Option<&Path>, job
     let app = site.app_dir(code);
     let dir = app.as_path();
     let env = local_env(site, code, job);
-    // 安装
-    if !site.build.install.trim().is_empty() && needs_install(dir, stamp) {
-        job.step("install", "running", &site.build.install);
-        job.shell(&site.build.install, dir, &env, STEP_TIMEOUT).await.map_err(|e| {
+    // 安装。没配安装命令的本地站（依赖是你自己装在站点文件夹里的）在 Pilot 自己的构建目录里构建、又带不上那份依赖（锁文件变了）时，按锁文件装一份
+    let install = match site.build.install.trim() {
+        "" if stamp.is_some() && !dir.join("node_modules").exists() => crate::sites::install_cmd(dir),
+        "" => String::new(),
+        c => c.to_string(),
+    };
+    if !install.is_empty() && needs_install(dir, stamp) {
+        job.step("install", "running", &install);
+        job.shell(&install, dir, &env, STEP_TIMEOUT).await.map_err(|e| {
             job.step("install", "failed", "");
             format!("安装依赖失败：{e}")
         })?;
@@ -1303,7 +1323,7 @@ mod tests {
         git::git_ok(&main, &["add", "index.html"], "").await.unwrap();
         git::git_commit_ok(&main, &["commit", "-qm", "later version"]).await.unwrap();
 
-        prepare_local_commit(&main, &deploy, &release).await.unwrap();
+        prepare_local_commit(&main, &deploy, &release, &[]).await.unwrap();
         assert_eq!(git::head_sha(&deploy).await, release);
         assert_eq!(std::fs::read_to_string(deploy.join("index.html")).unwrap(), "first version");
         // 缩略图生成器重写已跟踪的图片，只会使发布工作树变脏。
@@ -1319,9 +1339,44 @@ mod tests {
         let (changed, generated) = crate::site_runner::dirty_files(&site, &main).await.unwrap();
         assert_eq!(changed, vec![thumbnail]);
         assert!(!generated);
-        prepare_local_commit(&main, &deploy, &release).await.unwrap();
+        prepare_local_commit(&main, &deploy, &release, &[]).await.unwrap();
         assert_eq!(std::fs::read_to_string(deploy.join(thumbnail)).unwrap(), "committed thumbnail");
         assert_eq!(std::fs::read_to_string(main.join(thumbnail)).unwrap(), "a manual edit");
+    }
+
+    #[tokio::test]
+    async fn isolated_build_brings_local_data_and_dependencies_but_not_old_output() {
+        use super::*;
+        use crate::site_git as git;
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("source");
+        let deploy = temp.path().join("deploy-local");
+        std::fs::create_dir_all(main.join("data")).unwrap();
+        git::git_ok(&main, &["init", "-q", "-b", "main"], "").await.unwrap();
+        std::fs::write(main.join(".gitignore"), "/node_modules\n/dist\ndata/snapshot.json\ndeploy/publish.env\n").unwrap();
+        std::fs::write(main.join("package.json"), "{}").unwrap();
+        std::fs::write(main.join("package-lock.json"), "{\"v\":1}").unwrap();
+        std::fs::write(main.join("data/tracked.json"), "1").unwrap();
+        git::git_ok(&main, &["add", "-A"], "").await.unwrap();
+        git::git_commit_ok(&main, &["commit", "-qm", "i"]).await.unwrap();
+        let release = git::head_sha(&main).await;
+        // excxh：采集程序写的数据；dzpto：自己装在站点文件夹里的依赖；还有上次构建留下的产物
+        for (f, body) in [("data/snapshot.json", "snap"), ("node_modules/postcss/package.json", "{}"), ("dist/index.html", "old"), ("deploy/publish.env", "X=1")] {
+            std::fs::create_dir_all(main.join(f).parent().unwrap()).unwrap();
+            std::fs::write(main.join(f), body).unwrap();
+        }
+        let seeded = prepare_local_commit(&main, &deploy, &release, &[PathBuf::from("dist")]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(deploy.join("data/snapshot.json")).unwrap(), "snap");
+        assert!(deploy.join("node_modules/postcss/package.json").is_file(), "依赖要带上");
+        assert!(!deploy.join("dist").exists(), "旧产物不带，免得构建没产出也当成产物");
+        assert!(seeded.contains(&"data/snapshot.json".to_string()) && !seeded.iter().any(|s| s.contains("node_modules")));
+        assert!(!needs_install(&deploy, Some(&temp.path().join("stamp"))), "链过来的依赖不在构建目录里重装");
+        // 改构建目录里的数据不影响站点文件夹；再准备一次照样带上
+        std::fs::write(deploy.join("data/snapshot.json"), "changed").unwrap();
+        prepare_local_commit(&main, &deploy, &release, &[PathBuf::from("dist")]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(main.join("data/snapshot.json")).unwrap(), "snap");
+        assert_eq!(std::fs::read_to_string(deploy.join("data/snapshot.json")).unwrap(), "snap");
+        assert!(git::is_clean(&main).await);
     }
 
     #[test]

@@ -290,6 +290,55 @@ pub async fn clean_ignored(worktree: &Path) -> Vec<String> {
     gone
 }
 
+/// 把主检出里 git 忽略的本地文件（采集的数据、本地配置、构建缓存）带进按提交检出的目录，`skip` 里的相对路径（构建产物目录）不带。
+/// 不隔离时构建一直在主检出里跑，这些文件一直都在；按提交检出的目录里没有，构建就失败（excxh 读 data/snapshot.json）。
+/// 依赖（node_modules）另由 share_node_modules 处理。macOS 上用 APFS 克隆（写时复制，几百兆也是瞬间），改不到原件。
+pub async fn seed_ignored(main: &Path, worktree: &Path, skip: &[PathBuf]) -> Vec<String> {
+    let Ok(out) = git_ok(main, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], "").await else { return Vec::new() };
+    let mut seeded = Vec::new();
+    for rel in out.split('\0').map(|p| p.trim_end_matches('/')).filter(|p| !p.is_empty()) {
+        let r = Path::new(rel);
+        if r.components().any(|c| !matches!(c, std::path::Component::Normal(n) if n != "node_modules")) || skip.iter().any(|s| r.starts_with(s)) {
+            continue;
+        }
+        let (src, dst) = (main.join(rel), worktree.join(rel));
+        if dst.exists() || std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) && holds_node_modules(&src) {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if clone_path(&src, &dst) {
+            seeded.push(rel.to_string());
+        }
+    }
+    seeded
+}
+
+fn clone_path(src: &Path, dst: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if std::process::Command::new("cp").arg("-cRp").arg(src).arg(dst).status().is_ok_and(|s| s.success()) {
+        return true;
+    }
+    copy_tree(src, dst).is_ok()
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let m = std::fs::symlink_metadata(src)?;
+    if m.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            copy_tree(&e.path(), &dst.join(e.file_name()))?;
+        }
+        Ok(())
+    } else if m.is_file() {
+        std::fs::copy(src, dst).map(|_| ())
+    } else {
+        Ok(())
+    }
+}
+
 fn holds_node_modules(dir: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else { return false };
     rd.flatten().any(|e| e.file_name() == "node_modules" || (e.file_type().is_ok_and(|t| t.is_dir()) && holds_node_modules(&e.path())))
