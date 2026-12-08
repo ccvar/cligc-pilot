@@ -1748,6 +1748,58 @@ pub fn word_floor(min_zi: usize) -> usize {
 }
 
 
+/// 页面文件自己写的正文字数（汉字数，其它语言词数）：frontmatter 里的文字算，import 行、代码块围栏、模板指令不算
+fn page_own_parts(lines: &[String]) -> (usize, usize) {
+    let (mut cjk, mut words) = (0, 0);
+    let mut in_frontmatter = false;
+    for t in lines {
+        let t = t.trim();
+        let (c, w) = if t == "---" {
+            in_frontmatter = !in_frontmatter;
+            (0, 0)
+        } else if in_frontmatter {
+            text_parts(&frontmatter_prose(t))
+        } else if !t.starts_with("```") && !t.starts_with("import ") {
+            text_parts(&prose_of(&strip_template_tags(t)))
+        } else {
+            (0, 0)
+        };
+        cjk += c;
+        words += w;
+    }
+    (cjk, words)
+}
+
+/// 新页面自己的正文少于这么多字 / 词，算「壳页面」：页面文件只放一个组件（`<FilterPage slug="calories" />`），
+/// 正文写在同一次改动的数据 / 代码文件里。tailcan 湿猫粮热量总表页 4 行、6 个词，正文和 FAQ 全在
+/// src/data/filters.ts 新加的 calories 条目里（约 170 行），被判「新页面正文约 6 词」拦下
+const SHELL_PAGE_UNITS: usize = 50;
+
+/// 组件、布局、片段：页面的零件，不是读者打开的页面。oknax 强平计算器的表单组件
+/// src/components/zh/LiquidationCalculator.astro 被当成新页面数字数（类名、脚本算成 843 个词），
+/// 正文其实在 src/views/zh/tools/LiquidationPrice.astro 里
+fn component_file(f: &str) -> bool {
+    f.split('/').rev().skip(1).any(|s| matches!(s, "components" | "component" | "layouts" | "layout" | "partials" | "includes" | "_includes" | "snippets"))
+}
+
+/// 壳页面：Astro / HTML 这类页面文件自己几乎没有文字。Markdown 本身就是写正文的地方，只有一句话就是短，不借代码文件的字数
+fn shell_page(file: &str, own_units: usize) -> bool {
+    own_units < SHELL_PAGE_UNITS && !["md", "mdx", "markdown"].iter().any(|e| file.ends_with(&format!(".{e}")))
+}
+
+/// 这次新建的壳页面（见 SHELL_PAGE_UNITS）：质检时把代码 / 数据文件里新写的正文并进它一起判
+pub fn shell_pages(diff: &str) -> Vec<String> {
+    split_diff(diff)
+        .into_iter()
+        .filter(|f| f.new_file && is_page_file(&f.file) && !component_file(&f.file) && !template_page_file(&f.file))
+        .filter(|f| {
+            let (c, w) = page_own_parts(&f.added);
+            shell_page(&f.file, c + w)
+        })
+        .map(|f| f.file)
+        .collect()
+}
+
 fn is_page_file(f: &str) -> bool {
     ["md", "mdx", "markdown", "html", "htm", "tmpl", "gohtml", "astro"].iter().any(|e| f.ends_with(&format!(".{e}")))
 }
@@ -1863,6 +1915,11 @@ pub fn quality_inputs(diff: &str, generated: &[String]) -> (Vec<(String, bool)>,
     let files = content_page_files(diff).into_iter().filter(|(f, _)| !by_script(f)).collect();
     let code = content_code_prose(diff).into_iter().filter(|(f, _)| !by_script(f)).collect();
     (files, code)
+}
+
+/// 这次改到的全部页面文件（不管新写了多少字），用来认哪一页是任务针对的页面（见 jev_checks::target_candidates）
+pub fn changed_page_files(diff: &str) -> Vec<String> {
+    split_diff(diff).into_iter().filter(|f| !f.deleted && (is_page_file(&f.file) || content_doc(&f.file))).map(|f| f.file).collect()
 }
 
 pub fn content_page_files(diff: &str) -> Vec<(String, bool)> {
@@ -2851,7 +2908,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 41;
+pub const RULES_V: u32 = 42;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3083,25 +3140,13 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
                     }
                 }
             }
-            if f.new_file && !jsonish && !locale && rules.min_page > 0 && !rules.lets("thin") {
-                let (mut cjk, mut words) = (0, 0);
-                let mut in_frontmatter = false;
-                let mut add = |(c, w): (usize, usize)| {
-                    cjk += c;
-                    words += w;
-                };
-                for t in &texts {
-                    let t = t.trim();
-                    if !data && t == "---" {
-                        in_frontmatter = !in_frontmatter;
-                    } else if in_frontmatter && !data {
-                        add(text_parts(&frontmatter_prose(t)));
-                    } else if data || (!t.starts_with("```") && !t.starts_with("import ")) {
-                        add(text_parts(&prose_of(&strip_template_tags(t))));
-                    }
-                }
-                if template_page_file(file) {
-                    add(code_parts);
+            // 组件、布局是页面的零件（计算器表单、页头），不是读者打开的页面：字数算在用它的页面上，不单独按新页面要求
+            if f.new_file && !jsonish && !locale && !component_file(file) && rules.min_page > 0 && !rules.lets("thin") {
+                let (mut cjk, mut words) = if data { texts.iter().map(|t| text_parts(&prose_of(&strip_template_tags(t.trim())))).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)) } else { page_own_parts(&texts) };
+                // 模板页、壳页面（只放一个组件、正文在数据文件里）：同一次改动里代码 / 数据文件新写的正文一起算
+                if template_page_file(file) || (!data && shell_page(file, cjk + words)) {
+                    cjk += code_parts.0;
+                    words += code_parts.1;
                 }
                 let n = cjk + words;
                 // 词比汉字多：英文等不用汉字的页面，按词数比折算后的下限
@@ -3396,6 +3441,17 @@ mod group_tests {
         // Markdown 页面不加代码文件的字数
         let md = "diff --git a/src/content/a.md b/src/content/a.md\nnew file mode 100644\n--- /dev/null\n+++ b/src/content/a.md\n@@ -0,0 +1 @@\n+只有一句话。\n";
         assert!(!thin_of(&(md.to_string() + &gof)).is_empty());
+        // 壳页面（tailcan 热量总表）：页面只放一个组件，正文在同一次改动的数据文件里
+        let shell = "diff --git a/src/pages/cat-food/calories.astro b/src/pages/cat-food/calories.astro\nnew file mode 100644\n--- /dev/null\n+++ b/src/pages/cat-food/calories.astro\n@@ -0,0 +1,4 @@\n+---\n+import FilterPage from '../../components/FilterPage.astro';\n+---\n+<FilterPage slug=\"calories\" />\n";
+        let data: String = (0..24).map(|i| format!("+      `{}`,\n", para(i))).collect();
+        let dataf = format!("diff --git a/src/data/filters.ts b/src/data/filters.ts\n--- a/src/data/filters.ts\n+++ b/src/data/filters.ts\n@@ -1,1 +1,25 @@\n{data}");
+        assert!(!thin_of(shell).is_empty());
+        assert!(thin_of(&(shell.to_string() + &dataf)).is_empty(), "{:?}", thin_of(&(shell.to_string() + &dataf)));
+        assert_eq!(shell_pages(shell), vec!["src/pages/cat-food/calories.astro".to_string()]);
+        // 组件不按新页面数字数（oknax 强平计算器表单）
+        let comp = "diff --git a/src/components/zh/LiquidationCalculator.astro b/src/components/zh/LiquidationCalculator.astro\nnew file mode 100644\n--- /dev/null\n+++ b/src/components/zh/LiquidationCalculator.astro\n@@ -0,0 +1 @@\n+<div class=\"calc grid gap-5\"><legend>方向</legend></div>\n";
+        assert!(thin_of(comp).is_empty());
+        assert!(component_file("src/components/zh/A.astro") && component_file("src/layouts/Base.astro") && !component_file("src/pages/components.astro") && !component_file("src/views/zh/tools/A.astro"));
     }
 
     #[test]

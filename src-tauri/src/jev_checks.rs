@@ -187,15 +187,17 @@ pub struct Planned {
 }
 
 /// 把页面文件（managed::content_page_files）和代码文件里的新正文（managed::content_code_prose）排成要判的页。
-pub fn plan_pages(files: &[(String, bool)], code: &[(String, String)]) -> Vec<Planned> {
-    let has_template = files.iter().any(|(f, _)| crate::managed::template_page_file(f));
+/// `shells`：新建的壳页面（managed::shell_pages），和模板页一样把代码文件里的新正文并进来判。
+pub fn plan_pages(files: &[(String, bool)], code: &[(String, String)], shells: &[String]) -> Vec<Planned> {
+    let takes = |f: &str| crate::managed::template_page_file(f) || shells.iter().any(|s| s == f);
+    let has_template = files.iter().any(|(f, _)| takes(f));
     let joined = code.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
     let mut out: Vec<Planned> = files
         .iter()
         .map(|(f, new_file)| Planned {
             file: f.clone(),
             new_file: *new_file,
-            extra: if has_template && crate::managed::template_page_file(f) { joined.clone() } else { String::new() },
+            extra: if has_template && takes(f) { joined.clone() } else { String::new() },
             synthetic: false,
         })
         .collect();
@@ -209,8 +211,8 @@ pub fn plan_pages(files: &[(String, bool)], code: &[(String, String)]) -> Vec<Pl
 /// `page_url` 是任务针对的页面网址，`target` 是它的目标搜索词：「有没有回答目标搜索问题」只问目标页
 /// （一次改好几页的任务里，别的页面答不上目标页的问题是正常的），其它四项每页都查。
 /// 每页一次请求（几个问题一起问）；任何一页调用失败就整体返回 Err，调用方按原规则走。
-pub async fn check_pages(jev: &Jev, site: &Site, positioning: &str, page_url: &str, target: &str, repo: &Path, pages: &[Planned], before: &HashMap<String, String>) -> Result<Vec<PageQuality>, String> {
-    let target_file = target_page(page_url, &target_candidates(pages));
+pub async fn check_pages(jev: &Jev, site: &Site, positioning: &str, page_url: &str, target: &str, repo: &Path, pages: &[Planned], changed: &[String], before: &HashMap<String, String>) -> Result<Vec<PageQuality>, String> {
+    let target_file = target_page(page_url, &target_candidates(pages, changed));
     let mut out = Vec::new();
     for p in pages {
         let file = &p.file;
@@ -246,8 +248,18 @@ pub async fn check_pages(jev: &Jev, site: &Site, positioning: &str, page_url: &s
 /// 能当「任务针对的那一页」去问目标搜索词的：页面文件，和新写的代码文件（整页正文写在 Go / JSON 里）。
 /// 已有的代码文件（seo.go 里给所有 ETF 页加一段描述写法这类）是很多页面共用的模板片段，不是哪一页的正文：
 /// 拿它问「有没有回答目标搜索问题」答不上是必然的，任务带的搜索词还常常是另一只股票页的。其它四项照查
-pub fn target_candidates(pages: &[Planned]) -> Vec<(String, bool)> {
-    pages.iter().filter(|p| !p.synthetic || p.new_file).map(|p| (p.file.clone(), p.new_file)).collect()
+///
+/// `changed`：这次改到的全部页面文件，包括新写正文太少、没进质检的。认「任务针对的那一页」要拿全部改到的页面来对：
+/// clidm 一次改币安、欧易两篇注册教程，欧易那篇只改了标题、描述和开头（新写不到 200 字，不判），
+/// 只剩币安一篇按「只改了一页」当成了任务页，拿「欧易注册」去问币安注册教程，判 0.1 拦下
+pub fn target_candidates(pages: &[Planned], changed: &[String]) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = pages.iter().filter(|p| !p.synthetic || p.new_file).map(|p| (p.file.clone(), p.new_file)).collect();
+    for f in changed {
+        if !pages.iter().any(|p| &p.file == f) {
+            out.push((f.clone(), false));
+        }
+    }
+    out
 }
 
 /// 改动里哪个文件是任务针对的页面：只改了一页就是它；改了几页时，拿网址路径的各段和文件路径的尾部对
@@ -471,33 +483,33 @@ mod tests {
         let files = |v: &[&str]| v.iter().map(|f| (f.to_string(), false)).collect::<Vec<_>>();
         let code = vec![("internal/webapp/region_content.go".to_string(), "香港证监会持牌的虚拟资产交易平台共 13 家".to_string())];
         // vibcg：模板页 + 内容 .go：正文并进模板页，.go 不单独算一页
-        let p = plan_pages(&files(&["internal/webapp/templates/region-regulation.gohtml"]), &code);
+        let p = plan_pages(&files(&["internal/webapp/templates/region-regulation.gohtml"]), &code, &[]);
         assert_eq!(p.len(), 1);
         assert!(!p[0].synthetic && p[0].extra.contains("13 家"));
         // vibgg：没有页面文件，正文全在语言包里：每个文件单独算一页
         let locales = vec![("internal/i18n/locales/en.json".to_string(), "Fees are charged on position value".to_string()), ("internal/i18n/locales/zh-Hant.json".to_string(), "按倉位價值收費".to_string())];
-        let p = plan_pages(&[], &locales);
+        let p = plan_pages(&[], &locales, &[]);
         assert_eq!(p.iter().map(|x| (x.file.as_str(), x.synthetic, x.extra.as_str())).collect::<Vec<_>>(), vec![("internal/i18n/locales/en.json", true, "Fees are charged on position value"), ("internal/i18n/locales/zh-Hant.json", true, "按倉位價值收費")]);
         // 普通 Markdown 站顺手改了个 .ts：页面照常，代码正文单独一页，不往 Markdown 里并
-        let p = plan_pages(&files(&["src/content/a.md"]), &[("src/data/topics.ts".to_string(), "x".to_string())]);
+        let p = plan_pages(&files(&["src/content/a.md"]), &[("src/data/topics.ts".to_string(), "x".to_string())], &[]);
         assert_eq!((p.len(), p[0].extra.as_str(), p[1].synthetic), (2, "", true));
         // 没有代码正文：和以前一样
-        assert_eq!(plan_pages(&files(&["a.md"]), &[]), vec![Planned { file: "a.md".into(), new_file: false, extra: String::new(), synthetic: false }]);
+        assert_eq!(plan_pages(&files(&["a.md"]), &[], &[]), vec![Planned { file: "a.md".into(), new_file: false, extra: String::new(), synthetic: false }]);
     }
 
     #[test]
     fn shared_code_files_are_not_asked_the_target_query() {
         // stocknas：只改了已有的 internal/web/seo.go（所有 ETF 页共用的描述写法），任务网址 /en/stock/SGOV、搜索词是 SOXL 的
-        let mut p = plan_pages(&[], &[("internal/web/seo.go".to_string(), "x".to_string())]);
+        let mut p = plan_pages(&[], &[("internal/web/seo.go".to_string(), "x".to_string())], &[]);
         p[0].new_file = false;
-        assert!(target_candidates(&p).is_empty());
-        assert_eq!(target_page("https://stocknas.com/en/stock/SGOV", &target_candidates(&p)), None);
+        assert!(target_candidates(&p, &[]).is_empty());
+        assert_eq!(target_page("https://stocknas.com/en/stock/SGOV", &target_candidates(&p, &[])), None);
         // 新写的代码文件（整页正文在 austrac_en.go 里）照问
         p[0].new_file = true;
-        assert_eq!(target_page("https://vibcg.com/en/austrac", &target_candidates(&p)).as_deref(), Some("internal/web/seo.go"));
+        assert_eq!(target_page("https://vibcg.com/en/austrac", &target_candidates(&p, &[])).as_deref(), Some("internal/web/seo.go"));
         // 页面文件照问
-        let p = plan_pages(&[("src/content/a.md".to_string(), false)], &[]);
-        assert_eq!(target_candidates(&p).len(), 1);
+        let p = plan_pages(&[("src/content/a.md".to_string(), false)], &[], &[]);
+        assert_eq!(target_candidates(&p, &[]).len(), 1);
     }
 
     #[test]
@@ -580,6 +592,26 @@ mod tests {
         q.on_topic = 0.4;
         q.leftover = 0.9;
         assert_eq!(quality_reasons(&q).len(), 2);
+    }
+
+    #[test]
+    fn shell_pages_take_the_prose_written_into_data_files() {
+        let code = vec![("src/data/filters.ts".to_string(), "Most 3 oz cans have between 50 and 120 kcal.".to_string())];
+        let p = plan_pages(&[("src/pages/cat-food/calories.astro".to_string(), true)], &code, &["src/pages/cat-food/calories.astro".to_string()]);
+        assert_eq!(p.len(), 1);
+        assert!(!p[0].synthetic && p[0].extra.contains("Most 3 oz"));
+    }
+
+    #[test]
+    fn the_task_page_is_picked_among_all_changed_pages_not_only_judged_ones() {
+        // clidm：币安那篇大改进了质检，欧易那篇（任务页）只改了标题、描述，没进质检
+        let p = vec![Planned { file: "src/content/guides/binance-register.mdx".into(), new_file: false, extra: String::new(), synthetic: false }];
+        let changed = vec!["src/content/guides/binance-register.mdx".to_string(), "src/content/guides/okx-register.mdx".to_string()];
+        let names = target_candidates(&p, &changed);
+        assert_eq!(names.len(), 2);
+        assert_eq!(target_page("https://clidm.com/guides/okx-register/", &names).as_deref(), Some("src/content/guides/okx-register.mdx"));
+        // 真的只改了一页：还是它
+        assert_eq!(target_page("https://clidm.com/guides/okx-register/", &target_candidates(&p, &changed[..1])).as_deref(), Some("src/content/guides/binance-register.mdx"));
     }
 
     #[test]

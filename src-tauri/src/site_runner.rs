@@ -2862,13 +2862,14 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         // 原来被当成「写在 JSON 里的正文」交给 Jev，判成空话多、和定位无关，还交回 AI 重写了一次
         // 正文写在代码文件里的站点（Go 模板 + 内容 .go、语言包 JSON）：代码文件里新写的正文也要判
         let (files, code) = crate::managed::quality_inputs(&diff, &generated);
-        let mut pages = crate::jev_checks::plan_pages(&files, &code);
+        let mut pages = crate::jev_checks::plan_pages(&files, &code, &crate::managed::shell_pages(&diff));
         // 代码文件按这次是不是新建的来记：改已有的共用代码（seo.go 这类）不拿目标搜索词问（见 target_candidates）
         let created = crate::managed::new_files(&diff);
         for p in pages.iter_mut().filter(|p| p.synthetic) {
             p.new_file = created.contains(&p.file);
         }
-        let names = crate::jev_checks::target_candidates(&pages);
+        let changed = crate::managed::changed_page_files(&diff);
+        let names = crate::jev_checks::target_candidates(&pages, &changed);
         if pages.is_empty() {
             job.step("quality", "skipped", "只改了标题、描述、数据或代码，没有成段的页面正文");
         } else {
@@ -2884,10 +2885,11 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             // 「有没有回答目标搜索问题」只问任务针对的那一页；一次改几页时别的页面答不上是正常的
             if names.is_empty() {
                 job.line("改的都是很多页面共用的代码（不是哪一页的正文），目标搜索词这次不判，只查信息量、相关度、来源和遗留说明文字");
-            } else if pages.len() > 1 {
+            } else if names.len() > 1 {
                 match crate::jev_checks::target_page(&item.opp.page, &names) {
-                    Some(t) => job.line(&format!("改了 {} 个页面，目标搜索词只用来判 {t}，其它页面查信息量、相关度、来源和遗留说明文字", pages.len())),
-                    None => job.line(&format!("改了 {} 个页面，没有一页和任务网址 {} 对得上，目标搜索词这次不判，只查信息量、相关度、来源和遗留说明文字", pages.len(), item.opp.page)),
+                    Some(t) if !pages.iter().any(|p| p.file == t) => job.line(&format!("任务针对的 {t} 这次只改了一点（新写的正文太少，不判），目标搜索词这次不判，其它页面查信息量、相关度、来源和遗留说明文字")),
+                    Some(t) => job.line(&format!("改了 {} 个页面，目标搜索词只用来判 {t}，其它页面查信息量、相关度、来源和遗留说明文字", names.len())),
+                    None => job.line(&format!("改了 {} 个页面，没有一页和任务网址 {} 对得上，目标搜索词这次不判，只查信息量、相关度、来源和遗留说明文字", names.len(), item.opp.page)),
                 }
             }
             job.line("判断模型（Jev）内容质检…");
@@ -2903,7 +2905,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
                 }
             }
             // 差异里的路径是相对仓库根目录的（站点在子目录里时不能拼在 app_dir 后面）
-            match crate::jev_checks::check_pages(&jev, site, &positioning, &item.opp.page, &target, &wt, &pages, &before).await {
+            match crate::jev_checks::check_pages(&jev, site, &positioning, &item.opp.page, &target, &wt, &pages, &changed, &before).await {
                 Ok(quality) => {
                     let why = crate::jev_checks::gate_verdict(&quality);
                     for q in quality.iter().filter(|q| q.answer_slotted && !q.templated) {
