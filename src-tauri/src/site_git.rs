@@ -344,6 +344,42 @@ fn holds_node_modules(dir: &Path) -> bool {
     rd.flatten().any(|e| e.file_name() == "node_modules" || (e.file_type().is_ok_and(|t| t.is_dir()) && holds_node_modules(&e.path())))
 }
 
+/// Pilot 替 AI 收尾提交：`git add -A`，但不带依赖、上传文件和 Pilot 自己的 API 目录。
+/// 已经被站点 .gitignore 忽略的不再在排除里点名：git 遇到点名的路径是被忽略的，会报「paths are ignored」
+/// 并返回失败（文件其实暂存了）。cpsbee 的 .gitignore 写的是 `/node_modules`，工作树里挂的依赖软链接
+/// 正好被它忽略，两条运营任务改完都卡在「git add 失败」；写成 `node_modules/` 的站点不忽略软链接，所以没事
+pub async fn add_all_but_local(dir: &Path) -> Result<(), String> {
+    let mut args: Vec<String> = ["add", "-A", "--", "."].iter().map(|s| s.to_string()).collect();
+    for p in ["node_modules", "uploads", ".pilot-api-home"] {
+        if git(dir, &["check-ignore", "-q", p], "").await.is_ok_and(|o| o.ok) {
+            continue;
+        }
+        args.push(format!(":(exclude){p}"));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    git_ok(dir, &args, "").await.map(|_| ())
+}
+
+/// AI 改完后工作区还有没提交的东西时由 Pilot 收尾提交。返回没提交、留在工作区的新文件。
+/// - AI 这一轮一次都没提交（本机没配 git 身份之类）：全部提交（`add_all_but_local`）；
+/// - AI 自己提交过：它已经挑好了哪些属于这次改动，只补提交已有文件上的改动，新文件当作草稿不进分支。
+///   cpsbee 京东联盟、Trip.com 两条：AI 提交了页面改动，查官方原文时下载的网页和截图（.jdtmp/、.tmpshots/）
+///   留在工作区，原来会被一并 `git add -A` 进分支
+pub async fn commit_leftovers(dir: &Path, since: &str, msg: &str) -> Result<Vec<String>, String> {
+    let committed = !since.is_empty() && head_sha(dir).await.trim() != since.trim();
+    let mut left = Vec::new();
+    if committed {
+        git_ok(dir, &["add", "-u"], "").await?;
+        left = git_ok(dir, &["ls-files", "--others", "--exclude-standard", "--directory"], "").await.unwrap_or_default().lines().map(|l| l.trim_end_matches('/').to_string()).filter(|l| !l.is_empty() && !matches!(l.as_str(), "node_modules" | "uploads" | ".pilot-api-home")).collect();
+    } else {
+        add_all_but_local(dir).await?;
+    }
+    if !nothing_staged(dir).await {
+        let _ = git_commit_ok(dir, &["commit", "-qm", msg]).await;
+    }
+    Ok(left)
+}
+
 /// 主检出里 node_modules 已装好时，给工作树挂一个软链接，省掉每次运营任务都重新 `npm ci`。
 /// 锁文件不一致就不挂（依赖可能不同），交给安装步骤处理。
 pub fn share_node_modules(main: &Path, worktree: &Path) {
@@ -503,6 +539,53 @@ pub fn code_dir(site: &crate::sites::Site, gh: Option<&crate::conns::Connection>
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn after_the_ai_committed_its_scratch_files_stay_out_of_the_branch() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("r");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(a).output().unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("page.md"), "1").unwrap();
+        run(&["add", "-A"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one"]);
+        let base = head_sha(&repo).await;
+        // AI 没提交：全部收进来
+        std::fs::write(repo.join("new.md"), "x").unwrap();
+        assert!(commit_leftovers(&repo, &base, "m").await.unwrap().is_empty());
+        assert_eq!(git_ok(&repo, &["show", "--name-only", "--format=", "HEAD"], "").await.unwrap().trim(), "new.md");
+        // AI 提交过：已有文件的改动补上，下载的草稿不进分支
+        let base = head_sha(&repo).await;
+        std::fs::write(repo.join("page.md"), "2").unwrap();
+        run(&["add", "-A"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ai"]);
+        std::fs::write(repo.join("new.md"), "y").unwrap();
+        std::fs::create_dir_all(repo.join(".jdtmp")).unwrap();
+        std::fs::write(repo.join(".jdtmp/a.html"), "x").unwrap();
+        assert_eq!(commit_leftovers(&repo, &base, "m").await.unwrap(), vec![".jdtmp".to_string()]);
+        assert_eq!(git_ok(&repo, &["show", "--name-only", "--format=", "HEAD"], "").await.unwrap().trim(), "new.md");
+    }
+
+    #[tokio::test]
+    async fn pilot_commit_skips_linked_dependencies_whether_or_not_gitignore_matches_them() {
+        // cpsbee 写的是 `/node_modules`（忽略软链接），多数站写 `node_modules/`（只忽略文件夹，软链接照样算新文件）
+        for ignore in ["/node_modules\n", "node_modules/\n"] {
+            let t = tempfile::tempdir().unwrap();
+            let repo = t.path().join("r");
+            std::fs::create_dir_all(&repo).unwrap();
+            let run = |a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(a).output().unwrap().status.success(), "{a:?}");
+            run(&["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join(".gitignore"), ignore).unwrap();
+            run(&["add", "-A"]);
+            run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one"]);
+            std::os::unix::fs::symlink(t.path(), repo.join("node_modules")).unwrap();
+            std::fs::write(repo.join("page.md"), "x").unwrap();
+            add_all_but_local(&repo).await.unwrap_or_else(|e| panic!("{ignore:?}: {e}"));
+            let staged = git_ok(&repo, &["diff", "--cached", "--name-only"], "").await.unwrap();
+            assert_eq!(staged.trim(), "page.md", "{ignore:?}");
+        }
+    }
+
     #[tokio::test]
     async fn clean_ignored_keeps_dependencies_and_untracked_work() {
         let t = tempfile::tempdir().unwrap();

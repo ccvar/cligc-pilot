@@ -2200,9 +2200,11 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
     })?;
     // 收尾：没提交的改动由 Pilot 提交；完全没改动就算失败。
     if !crate::site_git::is_clean(&wt).await || crate::site_git::git(&wt, &["status", "--porcelain"], "").await.map(|o| !o.stdout.is_empty()).unwrap_or(false) {
-        crate::site_git::git_ok(&wt, &["add", "-A", "--", ".", ":(exclude)node_modules", ":(exclude)uploads", ":(exclude).pilot-api-home"], "").await?;
         let msg = format!("ops: improve {}", path_of(&item.opp.page));
-        let _ = crate::site_git::git_commit_ok(&wt, &["commit", "-qm", &msg]).await;
+        let left = crate::site_git::commit_leftovers(&wt, &base_sha, &msg).await?;
+        if !left.is_empty() {
+            job.line(&format!("AI 自己提交过了，没提交的新文件当作它的草稿留在工作区、不进分支：{}", left.join("、")));
+        }
     }
     verify_and_ship(ctx, site, job, item, level, &cb, &wt, &base_sha, &branch).await
 }
@@ -2475,6 +2477,7 @@ async fn content_apply(ctx: &Ctx, site: &Site, job: &Job, item_id: &str) -> Resu
 
 async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Path, msg: String, label: &str, commit: &str) -> Result<(), String> {
     let site_dir = ctx.site_dir(&site.id);
+    let before = crate::site_git::head_sha(wt).await;
     // 一条任务里最多再跑三轮 AI（修构建、重写、补链接）：每轮前都看额度，别一条就把本周的 token 花光
     if let Some(why) = over_tokens(&budget(site, &site_dir, &ctx.state().convos)) {
         return Err(format!("{label}前额度已用完：{why}"));
@@ -2492,8 +2495,10 @@ async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Pat
     let summary: String = conv.messages.iter().rev().find(|m| m.role == "assistant").map(|m| final_summary(&m.text).chars().take(400).collect()).unwrap_or_default();
     let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| i.ai_summary = format!("{}\n\n（{label}：{summary}）", i.ai_summary));
     if crate::site_git::git(wt, &["status", "--porcelain"], "").await.map(|o| !o.stdout.is_empty()).unwrap_or(false) {
-        crate::site_git::git_ok(wt, &["add", "-A", "--", ".", ":(exclude)node_modules", ":(exclude)uploads", ":(exclude).pilot-api-home"], "").await?;
-        let _ = crate::site_git::git_commit_ok(wt, &["commit", "-qm", commit]).await;
+        let left = crate::site_git::commit_leftovers(wt, &before, commit).await?;
+        if !left.is_empty() {
+            job.line(&format!("AI 自己提交过了，没提交的新文件当作它的草稿留在工作区、不进分支：{}", left.join("、")));
+        }
     }
     Ok(())
 }
@@ -6493,7 +6498,7 @@ mod tests {
         std::fs::write(wt.join("guide/index.html"), page).unwrap();
         std::os::unix::fs::symlink(t.path(), wt.join("node_modules")).ok();
         // Pilot 兜底提交（排除 node_modules）
-        g::git_ok(&wt, &["add", "-A", "--", ".", ":(exclude)node_modules", ":(exclude)uploads"], "").await.unwrap();
+        g::add_all_but_local(&wt).await.unwrap();
         g::git_commit_ok(&wt, &["commit", "-qm", "ops: improve /guide/"]).await.unwrap();
         let head = g::head_sha(&wt).await;
         assert_eq!(g::commits_between(&wt, &base, "HEAD").await.len(), 1);
