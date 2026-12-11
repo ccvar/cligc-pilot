@@ -30,7 +30,7 @@ export interface Connection {
   created_at: string;
 }
 
-export type LocalBrain = 'claude' | 'codex' | 'grok';
+export type LocalBrain = 'claude' | 'codex' | 'grok' | 'antigravity';
 /** API profiles have stable identities independent of the model and site connection. */
 export type Brain = LocalBrain | `api:${string}`;
 
@@ -48,6 +48,8 @@ export interface BrainsInfo {
   codex: BrainStatus;
   /** xAI Grok CLI（ACP 接入）；登录态看 ~/.grok/auth.json。 */
   grok: BrainStatus;
+  antigravity: BrainStatus;
+  antigravity_models: [string, string][];
   /** Cloudflare 部署工具（wrangler）；用 env token，logged_in 恒为 null。 */
   wrangler: BrainStatus;
   /** 无头截图用的浏览器（Chrome/Edge/Chromium，可选能力）。 */

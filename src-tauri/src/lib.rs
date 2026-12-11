@@ -420,7 +420,7 @@ async fn query_api_billing(state: tauri::State<'_, AppState>, id: String) -> Res
 }
 
 fn validate_executor(data_dir: &std::path::Path, brain: &str, model: &str) -> Result<(), String> {
-    if matches!(brain, "claude" | "codex" | "grok") { return Ok(()); }
+    if matches!(brain, "claude" | "codex" | "grok" | "antigravity") { return Ok(()); }
     let id = brain.strip_prefix("api:").ok_or("未知模型服务")?;
     let profiles = api_profiles::list(data_dir)?;
     let profile = profiles.iter().find(|p| p.profile.id == id).ok_or("API 连接已移除，请重新选择模型服务")?;
@@ -3374,6 +3374,9 @@ fn apply_brain_switch(c: &mut Conversation, brain: &str, model: &str, is_ssh: bo
             c.perm_mode = "full".into();
         }
     }
+    if brain == "antigravity" && c.perm_mode != "plan" {
+        c.perm_mode = "ask".into();
+    }
     c.brain = brain.into();
     c.model = model.into();
 }
@@ -3391,6 +3394,9 @@ fn set_conversation_brain_model(
     state.convos.mutate_checked(&conv_id, now_secs(), |c| {
         if c.status == "running" {
             return Err("上一轮还在进行中，请稍候".into());
+        }
+        if brain == "antigravity" && c.task_type != "workspace" {
+            return Err("Antigravity 目前仅支持本地对话".into());
         }
         // ssh 对话切厂商时不许把 ask/auto 改写成 full（见 apply_brain_switch）。
         let is_ssh = c.task_type == "workspace"
@@ -3765,6 +3771,9 @@ async fn create_conversation(
     // API 提前保存引用：即使首轮工具执行时进程退出，也不能把下一轮当成全新任务重放。
     let session_seed = fresh_session_seed(&brain);
     let is_workspace = task_type == "workspace";
+    if brain == "antigravity" && !is_workspace {
+        return Err("Antigravity 目前仅支持本地对话".into());
+    }
     let is_site = task_type == "site";
     // 本地对话只属于虚拟的本地工作区，不借用任何真实连接。
     if is_workspace && conn_id != WORKSPACE_CONNECTION_ID {

@@ -318,16 +318,17 @@ function shortName(brain: string, model: string): string {
 }
 /** 交给 AI 的模型选项：和启动页同一份列表，下拉框上显示短名字 */
 export function batchOptions() {
-  return launcher.comboOpts.map((o) => { const [b, ...m] = o.value.split('::'); return { ...o, short: shortName(b, m.join('::')) }; });
+  return launcher.comboOpts.filter((o) => !o.value.startsWith('antigravity::')).map((o) => { const [b, ...m] = o.value.split('::'); return { ...o, short: shortName(b, m.join('::')) }; });
 }
 /** 交给 AI 的默认模型：设过的（记在本机）；没设过就用列表里这些站点用得最多的那个，再不行用第一个能用的 */
 export function batchPick(): string {
-  const ok = (v: string) => launcher.comboOpts.some((o) => o.value === v && !o.disabled);
+  const options = batchOptions();
+  const ok = (v: string) => options.some((o) => o.value === v && !o.disabled);
   if (fleet.batchModel && ok(fleet.batchModel)) return fleet.batchModel;
   const n = new Map<string, number>();
   for (const i of fleet.opps?.items ?? []) if (i.brain) n.set(`${i.brain}::${i.model}`, (n.get(`${i.brain}::${i.model}`) ?? 0) + 1);
   const common = [...n.entries()].sort((a, b) => b[1] - a[1]).map(([v]) => v).find(ok);
-  return common ?? launcher.comboOpts.find((o) => !o.disabled)?.value ?? '';
+  return common ?? options.find((o) => !o.disabled)?.value ?? '';
 }
 export function setBatchModel(v: string, effort = '') {
   fleet.batchModel = v;

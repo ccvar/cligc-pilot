@@ -23,6 +23,8 @@ pub struct BrainsInfo {
     pub codex: BrainStatus,
     /// xAI Grok CLI（ACP 接入）；登录态看 ~/.grok/auth.json（GROK_HOME 可改基目录）。
     pub grok: BrainStatus,
+    pub antigravity: BrainStatus,
+    pub antigravity_models: Vec<(String, String)>,
     /// Cloudflare 部署工具（建站/预览/部署/D1 都靠它）；用 env token，无登录态。
     pub wrangler: BrainStatus,
     /// 无头截图用的浏览器（Chrome/Edge/Chromium/Brave，可选能力）。只查路径存在，不执行。
@@ -43,10 +45,11 @@ pub const FAST_MIN_CLI: (u32, u32, u32) = (2, 1, 205);
 
 pub async fn detect() -> BrainsInfo {
     augment_path_env(); // 每次检测都补一遍：刚装完的目录此刻才存在
-    let (claude, codex, grok, wrangler, node) = tokio::join!(
+    let (claude, codex, grok, (antigravity, antigravity_models), wrangler, node) = tokio::join!(
         detect_claude(),
         detect_codex(),
         detect_grok(),
+        detect_antigravity(),
         detect_wrangler(),
         detect_node()
     );
@@ -56,6 +59,8 @@ pub async fn detect() -> BrainsInfo {
         claude,
         codex,
         grok,
+        antigravity,
+        antigravity_models,
         wrangler,
         node,
         browser: detect_browser(),
@@ -432,6 +437,118 @@ fn jwt_email(token: &str) -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+pub(crate) fn antigravity_bin() -> Option<String> {
+    which("agy").or_else(|| {
+        let path = if cfg!(windows) {
+            std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                .join("agy/bin/agy.exe")
+        } else {
+            std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/bin/agy")
+        };
+        path.is_file().then(|| path.to_string_lossy().into_owned())
+    })
+}
+
+pub(crate) fn antigravity_command(path: &str) -> Command {
+    let mut cmd = Command::new(path);
+    cmd.env_remove("GEMINI_API_KEY").env_remove("GOOGLE_API_KEY");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+pub(crate) const ANTIGRAVITY_VERIFY: &str =
+    "Google 要求验证 Antigravity 账号。请在终端运行 agy models，按提示在浏览器完成验证，再刷新 Pilot。";
+
+pub(crate) fn antigravity_needs_verification(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    text.starts_with("⚠ verification required")
+        || text.contains("eligibility check failed")
+        || text.contains("verify your account to continue")
+}
+
+fn antigravity_models(text: &str) -> Vec<(String, String)> {
+    let mut models = Vec::new();
+    for line in text.lines() {
+        let Some((id, label)) = line.trim().split_once(char::is_whitespace) else { continue };
+        // ACP exposes one base ID with separate thinking levels. Older CLI listings use tiered IDs.
+        let base = ["-low", "-medium", "-high", "-xhigh", "-max"]
+            .into_iter()
+            .find_map(|suffix| id.strip_suffix(suffix))
+            .unwrap_or(id);
+        if !base.starts_with("gemini-4-") || !base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || models.iter().any(|(known, _)| known == base)
+        {
+            continue;
+        }
+        let label = label.trim().split(" (").next().unwrap_or_default().trim();
+        if !label.is_empty() {
+            models.push((base.to_string(), label.to_string()));
+        }
+    }
+    models
+}
+
+#[cfg(test)]
+mod antigravity_tests {
+    use super::{antigravity_models, antigravity_needs_verification};
+
+    #[test]
+    fn lists_gemini_4_base_models_once() {
+        let output = "gemini-4-neon-high   Gemini 4 Neon (High)\ngemini-4-neon-medium   Gemini 4 Neon (Medium)\ngemini-4-carbon   Gemini 4 Carbon\nclaude-opus-5-5   Claude Opus 5.5";
+        assert_eq!(
+            antigravity_models(output),
+            vec![
+                ("gemini-4-neon".into(), "Gemini 4 Neon".into()),
+                ("gemini-4-carbon".into(), "Gemini 4 Carbon".into()),
+            ],
+        );
+    }
+
+    #[test]
+    fn recognizes_account_verification_returned_as_an_acp_reply() {
+        assert!(antigravity_needs_verification("\n⚠ Verification Required\n"));
+        assert!(antigravity_needs_verification("Error: Eligibility check failed"));
+        assert!(!antigravity_needs_verification("Here is what verification required in that case."));
+    }
+}
+
+async fn detect_antigravity() -> (BrainStatus, Vec<(String, String)>) {
+    let mut status = BrainStatus::default();
+    let Some(path) = antigravity_bin() else { return (status, vec![]) };
+    status.found = true;
+    status.path = path;
+    if let Some((true, version)) = run_capture(&status.path, &["--version"], Duration::from_secs(5)).await {
+        status.version = version;
+    }
+    let mut cmd = antigravity_command(&status.path);
+    cmd.arg("models").stdin(Stdio::null());
+    let mut models = Vec::new();
+    match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            status.logged_in = Some(true);
+            models = antigravity_models(&String::from_utf8_lossy(&out.stdout));
+        }
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = format!("{err} {stdout}");
+            if antigravity_needs_verification(&detail) {
+                status.detail = ANTIGRAVITY_VERIFY.into();
+            } else if ["not logged in", "not authenticated", "please sign in", "no credentials"]
+                .iter().any(|prefix| detail.to_ascii_lowercase().contains(prefix))
+            {
+                status.logged_in = Some(false);
+            } else {
+                status.detail = "暂时无法读取 Antigravity 的账号模型。".into();
+            }
+        }
+        _ => status.detail = "暂时无法读取 Antigravity 的账号模型。".into(),
+    }
+    (status, models)
 }
 
 /// xAI Grok CLI。安装器默认放 ~/.grok/bin（并 symlink ~/.local/bin），PATH 缺失时兜底直查。

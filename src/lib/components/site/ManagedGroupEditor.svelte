@@ -19,7 +19,7 @@
 
   const g = $derived(managed.editor);
   const groups = $derived(managed.overview?.groups ?? []);
-  const modelOpts = $derived(launcher.comboOpts.map((x) => ({ value: x.value, label: x.label, sub: x.value.startsWith('codex::') ? `${x.sub} · 托管时断网运行` : x.sub, icon: x.icon, disabled: x.disabled, apiProtocol: x.apiProtocol })));
+  const modelOpts = $derived(launcher.comboOpts.filter((x) => !x.value.startsWith('antigravity::')).map((x) => ({ value: x.value, label: x.label, sub: x.value.startsWith('codex::') ? `${x.sub} · 托管时断网运行` : x.sub, icon: x.icon, disabled: x.disabled, apiProtocol: x.apiProtocol })));
   // Codex 没有逐条确认的钩子：托管时 Pilot 把它关在工作文件夹里并断网运行，选它要先看清楚代价
   const usesCodex = $derived(!!g && (g.brain === 'codex' || g.fallback_brain === 'codex'));
   const primary = $derived(g ? `${g.brain}::${g.model}` : '');

@@ -35,7 +35,7 @@ class AppState {
     return this.conns.find((c) => c.id === this.activeConnId) ?? null;
   });
   /** 全部厂商（顺序即下拉展示顺序）。新增厂商在此登记，brainUsable/brainLabel/模型档随之生效。 */
-  ALL_BRAINS = $derived<Brain[]>(['claude', 'codex', 'grok', ...this.apiProfiles.map((p): Brain => `api:${p.id}`)]);
+  ALL_BRAINS = $derived<Brain[]>(['claude', 'codex', 'grok', 'antigravity', ...this.apiProfiles.map((p): Brain => `api:${p.id}`)]);
 
   // ---------- conversations ----------
   convos = $state<Conversation[]>([]);

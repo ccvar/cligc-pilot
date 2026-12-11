@@ -40,7 +40,7 @@
     && apiReasoningLevels('openai_responses', model).length > apiLevels.length);
   const apiStopList = $derived(apiStops(apiProtocol, model));
   const brainName = $derived(apiModel ? (apiProtocol === 'anthropic_messages' ? 'Claude API' : 'API')
-    : brain === 'claude' ? 'Claude' : brain === 'grok' ? 'Grok' : brain === 'codex' ? 'Codex' : '模型');
+    : brain === 'antigravity' ? 'Antigravity' : brain === 'claude' ? 'Claude' : brain === 'grok' ? 'Grok' : brain === 'codex' ? 'Codex' : '模型');
   const stops = $derived(apiModel ? apiStopList : stopsFor(brain, model));
 
   let open = $state(false);

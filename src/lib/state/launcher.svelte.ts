@@ -27,6 +27,7 @@ class LauncherState {
   comboOpts = $derived.by(() => {
     const out: ModelOption[] = [];
     for (const b of app.ALL_BRAINS) {
+      if (b === 'antigravity' && !app.isWorkspaceChat) continue;
       const usable = brainUsable(b);
       const note = isCodexSsh(b, app.isSshConn) ? CODEX_SSH_NOTE : brainAvailability(b);
       for (const m of launcherModelOpts(b)) {
@@ -92,6 +93,11 @@ export function initLauncher() {
   // 远程连接不做这个降级：见上，那里 codex 的询问/自动是真能用的（降级会把真机推进无人确认的全自动）。
   $effect(() => { if (launcher.lBrain === 'codex' && !app.isSshConn && (launcher.lPerm === 'ask' || launcher.lPerm === 'auto')) launcher.lPerm = 'full'; });
   // 切换引擎后，若当前档位不属于该引擎（launcher 含自定义），重置为该引擎默认档位（避免下拉空选/发错模型）。
+  $effect(() => {
+    if (launcher.lBrain !== 'antigravity') return;
+    if (app.activeConnId && !app.isWorkspaceChat) launcher.lBrain = firstUsableBrain();
+    else if (launcher.lPerm !== 'plan' && launcher.lPerm !== 'ask') launcher.lPerm = 'ask';
+  });
   $effect(() => { if (!isLauncherModel(launcher.lBrain, launcher.lModel)) launcher.lModel = defaultModelFor(launcher.lBrain); });
   $effect(() => {
     if (!app.brains || !app.apiProfilesLoaded || launcher.brainAutoSet) return;

@@ -1,4 +1,4 @@
-//! grok（xAI Grok CLI）第三厂商接入：ACP（Agent Client Protocol）客户端，JSON-RPC over stdio。
+//! ACP（Agent Client Protocol）客户端，用于 Grok 和 Antigravity。
 //!
 //! 为什么走 ACP 而不是 `grok -p` 无头：无头流只有 thought/text/end——没有工具事件、
 //! 也没有权限回调；ACP 两者齐备（`session/update` 的 tool_call*、`session/request_permission`），
@@ -57,6 +57,7 @@ struct Done {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
+    brain: &str,
     registry: RunRegistry,
     conn: Connection,
     work_dir: String,
@@ -96,28 +97,33 @@ pub async fn run_turn(
         return fail(format!("无效的模型标识: {model}"), session_ref);
     }
 
-    let mut cmd = Command::new(crate::brains::resolve_bin("grok"));
-    cmd.arg("agent");
-    // 随附的建站设计技能：grok 认 claude 那套 plugin 目录格式（实测 `grok plugin validate` 直接过），
-    // 所以一个目录喂两家。每轮都带 —— 技能的价值就在任意一轮能重新拉取。
-    if let Some(p) = plugin_dir.as_deref() {
-        cmd.args(["--plugin-dir", &p.to_string_lossy()]);
-    }
-    if !model.is_empty() {
-        cmd.args(["--model", &model]);
-    }
-    // 推理强度按 Grok CLI 原生档位直通；空＝跟随默认。
-    if matches!(
-        effort.as_str(),
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-    ) {
-        cmd.args(["--reasoning-effort", &effort]);
-    }
-    // full 档让 agent 自己全放行（省一来一回）；其余档位靠权限桥逐个裁决。
-    if mode == PermMode::Full {
-        cmd.arg("--always-approve");
-    }
-    cmd.arg("stdio");
+    let antigravity = brain == "antigravity";
+    let mode = if antigravity && mode != PermMode::Plan { PermMode::Ask } else { mode };
+    let mut cmd = if antigravity {
+        let Some(path) = crate::brains::antigravity_bin() else {
+            return fail("请先安装官方 Antigravity CLI（agy）".into(), session_ref);
+        };
+        let mut cmd = crate::brains::antigravity_command(&path);
+        cmd.args(["acp", "--sandbox"]);
+        cmd
+    } else {
+        let mut cmd = Command::new(crate::brains::resolve_bin("grok"));
+        cmd.arg("agent");
+        if let Some(p) = plugin_dir.as_deref() {
+            cmd.args(["--plugin-dir", &p.to_string_lossy()]);
+        }
+        if !model.is_empty() {
+            cmd.args(["--model", &model]);
+        }
+        if matches!(effort.as_str(), "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
+            cmd.args(["--reasoning-effort", &effort]);
+        }
+        if mode == PermMode::Full {
+            cmd.arg("--always-approve");
+        }
+        cmd.arg("stdio");
+        cmd
+    };
     agent::apply_env_cwd(&mut cmd, &conn, &work_dir, &api_key, lease);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -132,14 +138,14 @@ pub async fn run_turn(
         Ok(c) => c,
         Err(e) => {
             return fail(
-                format!("启动 grok 失败（确认已安装并登录）: {e}"),
+                format!("启动 {brain} 失败（确认已安装并登录）: {e}"),
                 session_ref,
             )
         }
     };
     let mut stdin = match child.stdin.take() {
         Some(s) => s,
-        None => return fail("grok stdin 不可用".into(), session_ref),
+        None => return fail("ACP stdin 不可用".into(), session_ref),
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -171,13 +177,14 @@ pub async fn run_turn(
                 &pending_dir,
                 &ssh_js,
                 &turn_id,
+                antigravity.then_some((model.as_str(), effort.as_str())),
             );
             tokio::select! {
                 r = fut => r,
                 _ = &mut kill_rx => Err("已停止".into()),
             }
         }
-        None => Err("grok stdout 不可用".into()),
+        None => Err("ACP stdout 不可用".into()),
     };
 
     // 一轮一进程：无论结局如何都把整棵进程树带走（grok 还会派生命令子进程）。
@@ -198,6 +205,9 @@ pub async fn run_turn(
     let (ok, mut text, error) = match (&drive_res, canceled) {
         (_, true) => (false, s.text.clone(), "已停止".to_string()),
         (Ok(done), _) => match done.stop_reason.as_str() {
+            "end_turn" if antigravity && crate::brains::antigravity_needs_verification(&s.text) => (
+                false, String::new(), crate::brains::ANTIGRAVITY_VERIFY.into()
+            ),
             "end_turn" => (true, s.text.clone(), String::new()),
             // 用户在批准卡上点了拒绝：grok 会取消整轮——这是用户主动决定，不算错误。
             "cancelled" if done.cancel_category == "PermissionRejected" => {
@@ -222,7 +232,11 @@ pub async fn run_turn(
                     }
                 })
                 .unwrap_or_default();
-            let msg = if hint.is_empty() || e.contains(&hint) {
+            let msg = if antigravity && [e.as_str(), &err_text, &s.text]
+                .into_iter().any(crate::brains::antigravity_needs_verification)
+            {
+                crate::brains::ANTIGRAVITY_VERIFY.into()
+            } else if hint.is_empty() || e.contains(&hint) {
                 e.clone()
             } else {
                 format!("{e}（{hint}）")
@@ -273,6 +287,7 @@ async fn drive(
     pending_dir: &Path,
     ssh_js: &Path,
     conv_id: &str,
+    antigravity: Option<(&str, &str)>,
 ) -> Result<Done, String> {
     let mut reader = BufReader::new(stdout);
     let hs = std::time::Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
@@ -302,11 +317,11 @@ async fn drive(
         ),
     )
     .await
-    .map_err(|_| "grok initialize 超时".to_string())??;
+    .map_err(|_| "ACP initialize 超时".to_string())??;
 
     let sid = if is_first {
         let mut params = serde_json::json!({ "cwd": work_dir, "mcpServers": [] });
-        if let Some(sys) = system {
+        if let Some(sys) = system.filter(|_| antigravity.is_none()) {
             // _meta.rules＝追加到系统提示（append 语义，实测生效）；绝不用 systemPromptOverride
             //（那是整体替换，会把 grok 自身的代理框架掀掉）。
             params["_meta"] = serde_json::json!({ "rules": sys });
@@ -316,14 +331,14 @@ async fn drive(
             pump(stdin, &mut reader, st, ch, 2, false, mode, pending_dir, ssh_js, conv_id).await
         })
         .await
-        .map_err(|_| "grok 建会话超时".to_string())??;
+        .map_err(|_| "ACP 建会话超时".to_string())??;
         let sid = res
             .get("sessionId")
             .and_then(|s| s.as_str())
             .unwrap_or_default()
             .to_string();
         if sid.is_empty() {
-            return Err("grok 未返回会话 id".into());
+            return Err("ACP 未返回会话 id".into());
         }
         sid
     } else {
@@ -351,16 +366,42 @@ async fn drive(
             .await
         })
         .await
-        .map_err(|_| "grok 载入会话超时".to_string())??;
+        .map_err(|_| "ACP 载入会话超时".to_string())??;
         session_ref.to_string()
     };
     st.lock().unwrap().session_ref = sid.clone();
+
+    if let Some((model, effort)) = antigravity {
+        let execution = if mode == PermMode::Plan { "plan" } else { "default" };
+        // Set model before thought level because the supported levels depend on the model.
+        for (id, (config, value)) in [(4, ("mode", execution)), (5, ("model", model)), (6, ("thought_level", effort))] {
+            if value.is_empty() { continue; }
+            tokio::time::timeout(hs, async {
+                send(stdin, &serde_json::json!({
+                    "jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+                    "params": { "sessionId": sid, "configId": config, "value": value }
+                })).await?;
+                let response = pump(stdin, &mut reader, st, ch, id, false, mode, pending_dir, ssh_js, conv_id).await?;
+                if !response["configOptions"].as_array().is_some_and(|options| {
+                    options.iter().any(|option| option["id"] == config && option["currentValue"] == value)
+                }) {
+                    return Err(format!("Antigravity 未确认设置 {config} = {value}"));
+                }
+                Ok::<(), String>(())
+            }).await.map_err(|_| format!("Antigravity 设置 {config} 超时"))??;
+        }
+    }
+
+    let prompt = match (antigravity, system.filter(|_| is_first)) {
+        (Some(_), Some(system)) => format!("{system}\n\n{message}"),
+        _ => message.to_string(),
+    };
 
     send(
         stdin,
         &serde_json::json!({
             "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-            "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": message }] }
+            "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": prompt }] }
         }),
     )
     .await?;
@@ -417,9 +458,9 @@ async fn pump(
         let n = reader
             .read_until(b'\n', &mut buf)
             .await
-            .map_err(|e| format!("读取 grok 输出失败: {e}"))?;
+            .map_err(|e| format!("读取 ACP 输出失败: {e}"))?;
         if n == 0 {
-            return Err("grok 进程意外退出".into());
+            return Err("ACP 进程意外退出".into());
         }
         let cow = String::from_utf8_lossy(&buf);
         let line = cow.trim_end_matches(['\n', '\r']);
@@ -1092,6 +1133,38 @@ mod tests {
         assert_eq!(none["result"]["outcome"]["outcome"], "cancelled");
     }
 
+    // Run explicitly with a signed-in Google Antigravity CLI.
+    #[tokio::test]
+    #[ignore = "makes a live Antigravity request using the local Google account"]
+    async fn antigravity_acp_live_chat() {
+        let dir = std::env::temp_dir().join(format!("pilot-agy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let work_dir = dir.to_string_lossy().into_owned();
+        let result = run_turn(
+            "antigravity",
+            RunRegistry::default(),
+            crate::workspace_connection(&work_dir),
+            work_dir,
+            "gemini-4-neon".into(),
+            PermMode::Ask,
+            "medium".into(),
+            dir.join("pending"),
+            dir.join("ssh.js"),
+            None,
+            String::new(),
+            true,
+            None,
+            "Reply with exactly: Pilot Gemini 4 OK. Do not use any tools.".into(),
+            uuid::Uuid::new_v4().to_string(),
+            Channel::<TurnEvent>::new(|_| Ok(())),
+            String::new(),
+            None,
+        ).await;
+        assert!(result.ok, "{}", result.error);
+        assert!(result.text.contains("Pilot Gemini 4 OK"), "{}", result.text);
+        assert!(!result.session_ref.is_empty());
+    }
+
     /// 真机端到端（消耗真实请求，手动跑）：
     /// `cargo test --lib -- --ignored grok_acp_live_end_to_end --nocapture`
     /// 覆盖：spawn→initialize→session/new(+rules)→prompt→工具事件→usage→session/load 续跑。
@@ -1111,6 +1184,7 @@ mod tests {
 
         // 轮 1：全新会话 + 触发一次命令执行（full 档 → --always-approve，不弹卡）。
         let r1 = run_turn(
+            "grok",
             RunRegistry::default(),
             conn.clone(),
             work_dir.clone(),
@@ -1156,6 +1230,7 @@ mod tests {
 
         // 轮 2：session/load 续跑（新进程），验证多轮记忆。
         let r2 = run_turn(
+            "grok",
             RunRegistry::default(),
             conn,
             work_dir,

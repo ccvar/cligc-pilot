@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { openUrl } from '@tauri-apps/plugin-opener';
   import { escClose } from '$lib/escClose';
   import { sheetWidth } from '$lib/sheetWidth';
   import SettingsIcon from '$lib/SettingsIcon.svelte';
@@ -166,6 +167,7 @@
 
       <div class="sec-head mt"><span class="sec-title">模型服务 · 本地客户端<InfoTip text={`自定义模型 ID 会作为该厂商模型下拉里的附加档位（可加多个）。\n仅限本人订阅账户驱动本地官方 CLI，密钥存 ${keystoreName}。`} /></span><button class="icon-btn quiet" onclick={refreshBrainsManual} title="刷新本地客户端" aria-label="刷新本地客户端"><RefreshIcon spinning={settings.brainsBusy} /></button></div>
       {#if app.brains}
+        {@const agy = app.brains.antigravity}
         <div class="brains-list">
         {#each [{ b: 'claude' as Brain, st: app.brains.claude, name: 'Claude Code', cmd: CLAUDE_INSTALL_CMD }, { b: 'codex' as Brain, st: app.brains.codex, name: 'Codex', cmd: 'npm i -g @openai/codex' }, { b: 'grok' as Brain, st: app.brains.grok, name: 'Grok', cmd: GROK_INSTALL_CMD }] as r (r.b)}
           <div class="brain-block">
@@ -328,6 +330,19 @@
           {/if}
           </div>
         {/each}
+        <div class="brain-block">
+          <div class="brain-row">
+            <span class="brain-ic"><BrainIcon brain="antigravity" size={18} /></span>
+            <span class="brain-main"><b>Antigravity</b>
+              <small>{!agy.found ? '未安装' : agy.logged_in === false ? '未登录' : agy.version ? `agy ${agy.version}` : '已安装'} · 本地对话</small>
+            </span>
+            <span class="brain-dot"><span class="dot {agy.logged_in ? 'ok' : agy.found ? 'warn' : 'off'}"></span></span>
+            {#if !agy.found || agy.logged_in === false}
+              <button class="authbtn" onclick={() => void openUrl(!agy.found ? 'https://antigravity.google/docs/cli/getting-started/' : 'https://antigravity.google/docs/install/?tab=cli')}>{agy.found ? '登录说明 ↗' : '安装说明 ↗'}</button>
+            {/if}
+          </div>
+          {#if agy.detail}<div class="cli-result" role="status">{agy.detail}</div>{/if}
+        </div>
         </div>
       {/if}
       <ApiServices profiles={app.apiProfiles} onchange={(profiles: ApiProfile[]) => { app.apiProfiles = profiles; }} />

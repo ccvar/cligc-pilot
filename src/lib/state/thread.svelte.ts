@@ -50,6 +50,7 @@ export function conversationModelOptions(c:Conversation|null) {
   const order: Brain[] = [cur, ...app.ALL_BRAINS.filter((b) => b !== cur)];
   const out: ModelOption[] = [];
   for (const b of order) {
+    if (b === 'antigravity' && c?.task_type !== 'workspace') continue;
     // 当前厂商永远可选（会话已经在用它了，灰掉只会让触发器显示成一个选不中的项）。
     // 远程连接下的 codex 不置灰、只挂注记：它能用，只是那道闸是打折的（完整说法见 permTipFor）。
     const usable = b.startsWith('api:') ? brainUsable(b) : b === cur || brainUsable(b);

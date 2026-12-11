@@ -6,7 +6,7 @@ import ts from 'typescript';
 import { appSource, stateFunctions, withStores } from './testing/appSource.mjs';
 
 const page = appSource();
-const functions = ['apiProfile', 'modelIcon', 'brainAvailability', 'brainUsable', 'modelOptsFor',
+const functions = ['apiProfile', 'modelIcon', 'brainAvailability', 'brainUsable', 'apiModelName', 'modelOptsFor',
   'launcherModelOpts', 'defaultModelFor', 'isLauncherModel', 'customsOf', 'ctxLimit', 'ctxLimitAdaptive', 'newChat', 'maybeAutoRetry', 'brainSetupHint'];
 const source = stateFunctions(functions);
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -21,6 +21,18 @@ function profile(id, overrides = {}) {
   return { id, name: `Account ${id}`, protocol: 'openai_responses', enabled: true, key_configured: true,
     models: ['shared-model'], default_model: 'shared-model', ...overrides };
 }
+
+test('Antigravity discovers account Gemini models without inheriting another client', () => {
+  const ctx = context();
+  assert.equal(ctx.brainUsable('antigravity'), false);
+  ctx.brains.antigravity = { ...ready, detail: '' };
+  ctx.brains.antigravity_models = [['gemini-4-hydrogen', 'Gemini 4 Hydrogen']];
+  assert.equal(ctx.brainUsable('antigravity'), true);
+  assert.equal(ctx.defaultModelFor('antigravity'), 'gemini-4-hydrogen');
+  assert.deepEqual(Array.from(ctx.launcherModelOpts('antigravity'), (option) => option.value), ['gemini-4-hydrogen']);
+  ctx.brains.antigravity.logged_in = false;
+  assert.equal(ctx.brainUsable('antigravity'), false);
+});
 
 test('same vendor/model across two API accounts retains independent identity and status', () => {
   const ctx = context([profile('a'), profile('b', { enabled: false })]);

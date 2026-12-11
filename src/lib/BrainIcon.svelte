@@ -16,6 +16,11 @@
   <svg class="bi" width={size} height={size} viewBox="0 0 20 20" fill="none" role="img" aria-label="API 服务">
     <path d="m6.5 5.5-4 4.5 4 4.5m7-9 4 4.5-4 4.5M11.7 3.5 8.3 16.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
   </svg>
+{:else if brain === 'antigravity'}
+  <svg class="bi" width={size} height={size} viewBox="0 0 24 24" role="img" aria-label="Antigravity">
+    <path fill="url(#{gid})" d="M12 0c1.5 7.1 4.9 10.5 12 12-7.1 1.5-10.5 4.9-12 12C10.5 16.9 7.1 13.5 0 12 7.1 10.5 10.5 7.1 12 0Z" />
+    <defs><linearGradient id={gid} x2="1" y2="1"><stop stop-color="#5894ff" /><stop offset="1" stop-color="#8056db" /></linearGradient></defs>
+  </svg>
 {:else if brain === 'grok'}
   <!-- 官方 Grok 标（用户提供的 path，currentColor 随主题；默认 preserveAspectRatio 保比例不变形） -->
   <svg class="bi" width={size} height={size} viewBox="0 0 256 246" role="img" aria-label="Grok">

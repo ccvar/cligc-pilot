@@ -1,5 +1,5 @@
 import type { ApiProfile } from '$lib/apiProfiles';
-import type { Brain } from '$lib/types';
+import type { Brain, LocalBrain } from '$lib/types';
 import { app } from './app.svelte.js';
 import { launcher } from './launcher.svelte.js';
 
@@ -11,7 +11,7 @@ export function modelIcon(brain: string): string {
   return p ? (p.protocol === 'anthropic_messages' ? 'claude' : p.protocol === 'openai_responses' ? 'openai' : 'api') : brain;
 }
 /** 第一个可用（已装已登录）的厂商；全不可用时回退 claude（保持旧行为）。 */
-export function firstUsableBrain(): Brain { return app.ALL_BRAINS.find((b) => brainUsable(b)) ?? 'claude'; }
+export function firstUsableBrain(): Brain { return app.ALL_BRAINS.find((b) => (b !== 'antigravity' || app.isWorkspaceChat) && brainUsable(b)) ?? 'claude'; }
 const FAST_MODELS = ['claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8'];
 export const fastable = (m: string) => FAST_MODELS.includes(m);
 const permOpts = [
@@ -59,6 +59,7 @@ export function permTipFor(brain: string, perm: string, ssh = false): string {
   return '';
 }
 export function permOptsFor(brain: string, ssh = false) {
+  if (brain === 'antigravity') return permOpts.filter((o) => o.value === 'plan' || o.value === 'ask');
   if (ssh) {
     // 远程连接下「询问/自动」对三家**都有意义**：远程命令的闸在 Pilot 的 AI 桥里（bridge.rs），
     // 与厂商无关 —— 所以这里不像下面那样把 codex 的这两档灰掉。
@@ -76,7 +77,7 @@ export function permOptsFor(brain: string, ssh = false) {
   if (brain !== 'codex') return permOpts;
   return permOpts.map((o) => (o.value === 'ask' || o.value === 'auto') ? { ...o, disabled: true, sub: 'Codex 不支持逐命令确认' } : o);
 }
-export function customsOf(b: string): string[] { return b.startsWith('api:') ? [] : (b === 'codex' ? launcher.prefs.customCodexIds : b === 'grok' ? launcher.prefs.customGrokIds : launcher.prefs.customClaudeIds) ?? []; }
+export function customsOf(b: string): string[] { return b.startsWith('api:') || b === 'antigravity' ? [] : (b === 'codex' ? launcher.prefs.customCodexIds : b === 'grok' ? launcher.prefs.customGrokIds : launcher.prefs.customClaudeIds) ?? []; }
 // 会话大小/用量：上下文按「厂商 + 模型」估算——Codex 按缓存默认窗口估算（272k，6.2 Sol / 6.1 Sol / 6.1 Terra 是 500k），
 // 并非模型容量或当前会话确认值（Astra 缓存另有 max_context_window=872000）；Grok 4.5 / 4.6 500k
 //（ACP initialize 的 totalContextTokens 实测值）。Claude 当前 Sonnet / Opus / Fable 是 1M；
@@ -86,7 +87,7 @@ export function customsOf(b: string): string[] { return b.startsWith('api:') ? [
 //   「快满了」提示、自动压缩时机全部按错误的窗口算，而且不报错、只是数字悄悄不对。
 //   `-5` 这一支（sonnet-5 / opus-5 / fable-5）没有第三段版本号，别套 `-4-[6-9]` 那种写法。
 function ctxLimit(brain: string, model = ''): number {
-  if (brain.startsWith('api:')) return 0; // Capability is not inferable from a custom model ID.
+  if (brain.startsWith('api:') || brain === 'antigravity') return 0; // Capability is not inferable from a custom model ID.
   // codex 缓存里 GPT-6.2 Sol、6.1 Sol / Terra 的默认窗口是 500k，其余 272k
   if (brain === 'codex') return /^gpt-6\.[12]-(sol|terra)$/.test(model.trim()) ? 500000 : 272000;
   if (brain === 'grok') return 500000;
@@ -105,7 +106,7 @@ export function ctxLimitAdaptive(brain: string, model: string, ctx: number): num
 }
 export function brainUsable(b: Brain): boolean {
   if (b.startsWith('api:')) { const p = apiProfile(b); return !!p?.enabled && p.key_configured && p.models.length > 0; }
-  const s = b === 'claude' ? app.brains?.claude : b === 'grok' ? app.brains?.grok : app.brains?.codex;
+  const s = app.brains?.[b as LocalBrain];
   return !!s && s.found && s.logged_in !== false;
 }
 export function brainAvailability(b: string): string {
@@ -113,16 +114,18 @@ export function brainAvailability(b: string): string {
     const p = apiProfile(b);
     return !app.apiProfilesLoaded ? '正在读取 API 连接' : !p ? 'API 连接已移除' : !p.enabled ? 'API 连接已停用' : !p.key_configured ? '未配置 API Key' : !p.models.length ? '尚未添加 API 模型' : `API · ${p.name}`;
   }
-  const status = b === 'claude' ? app.brains?.claude : b === 'grok' ? app.brains?.grok : app.brains?.codex;
+  const status = app.brains?.[b as LocalBrain];
+  if (b === 'antigravity' && status?.detail.includes('验证 Antigravity 账号')) return '需验证 Google 账号';
   return !status?.found ? '未安装' : status.logged_in === false ? '未登录' : '本地客户端';
 }
 export function brainSetupHint(b: Brain): string {
+  if (b === 'antigravity') return '请安装 Antigravity CLI，并用 agy 登录 Google 账号。';
   return b.startsWith('api:') ? `${brainAvailability(b)}，请在设置的「API 服务」中检查配置。` : '所选厂商未就绪，点左下角设置里「去授权」。';
 }
 export function brainTitle(b?: string): string {
-  return b === 'codex' ? 'Codex' : b === 'grok' ? 'Grok' : b === 'claude' ? 'Claude' : '模型';
+  return b === 'antigravity' ? 'Antigravity' : b === 'codex' ? 'Codex' : b === 'grok' ? 'Grok' : b === 'claude' ? 'Claude' : '模型';
 }
-export function brainLabel(b: string): string { return b.startsWith('api:') ? `${apiProfile(b)?.name || '已移除的连接'} · API` : b === 'codex' ? 'Codex' : b === 'grok' ? 'Grok' : 'Claude'; }
+export function brainLabel(b: string): string { return b.startsWith('api:') ? `${apiProfile(b)?.name || '已移除的连接'} · API` : brainTitle(b); }
 
 // 下拉选项
 // Sonnet / Haiku 用别名（--model sonnet/haiku），永远指向该档「当前最新」，厂商发新版自动
@@ -196,12 +199,22 @@ function modelOptsFor(b: string) {
   if (b.startsWith('api:')) {
     return (apiProfile(b)?.models ?? []).map((id) => ({ value: id, label: `API ${apiModelName(id)}`, sub: brainAvailability(b) }));
   }
+  if (b === 'antigravity') {
+    const models = app.brains?.antigravity_models ?? [];
+    const entries = models.length ? models : [
+      ['gemini-4-neon', 'Gemini 4 Neon'],
+      ['gemini-4-carbon', 'Gemini 4 Carbon'],
+      ['gemini-4-hydrogen', 'Gemini 4 Hydrogen'],
+    ];
+    return entries.map(([value, label]) => ({ value, label, sub: 'Antigravity' }));
+  }
   return b === 'codex' ? CODEX_MODELS : b === 'grok' ? GROK_MODELS : CLAUDE_MODELS;
 }
 // launcher / 会话里可选：预设档位 + 该厂商的全局自定义模型 ID（定时任务表单仍只用预设 + 自己的 modelCustom）。
 export function launcherModelOpts(b: string) { return [...modelOptsFor(b), ...customsOf(b).map((id) => ({ value: id, label: id, sub: '自定义' }))]; }
 export function defaultModelFor(b: string): string {
   if (b.startsWith('api:')) return apiProfile(b)?.default_model ?? '';
+  if (b === 'antigravity') return modelOptsFor(b)[0]?.value ?? 'gemini-4-neon';
   return b === 'claude' ? 'claude-sonnet-5' : '';
 }
 export function isLauncherModel(b: string, m: string): boolean { return b.startsWith('api:') && !app.apiProfilesLoaded || launcherModelOpts(b).some((o) => o.value === m); }

@@ -56,6 +56,9 @@ export function stopsFor(brain: string, model: string, protocol?: ApiProtocol): 
   if (brain.startsWith('api:')) return apiStops(protocol, model);
   if (brain === 'claude') return CLAUDE_STOPS;
   if (brain === 'grok') return GROK_STOPS;
+  if (brain === 'antigravity' && /^gemini-4-(neon|hydrogen)$/.test(model)) {
+    return [...BASE_STOPS, { v: 'xhigh', l: '极高', d: '扩展推理' }];
+  }
   if (brain === 'codex' && /^gpt-6(\.\d+)?-(astra|sol|terra)$/.test(model)) return CODEX_ASTRA_STOPS;
   if (brain === 'codex' && /^gpt-6(\.\d+)?-luna$/.test(model)) return CODEX_LUNA_STOPS;
   return BASE_STOPS;

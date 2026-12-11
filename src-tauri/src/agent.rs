@@ -1586,6 +1586,9 @@ pub async fn run_turn(
     channel: Channel<TurnEvent>,
     api_execution_policy: crate::api_execution::ApiExecutionPolicy,
 ) -> TurnResult {
+    if brain == "antigravity" && conn.kind != "workspace" {
+        return failed_turn_result(&session_ref, "Antigravity 目前仅支持本地对话".into(), &channel);
+    }
     // 用户消息仍按原文写入 conversations.json；这里只增强发给执行器的临时副本。
     // 每轮注入才能覆盖升级前已经建立的 Claude/Codex session。
     // 原生 API 执行器不包：它把用户消息原样持久化进自己的历史、每轮整段重发，包一层就是每轮多存一份；
@@ -1713,12 +1716,12 @@ pub async fn run_turn(
             api_execution_policy,
         ).await;
     }
-    if !matches!(brain.as_str(), "claude" | "codex" | "grok") {
+    if !matches!(brain.as_str(), "claude" | "codex" | "grok" | "antigravity") {
         return failed_turn_result(&session_ref, "不支持的模型服务，请重新选择".into(), &channel);
     }
-    // grok 走 ACP（JSON-RPC over stdio）——协议不同族，整轮交给 acp 模块（事件/结果契约一致）。
-    if brain == "grok" {
+    if matches!(brain.as_str(), "grok" | "antigravity") {
         return crate::acp::run_turn(
+            &brain,
             registry,
             conn,
             work_dir,
