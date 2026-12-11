@@ -3,7 +3,7 @@ import type { Brain } from '$lib/types';
 import { open } from '@tauri-apps/plugin-dialog';
 import { type ModelOption, effortAfterModelPick } from '$lib/modelSelection';
 import { app } from './app.svelte.js';
-import { fastable, brainUsable, isCodexSsh, CODEX_SSH_NOTE, brainAvailability, launcherModelOpts, modelIcon, apiProfile, isLauncherModel, defaultModelFor, firstUsableBrain } from './models';
+import { antigravityChatAvailable, fastable, brainUsable, isCodexSsh, CODEX_SSH_NOTE, brainAvailability, launcherModelOpts, modelIcon, apiProfile, isLauncherModel, defaultModelFor, firstUsableBrain } from './models';
 
 class LauncherState {
   // ---------- launcher form ----------
@@ -24,10 +24,9 @@ class LauncherState {
 
   // 启动页「厂商+模型」合并为一个下拉：行带厂商图标，值编码为 "<brain>::<model>"。
   // 厂商未就绪时整组置灰（原厂商下拉的禁用语义保留）。
-  comboOpts = $derived.by(() => {
+  managedModelOpts = $derived.by(() => {
     const out: ModelOption[] = [];
     for (const b of app.ALL_BRAINS) {
-      if (b === 'antigravity' && !app.isWorkspaceChat) continue;
       const usable = brainUsable(b);
       const note = isCodexSsh(b, app.isSshConn) ? CODEX_SSH_NOTE : brainAvailability(b);
       for (const m of launcherModelOpts(b)) {
@@ -36,6 +35,7 @@ class LauncherState {
     }
     return out;
   });
+  comboOpts = $derived(this.managedModelOpts.filter((option) => antigravityChatAvailable() || !option.value.startsWith('antigravity::')));
   lDraft = $state('');
   // 首次识别出本地 CLI 后：若默认厂商不可用（只装/登录了另一个），把 composer 默认厂商切到可用的那个；之后尊重手动选择。
   brainAutoSet = false;
@@ -95,7 +95,7 @@ export function initLauncher() {
   // 切换引擎后，若当前档位不属于该引擎（launcher 含自定义），重置为该引擎默认档位（避免下拉空选/发错模型）。
   $effect(() => {
     if (launcher.lBrain !== 'antigravity') return;
-    if (app.activeConnId && !app.isWorkspaceChat) launcher.lBrain = firstUsableBrain();
+    if (app.activeConnId && !antigravityChatAvailable()) launcher.lBrain = firstUsableBrain();
     else if (launcher.lPerm !== 'plan' && launcher.lPerm !== 'ask') launcher.lPerm = 'ask';
   });
   $effect(() => { if (!isLauncherModel(launcher.lBrain, launcher.lModel)) launcher.lModel = defaultModelFor(launcher.lBrain); });

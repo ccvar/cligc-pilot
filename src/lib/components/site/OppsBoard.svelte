@@ -55,7 +55,7 @@
   const target0 = $derived(modelTarget(pick));
   // 按钮上带上默认模型一起选的推理强度（跟随默认就不写）
   const target = $derived.by(() => {
-    const lab = pick === fleet.batchModel ? effortLabel(pick, fleet.batchEffort, launcher.comboOpts.find((o) => o.value === pick)?.apiProtocol) : '';
+    const lab = pick === fleet.batchModel ? effortLabel(pick, fleet.batchEffort, launcher.managedModelOpts.find((o) => o.value === pick)?.apiProtocol) : '';
     return { ...target0, name: target0.name + (lab ? ` · ${lab}` : '') };
   });
   // 换个模型处理这一次的菜单：锚在 ▾ 按钮下面，或右键的位置

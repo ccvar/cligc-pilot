@@ -1586,8 +1586,8 @@ pub async fn run_turn(
     channel: Channel<TurnEvent>,
     api_execution_policy: crate::api_execution::ApiExecutionPolicy,
 ) -> TurnResult {
-    if brain == "antigravity" && conn.kind != "workspace" {
-        return failed_turn_result(&session_ref, "Antigravity 目前仅支持本地对话".into(), &channel);
+    if brain == "antigravity" && !matches!(conn.kind.as_str(), "workspace" | "github") {
+        return failed_turn_result(&session_ref, "Antigravity 仅支持本地对话和站点任务".into(), &channel);
     }
     // 用户消息仍按原文写入 conversations.json；这里只增强发给执行器的临时副本。
     // 每轮注入才能覆盖升级前已经建立的 Claude/Codex session。

@@ -675,6 +675,9 @@ pub fn persistent_failure(e: &str) -> Option<&'static str> {
     if ["not logged in", "please run /login", "claude login", "未登录"].iter().any(|k| l.contains(k)) {
         return Some("客户端没登录");
     }
+    if l.contains("验证 antigravity 账号") || crate::brains::antigravity_needs_verification(&l) {
+        return Some("Google 账号要先完成 Antigravity 验证");
+    }
     // Anthropic：「This organization can't receive replies from Claude right now…Verification Portal」——组织要管理员先去验证
     if ["can't receive replies", "cannot receive replies", "verification portal", "organization has been disabled", "organization is disabled"].iter().any(|k| l.contains(k)) {
         return Some("API 账号所在的组织要先完成验证");
@@ -1849,6 +1852,9 @@ async fn run_conversation_with(ctx: &Ctx, site: &Site, perm: &str, work_dir: &st
     // （本地来源就是你自己的文件夹，AI 会直接改到你的主分支上）
     if !work_dir.trim().is_empty() && crate::site_cmds::site_work_override(&st.sites, &site.id, work_dir).is_none() {
         return Err(format!("AI 的工作目录不对（{work_dir}），为了不改到你自己的代码目录，这次没有交给 AI"));
+    }
+    if model.0 == "antigravity" && perm != "plan" && work_dir.trim().is_empty() {
+        return Err("Antigravity 托管改动需要独立工作树".into());
     }
     let _slot = ai_slot(ctx, site).await?;
     // 排队这段时间里别的站点可能刚撞上这个模型的额度
@@ -6523,6 +6529,94 @@ mod tests {
         g::git_commit_ok(&repo, &["revert", "--no-edit", &merged]).await.unwrap();
         assert!(std::fs::read_to_string(repo.join("guide/index.html")).unwrap().contains("<title>指南</title>"));
         std::env::remove_var("GIT_CONFIG_GLOBAL");
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the signed-in Antigravity CLI to test site chat and managed models"]
+    async fn live_antigravity_site_and_managed_models() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let repo = temp.path().join("site");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("index.html"), "<title>Original</title>").unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args).current_dir(&repo).status().unwrap().success());
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "index.html"]);
+        git(&["-c", "user.name=Pilot Test", "-c", "user.email=pilot@example.test",
+            "commit", "-qm", "Initialize test site"]);
+        let sites = crate::sites::SiteStore::new(&data);
+        let site = sites.insert(serde_json::from_value(serde_json::json!({
+            "id": "antigravity-test", "name": "Antigravity test site", "source": "local",
+            "local_dir": repo, "created_at": 1, "updated_at": 1,
+        })).unwrap()).unwrap();
+        let work = sites.build_dir(&site.id).join("work/antigravity-test");
+        std::fs::create_dir_all(work.parent().unwrap()).unwrap();
+        git(&["worktree", "add", "-q", "-b", "pilot/antigravity-test", work.to_str().unwrap()]);
+        let mut config = crate::managed::ManagedConfig::default();
+        let group = crate::managed::ManagedGroup {
+            sites: vec![site.id.clone()],
+            brain: "antigravity".into(),
+            model: "gemini-4-neon".into(),
+            fallback_brain: "antigravity".into(),
+            fallback_model: "gemini-4-hydrogen".into(),
+            effort: "medium".into(),
+            fallback_effort: "low".into(),
+            ..crate::managed::ManagedGroup::from_legacy(&config, "Antigravity test")
+        };
+        crate::managed::validate_group(&group).unwrap();
+        config.groups.push(group);
+        crate::managed::save(&data, &config).unwrap();
+        let (primary, fallback) = models_for(&site, &data).unwrap();
+        let fallback = fallback.unwrap();
+        assert_eq!(primary.1, "gemini-4-neon");
+        assert_eq!(fallback.1, "gemini-4-hydrogen");
+
+        for (model, unattended, perm, request) in [
+            (&primary, false, "plan", "Reply with exactly SITE_CHAT and do not use any tools."),
+            (&primary, true, "auto", "Using the file editor, replace Original with Managed in index.html. Do not use the terminal. Reply in one sentence."),
+            (&fallback, true, "plan", "Reply with exactly BACKUP_CHAT and do not use any tools."),
+        ] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let _guard = unattended.then(|| UnattendedGuard::start(&id, data.join("permit/pending")));
+            let conv = crate::create_conversation(
+                crate::conns::ConnStore::new(&data).unwrap(),
+                sites.clone(),
+                crate::convo::ConvStore::new(&data),
+                crate::agent::RunRegistry::default(),
+                id,
+                crate::site_cmds::site_conn_id(&site.id),
+                site.id.clone(),
+                site.name.clone(),
+                "site".into(),
+                model.0.clone(),
+                model.1.clone(),
+                perm.into(),
+                group_effort(&config.groups[0], model),
+                false,
+                if unattended { work.to_string_lossy().into_owned() } else { String::new() },
+                request.into(),
+                tauri::ipc::Channel::new(|_| Ok(())),
+                data.clone(),
+                crate::ssh::SshSessions::new(),
+                Default::default(),
+                if unattended { "ops" } else { "" }.into(),
+            ).await.unwrap();
+            let reply = conv.messages.last().unwrap();
+            assert!(!reply.error && reply.unfinished.is_empty(), "{model:?}: {}", reply.unfinished);
+            assert!(conv.total_tokens > 0);
+            if !unattended {
+                assert!(reply.text.contains("SITE_CHAT"), "{}", reply.text);
+            } else if perm == "auto" {
+                assert_eq!(std::fs::read_to_string(work.join("index.html")).unwrap(), "<title>Managed</title>", "{}", reply.text);
+                assert!(conv.session_ref.is_empty(), "isolated managed sessions are not resumed");
+            } else {
+                assert!(reply.text.contains("BACKUP_CHAT"), "{}", reply.text);
+            }
+            assert_eq!(std::fs::read_to_string(repo.join("index.html")).unwrap(), "<title>Original</title>");
+        }
     }
 
     /// 实测（会调用本机 Claude CLI、消耗少量用量，默认不跑）：

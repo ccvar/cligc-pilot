@@ -627,7 +627,7 @@ fn decision(mode: PermMode, name: &str, detail: &str) -> Gate {
 }
 /// 写进去就会被执行的文件：.git 下的任何东西（目录，或工作树里指向 gitdir 的 .git 文件）、
 /// package.json 和锁文件、*.config.{js,cjs,mjs,ts}、.npmrc、.husky/、Makefile、*.sh。
-fn executes_code(path: &Path) -> bool {
+pub(crate) fn executes_code(path: &Path) -> bool {
     let names: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase()).collect();
     if names.iter().any(|n| n == ".git" || n == ".husky") {
         return true;
@@ -674,7 +674,7 @@ fn private_path(path: &Path) -> bool {
             || name.ends_with(".key")
     })
 }
-fn scoped_path(work: &Path, roots: &[PathBuf], raw: &str, write: bool) -> Result<PathBuf, String> {
+pub(crate) fn scoped_path(work: &Path, roots: &[PathBuf], raw: &str, write: bool) -> Result<PathBuf, String> {
     if raw.is_empty()
         || raw.contains('\0')
         || Path::new(raw)

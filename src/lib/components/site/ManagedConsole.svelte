@@ -60,9 +60,9 @@
     const lines = t.split('\n').map((l) => l.replace(/^#+\s*/, '').trim()).filter(Boolean);
     return lines.slice(0, 6).join('\n') + (lines.length > 6 ? '\n…' : '');
   };
-  const modelLabel = (b: string, m: string) => launcher.comboOpts.find((x) => x.value === `${b}::${m}`)?.label ?? (m || b);
+  const modelLabel = (b: string, m: string) => launcher.managedModelOpts.find((x) => x.value === `${b}::${m}`)?.label ?? (m || b);
   // 模型名后面带上推理强度（「API Opus 5.5 · 高」）；跟随默认就不写
-  const modelWithEffort = (b: string, m: string, e?: string) => { const l = effortLabel(`${b}::${m}`, e ?? '', launcher.comboOpts.find((x) => x.value === `${b}::${m}`)?.apiProtocol); return l ? `${modelLabel(b, m)} · ${l}` : modelLabel(b, m); };
+  const modelWithEffort = (b: string, m: string, e?: string) => { const l = effortLabel(`${b}::${m}`, e ?? '', launcher.managedModelOpts.find((x) => x.value === `${b}::${m}`)?.apiProtocol); return l ? `${modelLabel(b, m)} · ${l}` : modelLabel(b, m); };
   const siteName = (id: string) => sitesById.get(id)?.name ?? id;
   const sitesById = $derived(new Map((o?.sites ?? []).map((s) => [s.id, s])));
   const groups = $derived(o?.groups ?? []);

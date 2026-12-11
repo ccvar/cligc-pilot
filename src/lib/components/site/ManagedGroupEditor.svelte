@@ -19,14 +19,15 @@
 
   const g = $derived(managed.editor);
   const groups = $derived(managed.overview?.groups ?? []);
-  const modelOpts = $derived(launcher.comboOpts.filter((x) => !x.value.startsWith('antigravity::')).map((x) => ({ value: x.value, label: x.label, sub: x.value.startsWith('codex::') ? `${x.sub} · 托管时断网运行` : x.sub, icon: x.icon, disabled: x.disabled, apiProtocol: x.apiProtocol })));
+  const modelOpts = $derived(launcher.managedModelOpts.map((x) => ({ value: x.value, label: x.label, sub: x.value.startsWith('codex::') ? `${x.sub} · 托管时断网运行` : x.sub, icon: x.icon, disabled: x.disabled, apiProtocol: x.apiProtocol })));
   // Codex 没有逐条确认的钩子：托管时 Pilot 把它关在工作文件夹里并断网运行，选它要先看清楚代价
   const usesCodex = $derived(!!g && (g.brain === 'codex' || g.fallback_brain === 'codex'));
+  const usesAntigravity = $derived(!!g && (g.brain === 'antigravity' || g.fallback_brain === 'antigravity'));
   const primary = $derived(g ? `${g.brain}::${g.model}` : '');
   // 主模型没选（或选的已不可用）：默认第一个可用的
   $effect(() => {
     if (!g || !modelOpts.length) return;
-    if (!modelOpts.some((o) => o.value === primary && !o.disabled)) {
+    if (!g.brain || (!primary.startsWith('antigravity::') && !modelOpts.some((o) => o.value === primary && !o.disabled))) {
       const first = modelOpts.find((o) => !o.disabled);
       if (first) pick(first.value, 'primary');
     }
@@ -45,7 +46,7 @@
   function stopOpts(v: string) {
     if (!v) return [];
     const [b, ...m] = v.split('::');
-    const proto = launcher.comboOpts.find((o) => o.value === v)?.apiProtocol;
+    const proto = launcher.managedModelOpts.find((o) => o.value === v)?.apiProtocol;
     return stopsFor(b, m.join('::'), proto).map((s) => ({ value: effortValue(b, s.v) }));
   }
 
@@ -288,6 +289,12 @@
         <div class="field"><span class="lbl">主模型</span><ModelFx field showFast={false} options={modelOpts} value={primary} effort={g.effort ?? ''} onpick={(v: string) => pick(v, 'primary')} oneffort={(v: string) => g && (g.effort = v)} /></div>
         <div class="field"><span class="lbl">备用模型<InfoTip label="备用模型" text="主模型这一轮失败（额度用完、限流、不可用）时自动换备用模型重跑一次。" /></span><ModelFx field showFast={false} options={[{ value: '', label: '不用备用模型' }, ...modelOpts]} value={fallback} effort={g.fallback_effort ?? ''} onpick={(v: string) => pick(v, 'fallback')} oneffort={(v: string) => g && (g.fallback_effort = v)} /></div>
       </div>
+      {#if usesAntigravity}
+        <div class="codex-warn" role="note">
+          <b><Icon name="shield" size={13} />Antigravity 托管权限</b>
+          <p>Gemini 使用文件工具读取站点并编辑任务工作树。构建检查、提交和发布由 Pilot 执行。</p>
+        </div>
+      {/if}
       {#if usesCodex}
         <div class="codex-warn" role="note">
           <b><Icon name="shield" size={13} />Codex（GPT 本地客户端）托管时会断网运行</b>

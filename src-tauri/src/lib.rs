@@ -3395,8 +3395,8 @@ fn set_conversation_brain_model(
         if c.status == "running" {
             return Err("上一轮还在进行中，请稍候".into());
         }
-        if brain == "antigravity" && c.task_type != "workspace" {
-            return Err("Antigravity 目前仅支持本地对话".into());
+        if brain == "antigravity" && !matches!(c.task_type.as_str(), "workspace" | "site") {
+            return Err("Antigravity 仅支持本地对话和站点任务".into());
         }
         // ssh 对话切厂商时不许把 ask/auto 改写成 full（见 apply_brain_switch）。
         let is_ssh = c.task_type == "workspace"
@@ -3573,9 +3573,13 @@ fn set_conversation_perm_mode(
     perm_mode: String,
 ) -> Result<Option<Conversation>, String> {
     let to_full = perm_mode == "full";
-    let updated = state
-        .convos
-        .mutate(&conv_id, now_secs(), move |c| c.perm_mode = perm_mode)?;
+    let updated = state.convos.mutate_checked(&conv_id, now_secs(), move |c| {
+        if c.brain == "antigravity" && !matches!(perm_mode.as_str(), "plan" | "ask") {
+            return Err("Antigravity 站点对话支持「计划」和「询问」".into());
+        }
+        c.perm_mode = perm_mode;
+        Ok(())
+    })?;
     // ★ 切到「全自动」对**正在跑的这一轮**实时生效：已弹出/将弹出的批准卡全部自动放行
     //（钩子在轮询应答文件，写 allow 即放行；后续新请求由 list_pending_permits 兜）。
     // 收紧方向（full→询问 等）只能下一轮生效——full 那轮根本没装钩子，无从拦起。
@@ -3771,10 +3775,10 @@ async fn create_conversation(
     // API 提前保存引用：即使首轮工具执行时进程退出，也不能把下一轮当成全新任务重放。
     let session_seed = fresh_session_seed(&brain);
     let is_workspace = task_type == "workspace";
-    if brain == "antigravity" && !is_workspace {
-        return Err("Antigravity 目前仅支持本地对话".into());
-    }
     let is_site = task_type == "site";
+    if brain == "antigravity" && !is_workspace && !is_site {
+        return Err("Antigravity 仅支持本地对话和站点任务".into());
+    }
     // 本地对话只属于虚拟的本地工作区，不借用任何真实连接。
     if is_workspace && conn_id != WORKSPACE_CONNECTION_ID {
         return Err("本地对话必须在本地工作区中创建".into());
@@ -3836,7 +3840,11 @@ async fn create_conversation(
         task_type,
         brain: brain.clone(),
         model: model.clone(),
-        perm_mode: perm_mode.clone(),
+        perm_mode: if brain == "antigravity" && perm_mode != "plan" {
+            "ask".into()
+        } else {
+            perm_mode.clone()
+        },
         effort: effort.clone(),
         fast,
         session_ref: if brain.starts_with("api:") { session_seed.clone() } else { String::new() },

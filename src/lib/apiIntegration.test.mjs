@@ -6,7 +6,7 @@ import ts from 'typescript';
 import { appSource, stateFunctions, withStores } from './testing/appSource.mjs';
 
 const page = appSource();
-const functions = ['apiProfile', 'modelIcon', 'brainAvailability', 'brainUsable', 'apiModelName', 'modelOptsFor',
+const functions = ['apiProfile', 'antigravityChatAvailable', 'modelIcon', 'brainAvailability', 'brainUsable', 'apiModelName', 'modelOptsFor',
   'launcherModelOpts', 'defaultModelFor', 'isLauncherModel', 'customsOf', 'ctxLimit', 'ctxLimitAdaptive', 'newChat', 'maybeAutoRetry', 'brainSetupHint'];
 const source = stateFunctions(functions);
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -32,6 +32,23 @@ test('Antigravity discovers account Gemini models without inheriting another cli
   assert.deepEqual(Array.from(ctx.launcherModelOpts('antigravity'), (option) => option.value), ['gemini-4-hydrogen']);
   ctx.brains.antigravity.logged_in = false;
   assert.equal(ctx.brainUsable('antigravity'), false);
+});
+
+test('Antigravity is enabled for local and site conversations', () => {
+  const ctx = context();
+  ctx.isWorkspaceChat = ctx.isSiteConn = ctx.isSitesHub = false;
+  assert.equal(ctx.antigravityChatAvailable(), false);
+  ctx.isWorkspaceChat = true;
+  assert.equal(ctx.antigravityChatAvailable(), true);
+  ctx.isWorkspaceChat = false;
+  ctx.isSiteConn = true;
+  assert.equal(ctx.antigravityChatAvailable(), true);
+  ctx.isSiteConn = false;
+  ctx.isSitesHub = true;
+  assert.equal(ctx.antigravityChatAvailable(), true);
+  assert.match(page, /modelOpts = \$derived\(launcher\.managedModelOpts\.map/);
+  assert.match(page, /options=\{modelOpts\} value=\{primary\}/);
+  assert.match(page, /\.\.\.modelOpts\]\} value=\{fallback\}/);
 });
 
 test('same vendor/model across two API accounts retains independent identity and status', () => {

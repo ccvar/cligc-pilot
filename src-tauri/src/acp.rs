@@ -55,6 +55,69 @@ struct Done {
     usage: Option<TurnUsage>,
 }
 
+// Keep the Google sign-in shared, but give unattended ACP its own settings and
+// transcripts. Do not load the user's default plugins, hooks, or MCP servers.
+fn antigravity_managed_profile() -> Result<tempfile::TempDir, String> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .ok_or("找不到 Antigravity 的用户目录")?;
+    let root = PathBuf::from(home).join(".gemini");
+    let profile = tempfile::Builder::new().prefix("pilot-managed-").tempdir_in(root)
+        .map_err(|e| format!("无法创建 Antigravity 托管配置：{e}"))?;
+    let settings = serde_json::json!({
+        "agentMode": "default",
+        "toolPermission": "strict",
+        "allowNonWorkspaceAccess": false,
+        "permissions": {
+            "ask": ["write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"],
+            "deny": ["download_url(*)"],
+        },
+    });
+    std::fs::write(profile.path().join("settings.json"), settings.to_string())
+        .map_err(|e| format!("无法写入 Antigravity 托管配置：{e}"))?;
+    Ok(profile)
+}
+
+fn antigravity_managed_permission(
+    params: &serde_json::Value,
+    work_dir: &Path,
+    mode: PermMode,
+) -> bool {
+    let tool = &params["toolCall"];
+    let write = match (tool["kind"].as_str(), tool["name"].as_str()) {
+        (Some("read" | "search"), Some(
+            "read_file" | "view_file" | "list_dir" | "grep_search" | "find_by_name"
+        )) => false,
+        (Some("edit"), Some(
+            "write_file" | "edit_file" | "replace_file_content" | "multi_replace_file_content"
+        )) if mode != PermMode::Plan => true,
+        _ => return false,
+    };
+    let raw = &tool["rawInput"];
+    let mut targets: Vec<&str> = [
+        "Path", "TargetFile", "DirectoryPath", "SearchPath", "SearchDirectory",
+        "Directory", "AbsolutePath", "path", "file_path",
+    ].iter().filter_map(|name| raw[*name].as_str()).collect();
+    if let Some(locations) = tool["locations"].as_array() {
+        targets.extend(locations.iter().filter_map(|location| location["path"].as_str()));
+    }
+    let Ok(root) = work_dir.canonicalize() else { return false };
+    !targets.is_empty() && targets.into_iter().all(|target| {
+        let Ok(path) = crate::api_agent::scoped_path(&root, std::slice::from_ref(&root), target, write)
+        else { return false };
+        let relative = path.strip_prefix(&root).unwrap_or(&path);
+        // Keep repository metadata and agent settings out of the unattended tool scope.
+        if relative.components().any(|part| {
+            [".git", ".gemini", ".agent", ".agents"].iter()
+                .any(|name| part.as_os_str().eq_ignore_ascii_case(name))
+        }) {
+            return false;
+        }
+        !write || (path != root
+            && (!relative.starts_with(".pilot") || relative.starts_with(".pilot/content"))
+            && !crate::api_agent::executes_code(relative))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_turn(
     brain: &str,
@@ -98,13 +161,28 @@ pub async fn run_turn(
     }
 
     let antigravity = brain == "antigravity";
+    let managed = antigravity && crate::site_runner::is_unattended(&turn_id);
     let mode = if antigravity && mode != PermMode::Plan { PermMode::Ask } else { mode };
+    let profile = if managed {
+        match antigravity_managed_profile() {
+            Ok(profile) => Some(profile),
+            Err(e) => return fail(e, session_ref),
+        }
+    } else {
+        None
+    };
     let mut cmd = if antigravity {
         let Some(path) = crate::brains::antigravity_bin() else {
             return fail("请先安装官方 Antigravity CLI（agy）".into(), session_ref);
         };
         let mut cmd = crate::brains::antigravity_command(&path);
         cmd.args(["acp", "--sandbox"]);
+        if let Some(profile) = &profile {
+            let Some(name) = profile.path().file_name() else {
+                return fail("Antigravity 托管配置目录无效".into(), session_ref);
+            };
+            cmd.arg("--app-data-dir").arg(name).arg("--include-default-customizations=false");
+        }
         cmd
     } else {
         let mut cmd = Command::new(crate::brains::resolve_bin("grok"));
@@ -124,7 +202,20 @@ pub async fn run_turn(
         cmd.arg("stdio");
         cmd
     };
-    agent::apply_env_cwd(&mut cmd, &conn, &work_dir, &api_key, lease);
+    if antigravity {
+        // Pilot checks out GitHub sites itself. Never forward its publishing credentials to agy.
+        cmd.current_dir(&work_dir);
+        if managed {
+            for key in [
+                "GH_TOKEN", "GITHUB_TOKEN", "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_API_KEY", "SSH_AUTH_SOCK",
+            ] {
+                cmd.env_remove(key);
+            }
+        }
+    } else {
+        agent::apply_env_cwd(&mut cmd, &conn, &work_dir, &api_key, lease);
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -178,6 +269,7 @@ pub async fn run_turn(
                 &ssh_js,
                 &turn_id,
                 antigravity.then_some((model.as_str(), effort.as_str())),
+                managed,
             );
             tokio::select! {
                 r = fut => r,
@@ -264,7 +356,7 @@ pub async fn run_turn(
         text,
         tools: s.tools.clone(),
         error,
-        session_ref: s.session_ref.clone(),
+        session_ref: if managed { String::new() } else { s.session_ref.clone() },
         usage,
         limit_reset,
     }
@@ -288,8 +380,10 @@ async fn drive(
     ssh_js: &Path,
     conv_id: &str,
     antigravity: Option<(&str, &str)>,
+    managed: bool,
 ) -> Result<Done, String> {
     let mut reader = BufReader::new(stdout);
+    let managed_root = managed.then(|| Path::new(work_dir));
     let hs = std::time::Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
 
     send(stdin, &serde_json::json!({
@@ -314,6 +408,7 @@ async fn drive(
             pending_dir,
             ssh_js,
             conv_id,
+            managed_root,
         ),
     )
     .await
@@ -328,7 +423,7 @@ async fn drive(
         }
         let res = tokio::time::timeout(hs, async {
             send(stdin, &serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": params })).await?;
-            pump(stdin, &mut reader, st, ch, 2, false, mode, pending_dir, ssh_js, conv_id).await
+            pump(stdin, &mut reader, st, ch, 2, false, mode, pending_dir, ssh_js, conv_id, managed_root).await
         })
         .await
         .map_err(|_| "ACP 建会话超时".to_string())??;
@@ -362,6 +457,7 @@ async fn drive(
                 pending_dir,
                 ssh_js,
                 conv_id,
+                managed_root,
             )
             .await
         })
@@ -381,7 +477,7 @@ async fn drive(
                     "jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
                     "params": { "sessionId": sid, "configId": config, "value": value }
                 })).await?;
-                let response = pump(stdin, &mut reader, st, ch, id, false, mode, pending_dir, ssh_js, conv_id).await?;
+                let response = pump(stdin, &mut reader, st, ch, id, false, mode, pending_dir, ssh_js, conv_id, managed_root).await?;
                 if !response["configOptions"].as_array().is_some_and(|options| {
                     options.iter().any(|option| option["id"] == config && option["currentValue"] == value)
                 }) {
@@ -392,11 +488,14 @@ async fn drive(
         }
     }
 
-    let prompt = match (antigravity, system.filter(|_| is_first)) {
+    let mut prompt = match (antigravity, system.filter(|_| is_first)) {
         (Some(_), Some(system)) => format!("{system}\n\n{message}"),
         _ => message.to_string(),
     };
 
+    if managed {
+        prompt.push_str("\n\n托管回合只能用文件工具查看和编辑当前工作树。需要修改时用文件编辑工具。Pilot 会在这一轮结束后执行构建检查、提交和上线。请报告改动。");
+    }
     send(
         stdin,
         &serde_json::json!({
@@ -417,6 +516,7 @@ async fn drive(
         pending_dir,
         ssh_js,
         conv_id,
+        managed_root,
     )
     .await?;
 
@@ -433,7 +533,11 @@ async fn drive(
             .and_then(|s| s.as_str())
             .unwrap_or("")
             .to_string(),
-        usage: usage_from_meta(meta),
+        usage: if antigravity.is_some() {
+            antigravity_usage(&res["usage"])
+        } else {
+            usage_from_meta(meta)
+        },
     })
 }
 
@@ -451,6 +555,7 @@ async fn pump(
     pending_dir: &Path,
     ssh_js: &Path,
     conv_id: &str,
+    managed_root: Option<&Path>,
 ) -> Result<serde_json::Value, String> {
     let mut buf = Vec::new();
     loop {
@@ -478,9 +583,18 @@ async fn pump(
                 // agent → client 请求：目前只有权限一种要真正处理；其余一律「不支持」，
                 // 让 agent 走兜底（我们没有声明 fs/terminal 能力，正常不会有别的请求）。
                 if method == "session/request_permission" {
-                    let allow =
-                        decide_and_wait(&msg["params"], mode, pending_dir, ssh_js, conv_id).await;
-                    let out = permission_response(&msg["id"], &msg["params"]["options"], allow);
+                    let allow = if let Some(root) = managed_root {
+                        antigravity_managed_permission(&msg["params"], root, mode)
+                    } else {
+                        decide_and_wait(&msg["params"], mode, pending_dir, ssh_js, conv_id).await
+                    };
+                    let mut options = msg["params"]["options"].clone();
+                    if managed_root.is_some() {
+                        if let Some(list) = options.as_array_mut() {
+                            list.retain(|option| matches!(option["kind"].as_str(), Some("allow_once" | "reject_once")));
+                        }
+                    }
+                    let out = permission_response(&msg["id"], &options, allow);
                     send(stdin, &out).await?;
                 } else {
                     send(stdin, &serde_json::json!({
@@ -556,7 +670,7 @@ async fn pump(
                     .get("message")
                     .and_then(|s| s.as_str())
                     .unwrap_or("未知错误");
-                return Err(format!("grok: {m}"));
+                return Err(format!("ACP: {m}"));
             }
             return Ok(msg
                 .get("result")
@@ -671,13 +785,14 @@ fn tool_card(u: &serde_json::Value) -> (String, String) {
     let name = meta
         .get("name")
         .and_then(|s| s.as_str())
+        .or_else(|| u.get("name").and_then(|s| s.as_str()))
         .or_else(|| u.get("title").and_then(|s| s.as_str()))
         .unwrap_or("tool");
     let raw = &u["rawInput"];
     let label = match name {
-        "run_terminal_command" => "exec",
+        "run_terminal_command" | "run_command" => "exec",
         "read_file" => "read",
-        "search_replace" | "write_file" | "create_file" => "edit",
+        "search_replace" | "write_file" | "create_file" | "edit_file" | "replace_file_content" | "multi_replace_file_content" => "edit",
         "web_search" => "search",
         "web_fetch" => "fetch",
         "list_dir" => "ls",
@@ -691,6 +806,9 @@ fn tool_card(u: &serde_json::Value) -> (String, String) {
         .or_else(|| raw.get("path").and_then(|s| s.as_str()))
         .or_else(|| raw.get("url").and_then(|s| s.as_str()))
         .or_else(|| raw.get("query").and_then(|s| s.as_str()))
+        .or_else(|| raw.get("CommandLine").and_then(|s| s.as_str()))
+        .or_else(|| raw.get("Path").and_then(|s| s.as_str()))
+        .or_else(|| raw.get("TargetFile").and_then(|s| s.as_str()))
         .or_else(|| raw.get("description").and_then(|s| s.as_str()))
         .map(|s| s.to_string())
         .unwrap_or_else(|| {
@@ -718,6 +836,17 @@ pub(crate) fn usage_from_meta(meta: &serde_json::Value) -> Option<TurnUsage> {
         output,
         cache_read: cached,
         cache_create: 0,
+    })
+}
+
+fn antigravity_usage(usage: &serde_json::Value) -> Option<TurnUsage> {
+    usage.as_object()?;
+    let tokens = |key| usage[key].as_u64().unwrap_or(0);
+    Some(TurnUsage {
+        input: tokens("inputTokens"),
+        output: tokens("outputTokens"),
+        cache_read: tokens("cachedReadTokens"),
+        cache_create: tokens("cachedWriteTokens"),
     })
 }
 
@@ -791,7 +920,7 @@ pub(crate) fn permission_facts(
         .unwrap_or(false);
     let raw = &tc["rawInput"];
     let cmd = raw
-        .get("command")
+        .get("command").or_else(|| raw.get("CommandLine"))
         .and_then(|s| s.as_str())
         .unwrap_or("")
         .to_string();
@@ -805,6 +934,7 @@ pub(crate) fn permission_facts(
         .and_then(|s| s.as_str())
         .or_else(|| raw.get("file_path").and_then(|s| s.as_str()))
         .or_else(|| raw.get("path").and_then(|s| s.as_str()))
+        .or_else(|| raw.get("Path").or_else(|| raw.get("TargetFile")).and_then(|s| s.as_str()))
         .or_else(|| tc.get("title").and_then(|s| s.as_str()))
         .unwrap_or("")
         .to_string();
@@ -1131,6 +1261,44 @@ mod tests {
         // 没有任何选项 → cancelled（等效拒绝）
         let none = permission_response(&json!(2), &json!([]), true);
         assert_eq!(none["result"]["outcome"]["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn antigravity_managed_edits_stay_in_the_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let work = t.path().join("site");
+        std::fs::create_dir(&work).unwrap();
+        let edit = |path: &str| json!({
+            "toolCall": {"kind": "edit", "name": "write_file", "rawInput": {"Path": path}},
+        });
+        for path in ["index.html", "posts/new.md"] {
+            assert!(antigravity_managed_permission(&edit(path), &work, PermMode::Ask));
+            assert!(!antigravity_managed_permission(&edit(path), &work, PermMode::Plan));
+        }
+        for path in ["../outside.html", ".pilot/site.md", ".git/config", ".env", "package.json"] {
+            assert!(!antigravity_managed_permission(&edit(path), &work, PermMode::Ask), "{path}");
+        }
+        let read = |path: &str| json!({
+            "toolCall": {"kind": "read", "name": "read_file", "rawInput": {"Path": path}},
+        });
+        assert!(antigravity_managed_permission(&read("index.html"), &work, PermMode::Plan));
+        assert!(!antigravity_managed_permission(&read("../outside.html"), &work, PermMode::Ask));
+        let command = json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "git status"}}});
+        assert!(!antigravity_managed_permission(&command, &work, PermMode::Ask));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(t.path(), work.join("escape")).unwrap();
+            assert!(!antigravity_managed_permission(&edit("escape/outside.html"), &work, PermMode::Ask));
+        }
+    }
+
+    #[test]
+    fn antigravity_usage_counts_cached_input_and_output() {
+        let u = antigravity_usage(&json!({
+            "inputTokens": 12740, "outputTokens": 388, "cachedReadTokens": 7985,
+            "cachedWriteTokens": 0, "totalTokens": 21113,
+        })).unwrap();
+        assert_eq!(u.input + u.cache_read + u.cache_create + u.output, 21113);
     }
 
     // Run explicitly with a signed-in Google Antigravity CLI.

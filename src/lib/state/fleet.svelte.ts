@@ -314,11 +314,11 @@ export function oppModel(i: Pick<OppItem, 'brain' | 'model'>): string {
 /** 一个模型的短名字（下拉框、按钮上用）：Codex 本机默认 →「Codex」，其它用模型列表里的名字，如「Opus 5.5」 */
 function shortName(brain: string, model: string): string {
   if (!model) return brain.startsWith('api:') ? brainLabel(brain).replace(/ · API$/, '') : brainTitle(brain);
-  return launcher.comboOpts.find((o) => o.value === `${brain}::${model}`)?.label ?? model;
+  return launcher.managedModelOpts.find((o) => o.value === `${brain}::${model}`)?.label ?? model;
 }
 /** 交给 AI 的模型选项：和启动页同一份列表，下拉框上显示短名字 */
 export function batchOptions() {
-  return launcher.comboOpts.filter((o) => !o.value.startsWith('antigravity::')).map((o) => { const [b, ...m] = o.value.split('::'); return { ...o, short: shortName(b, m.join('::')) }; });
+  return launcher.managedModelOpts.map((o) => { const [b, ...m] = o.value.split('::'); return { ...o, short: shortName(b, m.join('::')) }; });
 }
 /** 交给 AI 的默认模型：设过的（记在本机）；没设过就用列表里这些站点用得最多的那个，再不行用第一个能用的 */
 export function batchPick(): string {
@@ -354,7 +354,7 @@ export async function workOpps(items: OppItem[], ask = true, model?: string, eff
   if (!pick) { say('没有能用的模型：先在设置里登录 Claude / Codex，或连上 API 服务', 'err'); return; }
   // 推理强度：临时选了模型就用一起选的那档；用默认模型就用默认存的那档（默认模型换过了就不带）
   const eff = model ? effort ?? '' : pick === fleet.batchModel ? fleet.batchEffort : '';
-  const lab = effortLabel(pick, eff, launcher.comboOpts.find((o) => o.value === pick)?.apiProtocol);
+  const lab = effortLabel(pick, eff, launcher.managedModelOpts.find((o) => o.value === pick)?.apiProtocol);
   const name = modelTarget(pick).name + (lab ? ` · ${lab}` : '');
   const sitemap = items.some((i) => i.item.opp.kind === 'sitemap_error') ? '\nsitemap 报错先由程序检查：只是提交的地址不对或要重新提交的，直接处理好，不用 AI 改代码。' : '';
   const msg = `交给 ${name} 处理这 ${items.length} 条机会（${n} 个站点）？\n每个站点一个作业、一条一条改，同时最多 3 个站点在跑，其余排着等。改好、检查通过后留在「等你确认」里，你确认了才上线。${sitemap}\n\n只是这批用 ${name}${model && model !== batchPick() ? `（默认是 ${modelTarget(batchPick()).name}，不变）` : ''}，不改站点和托管方案里设置的模型。`;

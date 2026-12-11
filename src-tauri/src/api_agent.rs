@@ -20,6 +20,7 @@ use tauri::ipc::Channel;
 mod recovery;
 #[path = "api_agent_tools.rs"]
 mod tool_runtime;
+pub(crate) use tool_runtime::{executes_code, scoped_path};
 
 const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;

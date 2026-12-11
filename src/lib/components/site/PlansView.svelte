@@ -55,7 +55,7 @@
   const showJob = $derived(!!job && (running || (!!cur && watched.has(cur.id) && job.kind.startsWith('ops:'))));
 
   // 谁出的计划（主模型失败换了备用模型的，记的是实际出计划的那个）
-  const modelLabel = (b: string, m: string) => launcher.comboOpts.find((x) => x.value === `${b}::${m}`)?.label ?? (m || (b === 'codex' ? 'Codex 默认模型' : b));
+  const modelLabel = (b: string, m: string) => launcher.managedModelOpts.find((x) => x.value === `${b}::${m}`)?.label ?? (m || (b === 'codex' ? 'Codex 默认模型' : b));
 
   // 清除整份计划：还没开始的任务拿掉，已经在处理 / 上线的留着
   async function clearPlan() {

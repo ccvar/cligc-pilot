@@ -11,7 +11,8 @@ export function modelIcon(brain: string): string {
   return p ? (p.protocol === 'anthropic_messages' ? 'claude' : p.protocol === 'openai_responses' ? 'openai' : 'api') : brain;
 }
 /** 第一个可用（已装已登录）的厂商；全不可用时回退 claude（保持旧行为）。 */
-export function firstUsableBrain(): Brain { return app.ALL_BRAINS.find((b) => (b !== 'antigravity' || app.isWorkspaceChat) && brainUsable(b)) ?? 'claude'; }
+export function antigravityChatAvailable(): boolean { return app.isWorkspaceChat || app.isSiteConn || app.isSitesHub; }
+export function firstUsableBrain(): Brain { return app.ALL_BRAINS.find((b) => (b !== 'antigravity' || antigravityChatAvailable()) && brainUsable(b)) ?? 'claude'; }
 const FAST_MODELS = ['claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8'];
 export const fastable = (m: string) => FAST_MODELS.includes(m);
 const permOpts = [
