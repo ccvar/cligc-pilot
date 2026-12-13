@@ -181,6 +181,10 @@ export function opsErrorHint(text: string): { text: string; billing: string; set
     : /openai|gpt/i.test(text) ? 'https://platform.openai.com/settings/organization/billing/overview'
     : /deepseek/i.test(text) ? 'https://platform.deepseek.com/top_up'
     : /openrouter/i.test(text) ? 'https://openrouter.ai/settings/credits' : '';
+  if (/organization has disabled Claude subscription access/i.test(text))
+    return { text: '所在组织已禁用 Claude Code 订阅访问。请让管理员恢复权限，或在托管方案中改用其他可用模型。', billing: '', settings: true };
+  if (text.includes('Antigravity 托管权限拒绝了工具请求'))
+    return { text: 'Gemini 托管时只能读写工作区内允许的文件。需要联网核实时，请换用能访问官网的模型。', billing: '', settings: false };
   if (/credit balance is too low|insufficient[_ ](quota|balance|funds)|余额不足|账户余额|payment required|\b402\b/i.test(text))
     return { text: '这个站点用的模型服务余额不够了：到服务商后台充值后再让 AI 改，或者换个模型重试。站点和托管方案用哪个模型，在「设置 → API 服务」和托管方案里改。', billing, settings: true };
   if (/invalid[ _-]?(x-)?api[ _-]?key|incorrect api key|authentication[_ ]error|unauthorized|\b401\b|密钥(无效|错误)/i.test(text))

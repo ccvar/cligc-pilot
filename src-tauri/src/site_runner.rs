@@ -672,6 +672,9 @@ pub fn persistent_failure(e: &str) -> Option<&'static str> {
     if ["invalid api key", "invalid x-api-key", "invalid_api_key", "incorrect api key", "authentication_error", "authentication error", "http 401", "密钥无效", "密钥错误"].iter().any(|k| l.contains(k)) {
         return Some("API 密钥无效");
     }
+    if l.contains("organization has disabled claude subscription access") {
+        return Some("所在组织已禁用 Claude Code 订阅访问");
+    }
     if ["not logged in", "please run /login", "claude login", "未登录"].iter().any(|k| l.contains(k)) {
         return Some("客户端没登录");
     }
@@ -1846,7 +1849,70 @@ const REPORT_IN_CHINESE: &str = "给我（运营人员）的说明一律用中�
 
 const STOPPED: &str = "这一轮 AI 被停止了，改到一半的不会上线；要继续就再交给 AI";
 
+// 在主备模型选定之后才填入操作步骤，避免把 Claude 的命令和联网要求传给 Gemini。
+const EDIT_STEPS: &str = "[[pilot:edit-steps]]";
+const FIX_STEPS: &str = "[[pilot:fix-steps]]";
+fn edit_prompt(message: String, brain: &str, build: &str, checks: &[String]) -> String {
+    if !message.contains(EDIT_STEPS) && !message.contains(FIX_STEPS) { return message }
+    if brain == "antigravity" {
+        let steps = "仅用工作区文件工具查找、读取和编辑文件。不要调用终端、Git、联网或外部工具。直接保存修改，Pilot 负责检查、构建和提交。费率和规则只引用站内可核实的资料，无法核实的不要写，说明缺少的依据。";
+        return message.replace(EDIT_STEPS, steps).replace(FIX_STEPS, steps);
+    }
+    let build = if build.is_empty() { "无需构建" } else { build };
+    let checks = if checks.is_empty() { String::new() } else { format!("和检查（{}）", checks.join("、")) };
+    let web = if brain == "claude" {
+        "费率、步骤、规则这类事实先联网核实：可以搜网页、打开官网和帮助中心（无人值守时这两样会放行），写明来源和核对日期；核实不了的不写。"
+    } else {
+        "这次没法联网：费率、步骤、规则这类事实只能用站点里已有的内容和你确知的；拿不准的不写，在最后的说明里列出来让运营人员核实。"
+    };
+    message.replace(EDIT_STEPS, &format!("3. 改完运行构建（`{build}`）{checks}，确认通过。\n\
+4. 用 `git add` 和 `git commit` 提交到当前分支，提交说明一句话写清改了什么（不要写流量数字）；如果提交因为本机没配 git 身份而失败，保留改动即可，Pilot 会替你提交。\n{web}"))
+        .replace(FIX_STEPS, &format!("改完运行构建（`{build}`）确认通过，用 `git add` 和 `git commit` 提交到当前分支"))
+}
+
+async fn unchanged_worktree(dir: &Path, base: &str) -> bool {
+    !base.is_empty() && crate::site_git::head_sha(dir).await == base
+        && crate::site_git::git_ok(dir, &["status", "--porcelain", "--untracked-files=normal"], "").await.is_ok_and(|s| s.trim().is_empty())
+}
+
 async fn run_conversation_with(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, message: String, model: &(String, String)) -> Result<(String, crate::convo::Conversation), String> {
+    let edit = model.0 == "antigravity" && perm == "auto" && !work_dir.is_empty() && message.contains(EDIT_STEPS);
+    let message = edit_prompt(message, &model.0, &site.build.build, &site.build.checks);
+    let dir = Path::new(work_dir);
+    let base = if edit && crate::site_cmds::site_work_override(&ctx.state().sites, &site.id, work_dir).is_some() {
+        crate::site_git::head_sha(dir).await
+    } else { String::new() };
+    if base.is_empty() {
+        return run_model_once(ctx, site, perm, work_dir, message, model).await;
+    }
+    let first = run_model_once(ctx, site, perm, work_dir, message.clone(), model).await;
+    if ctx.state().site_jobs.is_canceled(&site.id) { return first }
+    let reason = match &first {
+        Ok((_, c)) if c.messages.last().is_some_and(|m| m.role == "assistant" && m.text.trim().is_empty()) => "Gemini 返回空回复",
+        Err(e) if e.contains(crate::acp::MANAGED_DENIED) => crate::acp::MANAGED_DENIED,
+        _ => return first,
+    };
+    if !unchanged_worktree(dir, &base).await { return first }
+    if let Some((_, why)) = ai_wait(&ctx.state(), site, !by_hand(&site.id)) {
+        return Err(why);
+    }
+    if let Some(why) = over_tokens(&budget(site, &ctx.site_dir(&site.id), &ctx.state().convos)) {
+        return Err(format!("{reason}，未改动文件，重试前额度已用完：{why}"));
+    }
+    if ctx.state().site_jobs.is_canceled(&site.id) { return Err("已取消".into()) }
+    ctx.state().site_jobs.line(&ctx.app, &site.id, &format!("{reason}，工作区未改动，仅用文件工具重试一次"));
+    let retry = format!("{message}\n上次未完成。请直接使用文件工具读取并编辑目标文件，不要执行命令。无法完成时请说明具体原因。");
+    let result = run_model_once(ctx, site, perm, work_dir, retry, model).await.map_err(|e| {
+        // 权限问题已经原地重试过，不再作为临时中断把整条任务重新排队。
+        if e.contains(crate::acp::MANAGED_DENIED) { format!("仅用文件工具重试后仍未完成，{e}") } else { e }
+    })?;
+    if result.1.messages.last().is_some_and(|m| m.role == "assistant" && m.text.trim().is_empty()) && unchanged_worktree(dir, &base).await {
+        return Err(format!("{reason}，重试后仍为空回复，未改动文件"));
+    }
+    Ok(result)
+}
+
+async fn run_model_once(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, message: String, model: &(String, String)) -> Result<(String, crate::convo::Conversation), String> {
     let st = ctx.state();
     // 指定了独立的工作目录（AI 改动的工作树），就必须真的在那里跑：认不出来时宁可不跑，也不能退回站点的代码目录
     // （本地来源就是你自己的文件夹，AI 会直接改到你的主分支上）
@@ -1857,6 +1923,7 @@ async fn run_conversation_with(ctx: &Ctx, site: &Site, perm: &str, work_dir: &st
         return Err("Antigravity 托管改动需要独立工作树".into());
     }
     let _slot = ai_slot(ctx, site).await?;
+    if st.site_jobs.is_canceled(&site.id) { return Err("已取消".into()) }
     // 排队这段时间里别的站点可能刚撞上这个模型的额度
     if let Some(until) = model_limited(model) {
         return Err(limit_err(until));
@@ -1926,7 +1993,12 @@ async fn run_conversation_with(ctx: &Ctx, site: &Site, perm: &str, work_dir: &st
         if m.unfinished.starts_with("已停止") {
             return Err(STOPPED.into());
         }
-        let e = if m.unfinished.is_empty() { &m.text } else { &m.unfinished };
+        let e = if m.unfinished.is_empty() || (pair.0 == "claude" && m.tools.is_empty()
+            && m.text.trim_start().starts_with("Your organization has disabled Claude subscription access")) {
+            &m.text
+        } else {
+            &m.unfinished
+        };
         // 订阅额度用完 / 限流（余额不足、欠费不算，见 persistent_failure）：记下这个模型到什么时候恢复，这期间托管不再用它开回合
         let limit = m.limit_reset.filter(|_| persistent_failure(e).is_none());
         // 一上来就失败、什么都没做的（余额不足、密钥不对、额度用完这类）：会话从侧栏收起，失败原因在作业日志和下一条会话的开头
@@ -2118,7 +2190,7 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
         i.dead_links_fixed = false;
         i.jev_rewritten = false;
     })?;
-    let checks = if site.build.checks.is_empty() { String::new() } else { format!("和检查（{}）", site.build.checks.join("、")) };
+
     let mut plan_brief = group_rules(ctx, site).map(|g| g.brief()).unwrap_or_default();
     // 正文在线上数据库里的站点（content_skill）：先在你的站点文件夹里把要改的文档取进工作区，提交成改动前的样子，
     // AI 只改这些 JSON；差异从这个提交算起，看改动时就是文档前后的对比
@@ -2160,9 +2232,7 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
 1. 找到这个页面对应的源文件，按上面的依据修改。改动方向：{guide}\n\
 2. 改动小而集中，{scope}；不要改网址、依赖、构建和部署配置，也不要动推荐链接 / 邀请码。\n\
    {code_rule}\n\
-3. 改完运行构建（`{build}`）{checks}，确认通过。\n\
-4. 用 `git add` 和 `git commit` 提交到当前分支，提交说明一句话写清改了什么（不要写流量数字）；如果提交因为本机没配 git 身份而失败，保留改动即可，Pilot 会替你提交。\n\
-{web}\n\
+{EDIT_STEPS}\n\
 不要推送、不要开 PR、不要部署——这些由 Pilot 在审核规则通过后执行；除上面说的以外需要确认的操作在这里会被自动拒绝。\n\
 如果查下来确实不该改（站点有意这样、问题已经不存在），不要为了交差硬改：不提交，回复的最后一行写「不用改：一句话原因」，不用写下面那两行。\n\
 完成后另起一段，用两三句中文说明改了哪些文件、为什么这样改（{lang}）。然后在最后两行按这个格式写出这次涉及的公开页面（Pilot 上线后会逐个打开验收）：\n\
@@ -2170,12 +2240,6 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
 改动的页面：内容有变化的已有页面完整网址（新加的文字会出现在哪些页面，都列上）",
         title = item.opp.title,
         today = today(),
-        // 只有 Claude 本地客户端能在无人值守时联网（搜网页、打开网页会放行）；API 模型和 Codex 拿不到网，别让它白试
-        web = if models_for(site, &ctx.state().data_dir).map(|(p, _)| p.0 == "claude").unwrap_or(false) {
-            "费率、步骤、规则这类事实先联网核实：可以搜网页、打开官网和帮助中心（无人值守时这两样会放行），写明来源和核对日期；核实不了的不写。"
-        } else {
-            "这次没法联网：费率、步骤、规则这类事实只能用站点里已有的内容和你确知的；拿不准的不写，在最后的说明里列出来让运营人员核实。"
-        },
         scope = if item.also.is_empty() { "只处理这一个机会".to_string() } else { format!("只处理上面这 {} 条", item.also.len() + 1) },
         ev = evidence_all(item),
         base = site.default_branch,
@@ -2183,7 +2247,6 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
         lang = REPORT_IN_CHINESE,
         // 托管方案里写了代码改动的规则（见 plan_brief 的【代码改动】）；没托管就按保守的来
         code_rule = if group_rules(ctx, site).is_some() { "代码能不能改、改多少，按上面【代码改动】的规则。" } else { "能用站点现有的数据字段和组件做到，就只改内容和数据；确实要改代码，只做最小的改动。" },
-        build = if site.build.build.is_empty() { "无需构建" } else { &site.build.build },
     );
     job.line(&format!("交给 AI：{}", item.opp.title));
     let (conv_id, conv) = run_conversation(ctx, site, "auto", &wt.to_string_lossy(), msg).await?;
@@ -2268,8 +2331,8 @@ Pilot 已经把这次要改的文档从线上取出来放在工作区：{list}�
 - 要新建页面：在 `{dir}/` 下新建一份 JSON，格式参照已取出的文档和技能里的说明（技能要求新文档先设草稿的就照做）；\n\
 - 不要运行技能里的脚本：取文档、校验、写入都由 Pilot 来做，你这里也没有接口密钥；不要写补丁脚本，也不要改仓库里的导入文件、种子数据（改了不会影响线上）；\n\
 - {media}\n\
-- 改好照常 git add / git commit。Pilot 先用技能校验，再写入线上。\n\
-下面步骤里说的「找到源文件」，对这类改动就是改上面这些 JSON；构建照常跑一遍确认没坏。\n\n",
+- 改好后按本轮的提交要求处理。Pilot 先用技能校验，再写入线上。\n\
+下面步骤里说的「找到源文件」，对这类改动就是改上面这些 JSON，构建按本轮要求处理。\n\n",
         media = if cs.upload.is_empty() {
             "这个站的内容技能不能上传图片：正文先不放截图，仓库里的图片目录也不要放（不会上线）；缺图照截图说明里「确实截不到时」的办法记一条待办".to_string()
         } else {
@@ -2489,10 +2552,9 @@ async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Pat
         return Err(format!("{label}前额度已用完：{why}"));
     }
     let msg = format!(
-        "{msg}\n改完运行构建（`{build}`）确认通过，用 `git add` 和 `git commit` 提交到当前分支。不要推送、不要开 PR、不要部署。\n\
+        "{msg}\n{FIX_STEPS}。不要推送、不要开 PR、不要部署。\n\
 最后另起一段，用两三句中文说明这次改了什么（{lang}）。",
         lang = REPORT_IN_CHINESE,
-        build = if site.build.build.is_empty() { "无需构建" } else { &site.build.build },
     );
     let (_, conv) = run_conversation(ctx, site, "auto", &wt.to_string_lossy(), msg).await?;
     if job.canceled() {
@@ -6308,6 +6370,39 @@ mod tests {
         let mut c = site_ops::QueueItem { status: "deployed".into(), ..Default::default() };
         settle_interrupted(&mut c, None, "上次 Pilot 退出或重启时");
         assert_eq!(c.status, "deployed");
+    }
+
+    #[test]
+    fn edit_instructions_follow_the_actual_fallback() {
+        let render = |brain| edit_prompt(format!("任务\n{EDIT_STEPS}\n（主模型中断）"), brain, "make build", &["go test ./...".into()]);
+        let claude = render("claude");
+        assert!(claude.contains("go test ./...") && claude.contains("先联网核实"));
+        let gemini = render("antigravity");
+        assert!(gemini.contains("工作区文件工具") && gemini.contains("主模型中断"));
+        for forbidden in ["go test", "git add", "make build", "先联网核实", EDIT_STEPS] {
+            assert!(!gemini.contains(forbidden));
+        }
+        assert!(!render("codex").contains("先联网核实"));
+        assert!(!edit_prompt(FIX_STEPS.into(), "antigravity", "make build", &[]).contains("git commit"));
+        assert_eq!(persistent_failure("Your organization has disabled Claude subscription access for Claude Code"), Some("所在组织已禁用 Claude Code 订阅访问"));
+    }
+
+    #[tokio::test]
+    async fn empty_reply_retry_requires_an_unchanged_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        crate::site_git::git_ok(dir, &["init", "-q"], "").await.unwrap();
+        assert!(!unchanged_worktree(dir, "").await);
+        let commit = ["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "test"];
+        crate::site_git::git_ok(dir, &commit, "").await.unwrap();
+        let base = crate::site_git::head_sha(dir).await;
+        assert!(unchanged_worktree(dir, &base).await);
+        std::fs::write(dir.join("guide.txt"), "draft").unwrap();
+        assert!(!unchanged_worktree(dir, &base).await);
+        crate::site_git::git_ok(dir, &["add", "guide.txt"], "").await.unwrap();
+        assert!(!unchanged_worktree(dir, &base).await);
+        crate::site_git::git_ok(dir, &commit, "").await.unwrap();
+        assert!(!unchanged_worktree(dir, &base).await);
     }
 
     #[test]

@@ -41,6 +41,7 @@ const HANDSHAKE_TIMEOUT_SECS: u64 = 120;
 
 /// 本轮收集的状态（与 agent.rs Collect 同型，但 ACP 专用字段更少）。
 struct State {
+    managed_denied: bool,
     text: String,
     tools: Vec<ToolCall>,
     session_ref: String,
@@ -76,6 +77,8 @@ fn antigravity_managed_profile() -> Result<tempfile::TempDir, String> {
         .map_err(|e| format!("无法写入 Antigravity 托管配置：{e}"))?;
     Ok(profile)
 }
+
+pub(crate) const MANAGED_DENIED: &str = "Antigravity 托管权限拒绝了工具请求";
 
 fn antigravity_managed_permission(
     params: &serde_json::Value,
@@ -248,6 +251,7 @@ pub async fn run_turn(
         tools: Vec::new(),
         session_ref: session_ref.clone(),
         raw_tail: String::new(),
+        managed_denied: false,
     }));
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_task = stderr.map(|s| collect_stderr(s, err_buf.clone()));
@@ -300,6 +304,8 @@ pub async fn run_turn(
             "end_turn" if antigravity && crate::brains::antigravity_needs_verification(&s.text) => (
                 false, String::new(), crate::brains::ANTIGRAVITY_VERIFY.into()
             ),
+            "end_turn" | "cancelled" if s.managed_denied && s.text.trim().is_empty() && (done.stop_reason == "end_turn" || done.cancel_category == "PermissionRejected") =>
+                (false, String::new(), MANAGED_DENIED.into()),
             "end_turn" => (true, s.text.clone(), String::new()),
             // 用户在批准卡上点了拒绝：grok 会取消整轮——这是用户主动决定，不算错误。
             "cancelled" if done.cancel_category == "PermissionRejected" => {
@@ -590,6 +596,7 @@ async fn pump(
                     };
                     let mut options = msg["params"]["options"].clone();
                     if managed_root.is_some() {
+                        if !allow { st.lock().unwrap().managed_denied = true; }
                         if let Some(list) = options.as_array_mut() {
                             list.retain(|option| matches!(option["kind"].as_str(), Some("allow_once" | "reject_once")));
                         }

@@ -2893,6 +2893,61 @@ fn literal_code(code: &str) -> bool {
     !code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| CODE_WORDS.contains(&w))
 }
 
+/// 混在 TS/JS 模块里的完整新增文章常量。只调整行数，风险、链接和代码审核仍看原始差异。
+/// 用 JSON 校验去掉字符串内容后的结构，拒绝调用、插值、变量引用和跨差异片段的对象。
+fn added_article_lines(f: &FileDiff) -> usize {
+    if f.new_file || ![".ts", ".js", ".mjs"].iter().any(|ext| f.file.ends_with(ext)) {
+        return 0;
+    }
+    let mut start = None;
+    let mut json = String::new();
+    let mut text_lines = 0;
+    let mut total = 0;
+    for (i, line) in f.added.iter().enumerate() {
+        if f.added_gaps.binary_search(&i).is_ok() {
+            start = None;
+        }
+        let t = line.trim();
+        if let Some(lhs) = t.strip_prefix("export ").unwrap_or(t).strip_prefix("const ").and_then(|s| s.strip_suffix("= {")) {
+            start = lhs.chars().all(|c| c.is_ascii_alphanumeric() || "_$ :".contains(c)).then_some(i);
+            json.clear();
+            text_lines = 0;
+            json.push('{');
+            continue;
+        }
+        let Some(first) = start else { continue };
+        if t.is_empty() { continue }
+        let Some((code, text)) = split_strings(t).filter(|_| !t.contains('`')) else {
+            start = None;
+            continue;
+        };
+        if !text.trim().is_empty() { text_lines += 1; }
+        let end = t == "};";
+        for token in code.strip_suffix(';').unwrap_or(&code).split_whitespace() {
+            for c in token.chars() {
+                if matches!(c, '}' | ']') && json.ends_with(',') { json.pop(); }
+                if c == ':' {
+                    let key = json.rfind(['{', ',']).map_or(0, |n| n + 1);
+                    if !json[key..].is_empty() && json[key..].chars().all(|k| k.is_ascii_alphanumeric() || k == '_') {
+                        json.insert(key, '"');
+                        json.push('"');
+                    }
+                }
+                json.push(c);
+            }
+        }
+        if end {
+            start = None;
+            // 只有少量标签的大型配置或数字表不按文章计。
+            if text_lines * 3 >= i - first + 1 && json.contains("\"title\":") && json.contains("\"description\":")
+                && serde_json::from_str::<serde_json::Value>(&json).is_ok_and(|v| v.is_object()) {
+                total += i - first + 1;
+            }
+        }
+    }
+    total.min(f.added.len().saturating_sub(f.removed.len()))
+}
+
 /// 自动上线时，单次改动已有文件的行数上限（「放开」档另有一个宽一些的）；新内容文件按新内容规则和正文下限判断，另有一个整体上限。
 const MAX_CHANGED_LINES: usize = 400;
 const MAX_CHANGED_LINES_OPEN: usize = 1500;
@@ -2908,7 +2963,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 42;
+pub const RULES_V: u32 = 43;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3024,6 +3079,7 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
         let allowed = hard_forbidden(file) && !never_allow(file) && (listed(file, rules.content_code) || (code == "all" && !edge_runtime(file)));
         let forbidden = (hard_forbidden(file) && !allowed && !data) || in_build_chain;
         let is_code = !data && !forbidden && (allowed || data_file(file) || site_code_file(file) || test_file(file.rsplit('/').next().unwrap_or(file)));
+        let article_lines = if is_code && rules.new_content { added_article_lines(&f) } else { 0 };
         if forbidden {
             // 原因写准：构建会跑到的脚本、辅助脚本改了代码、其它一律不改的文件，分开说
             let why = if in_build_chain {
@@ -3041,7 +3097,7 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
             }
         } else if is_code {
             code_files += 1;
-            code_lines += f.added.len() + f.removed.len();
+            code_lines += f.added.len() + f.removed.len() - article_lines;
             if code == "review" {
                 let line = f.added.iter().chain(&f.removed).find(|l| !data_line(l)).map(|l| l.trim().chars().take(60).collect::<String>()).unwrap_or_default();
                 reasons.push(block("", format!("{file}：改了代码（比如「{line}」），这个方案的拦截等级是「稳妥」，代码改动留给你确认")));
@@ -3121,7 +3177,8 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
             changed += f.removed.len() + replaced;
             new_lines += f.added.len() - replaced;
         } else {
-            changed += f.added.len() + f.removed.len();
+            changed += f.added.len() + f.removed.len() - article_lines;
+            new_lines += article_lines;
         }
         money_out.extend(f.removed.iter().filter(|r| touches_money(r)).map(|r| (file.clone(), r.clone())));
         // 新文件里的推荐内容也要查（新文章最容易把别人的推荐码带出来）：站点本来就有的链接 / 码（known）不算
@@ -4277,6 +4334,22 @@ mod tests {
         let removed: String = (0..300).map(|_| "-      '旧的说法',\n").collect();
         let rewrite = format!("diff --git a/src/content/a.md b/src/content/a.md\n--- a/src/content/a.md\n+++ b/src/content/a.md\n@@ -1,300 +1,300 @@\n{removed}{}", &added[..added.len() / 550 * 300]);
         assert!(managed_verdict(&rewrite, true, 1500, "all", &[]).iter().any(|r| r.contains("改动已有文件 600 行")));
+    }
+
+    #[test]
+    fn mixed_article_module_keeps_code_and_replacements_in_the_budget() {
+        let rows = "+    \"A paragraph of guide text.\",\n".repeat(550);
+        let diff = format!("diff --git a/src/lib/guides.ts b/src/lib/guides.ts\n@@\n-old();\n+const GUIDE: Guide = {{\n+  en: {{ title: \"Guide\", description: \"Details\", body: [\n{rows}+  ] }},\n+}};\n+update();\n");
+        let blocked = |d: &str| managed_verdict(d, true, 0, "all", &[]).iter().any(|r| r.contains("改动已有文件"));
+        assert!(!blocked(&diff));
+        assert!(blocked(&diff.replace("body: [", "body: load(), items: [")));
+        assert!(blocked(&diff.replacen("+    ", "@@\n+    ", 1)));
+        assert!(blocked(&diff.replace("-old();", &"-old();\n".repeat(250))));
+        assert!(blocked(&format!("{diff}{}", "+update();\n".repeat(401))));
+        assert!(!managed_verdict(&diff, false, 0, "all", &[]).is_empty());
+        assert!(!managed_verdict(&diff, true, 0, "review", &[]).is_empty());
+        assert!(!managed_verdict(&diff.replace("update();", "eval(x);"), true, 0, "all", &[]).is_empty());
+        assert!(!managed_verdict(&diff.replace(&rows, &rows.repeat(6)), true, 0, "all", &[]).is_empty());
     }
 
     #[test]
