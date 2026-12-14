@@ -2,6 +2,7 @@
   // 「待处理」里换个模型交给 AI 的弹出菜单：拆分按钮的 ▾、魔杖上右键都用它。
   // 两步：先点模型，下面按这个模型能用的档位选推理强度，再点底部按钮开始（或设为按钮用的模型）。
   // 只用这一次（不改默认）；勾上「同时设为默认」才改默认模型。位置用 fixed（坐标给锚点矩形或鼠标位置）。
+  import { modelQuota } from '$lib/quota.svelte.js';
   import BrainIcon from '$lib/BrainIcon.svelte';
   import { batchOptions } from '$lib/state/fleet.svelte.js';
   import { stopsFor, effortValue } from '$lib/effortStops';
@@ -83,7 +84,7 @@
     {#each shown as o (o.value)}
       <button class="mopt" class:on={o.value === sel} disabled={o.disabled} role="menuitemradio" aria-checked={o.value === sel} onclick={() => choose(o.value)} ondblclick={go}>
         {#if o.icon}<BrainIcon brain={o.icon} size={15} />{/if}
-        <span class="mm-t"><b>{o.short}{#if o.short !== o.label}<em> · {o.label}</em>{/if}</b>{#if o.sub}<small>{o.sub}</small>{/if}</span>
+        <span class="mm-t"><b>{o.short}{#if o.short !== o.label}<em> · {o.label}</em>{/if}</b>{#if o.sub || modelQuota(o.value)}<small>{[o.sub, modelQuota(o.value)].filter(Boolean).join(' · ')}</small>{/if}</span>
         {#if o.value === current}<span class="mm-def">默认</span>{/if}
       </button>
     {/each}

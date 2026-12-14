@@ -3,7 +3,7 @@ import { onDestroy } from 'svelte';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { invoke, Channel } from '@tauri-apps/api/core';
 import { type SftpDropTarget, resolveSftpDropTarget, localFileBasename } from '$lib/sftpDrop';
-import { fitFileMenu, copyTargetName } from '$lib/sftpFiles';
+import { fitFileMenu, copyTargetName, selectSftpPaths, sftpSelectionRoots } from '$lib/sftpFiles';
 import { open, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { pilotWindowLabel, isMac } from './env';
 import { app, say, confirmDialog } from './app.svelte.js';
@@ -39,7 +39,26 @@ export class SftpView {
   sftpKids = $state<Record<string, SftpEntry[]>>({}); // 目录路径 → 它的孩子
   sftpOpenDirs = $state(new Set<string>());
   sftpLoading = $state<Record<string, boolean>>({});
-  sftpSel = $state('');
+  selected = $state(new Set<string>());
+  anchor = '';
+  removing = $state(false);
+  get sftpSel(): string { return this.selected.size === 1 ? [...this.selected][0] : ''; }
+  set sftpSel(path: string) {
+    this.selected = new Set(path ? [path] : []);
+    this.anchor = path;
+  }
+  select(path: string, event: MouseEvent) {
+    if (!event.shiftKey && !event.ctrlKey && !event.metaKey) { this.sftpSel = path; return; }
+    const paths = this.sftpRows.filter(r => !isSftpDeleting(r.path, this.connId)).map(r => r.path);
+    const result = selectSftpPaths(paths, this.selected, this.anchor, path, event);
+    this.selected = result.selected;
+    this.anchor = result.anchor;
+  }
+  pruneSelection() {
+    const visible = new Set(this.sftpRows.map(r => r.path));
+    this.selected = new Set([...this.selected].filter(p => visible.has(p)));
+    if (!visible.has(this.anchor)) this.anchor = '';
+  }
   sftpBusy = $state(false);
   sftpNavigating = $state(false);
   sftpErr = $state('');
@@ -62,6 +81,7 @@ export class SftpView {
   get sftpSelectedRow() { return this.sftpRows.find((row) => row.path === this.sftpSel); }
   sftpPathEdit = $state(false);
   sftpPathEl = $state<HTMLInputElement | null>(null);
+  listEl = $state<HTMLDivElement | null>(null);
   crumbEl = $state<HTMLElement | null>(null);
   constructor(connId: string) { this.connId = connId; }
 }
@@ -103,12 +123,12 @@ class SftpState {
   sftpFileOver = $state(false);
   sftpDropTarget = $state<SftpDropTarget | null>(null);
   sftpDropCapture: Promise<LocalDropCapture | null> | null = null;
-  sftpClipboard = $state<null | { connId: string; path: string; name: string; dir: boolean }>(null);
+  sftpClipboard = $state<null | { connId: string; entries: Pick<SftpRow, 'path' | 'name' | 'dir'>[] }>(null);
   // connId + path：切换服务器时，旧服务器仍在进行的删除不会误伤当前列表状态。
   sftpDeleting = $state(new Set<string>());
   colW = $state(loadColW());
   // ---- 右键菜单 ----
-  fctxMenu = $state<null | { x: number; y: number; row: SftpRow | null }>(null);
+  fctxMenu = $state<null | { x: number; y: number; connId: string; row: SftpRow | null }>(null);
   fctxMenuEl = $state<HTMLDivElement | null>(null);
   // 新建文件夹 / 文件使用弹窗；重命名单独在列表中原地编辑。
   fsAsk = $state<null | { mode: 'mkdir' | 'create'; connId: string; dir: string; from: string; value: string; busy: boolean; err: string }>(null);
@@ -203,13 +223,11 @@ function localDropEntries(data: DataTransfer, files: File[]): LocalDropEntry[] {
   });
 }
 function sftpDeletingKey(connId: string, path: string): string { return `${connId}\n${path}`; }
-export function isSftpDeleteTarget(path: string): boolean { return sftp.sftpDeleting.has(sftpDeletingKey(sftp.sftpConnId, path)); }
-export function isSftpDeleting(path: string): boolean {
-  const prefix = `${sftp.sftpConnId}\n`;
-  for (const key of sftp.sftpDeleting) {
-    if (!key.startsWith(prefix)) continue;
-    const target = key.slice(prefix.length).replace(/\/+$/, '');
-    if (path === target || path.startsWith(`${target}/`)) return true;
+export function isSftpDeleteTarget(path: string, connId = sftp.sftpConnId): boolean { return sftp.sftpDeleting.has(sftpDeletingKey(connId, path)); }
+export function isSftpDeleting(path: string, connId = sftp.sftpConnId): boolean {
+  if (!sftp.sftpDeleting.size) return false;
+  for (let p = path; p; p = p.slice(0, Math.max(0, p.lastIndexOf('/')))) {
+    if (sftp.sftpDeleting.has(sftpDeletingKey(connId, p))) return true;
   }
   return false;
 }
@@ -319,6 +337,7 @@ export async function sftpGo(path: string, v: SftpView | undefined = sftp.cur) {
 }
 /** 断开连接后丢掉这台的文件列表：下次打开再重新读（不然一刷新又把连接悄悄连回去） */
 export function forgetSftpView(connId: string) {
+  if (sftp.sftpClipboard?.connId === connId) sftp.sftpClipboard = null;
   sftp.closed = new Set(sftp.closed).add(connId);
   if (!sftp.views[connId]) return;
   const { [connId]: _gone, ...rest } = sftp.views;
@@ -371,12 +390,13 @@ export async function sftpRefresh(v: SftpView | undefined = sftp.cur) {
       for (const d of gone) { n.delete(d); delete kids[d]; }
       v.sftpOpenDirs = n; v.sftpKids = kids;
     }
+    v.pruneSelection();
   } finally { if (seq === v.navSeq) v.sftpBusy = false; }
 }
 export async function toggleDir(r: SftpRow) {
   const v = sftp.cur;
   if (!v || isSftpDeleting(r.path)) return;
-  if (v.sftpOpenDirs.has(r.path)) { const n = new Set(v.sftpOpenDirs); n.delete(r.path); v.sftpOpenDirs = n; return; }
+  if (v.sftpOpenDirs.has(r.path)) { const n = new Set(v.sftpOpenDirs); n.delete(r.path); v.sftpOpenDirs = n; v.pruneSelection(); return; }
   const seq = v.navSeq;
   if (!(await loadDir(r.path, false, false, v)) || seq !== v.navSeq) return;
   v.sftpOpenDirs = new Set(v.sftpOpenDirs).add(r.path);
@@ -413,9 +433,10 @@ export function openFctx(e: MouseEvent, row: SftpRow | null) {
   // 不看 sftpBusy：切回来时会在后台悄悄刷新一次，那几秒里右键也要能用；会改动东西的菜单项自己会看忙不忙
   if (!sftp.sftpPath) return;
   if (row && isSftpDeleting(row.path)) return;
-  if (row) sftp.sftpSel = row.path;
+  if (row && !sftp.cur?.selected.has(row.path)) sftp.sftpSel = row.path;
   // 贴边时往回收，别让菜单跑出窗口
   sftp.fctxMenu = {
+    connId: sftp.sftpConnId,
     x: Math.max(8, Math.min(e.clientX, window.innerWidth - 190)),
     y: Math.max(8, Math.min(e.clientY, window.innerHeight - 320)),
     row,
@@ -425,27 +446,49 @@ export async function copyPath(p: string) {
   try { await navigator.clipboard.writeText(p); say('已复制路径'); }
   catch { say('复制失败，请手动选择复制', 'err'); }
 }
-export function copySftpEntry(r: SftpRow) {
-  sftp.sftpClipboard = { connId: sftp.sftpConnId, path: r.path, name: r.name, dir: r.dir && !r.link };
-  say(`已复制「${r.name}」，在目标文件夹右键粘贴`);
+export function copySftpSelected(v: SftpView) {
+  const rows = v.sftpRows.filter(r => v.selected.has(r.path));
+  if (!rows.length || rows.length !== v.selected.size || v.removing) return;
+  const entries = sftpSelectionRoots(rows).map(r => ({ path: r.path, name: r.name, dir: r.dir && !r.link }));
+  sftp.sftpClipboard = { connId: v.connId, entries };
+  sftp.fctxMenu = null;
+  v.listEl?.focus({ preventScroll: true });
+  say(`已复制${entries.length === 1 ? '「' + entries[0].name + '」' : ' ' + entries.length + ' 项'}，请到目标目录粘贴`);
 }
 export async function pasteSftpEntry(dir = sftp.sftpPath, copied = sftp.sftpClipboard) {
-  if (!copied || copied.connId !== sftp.sftpConnId || !dir || sftp.sftpXfer) return;
-  const connId = copied.connId;
-  sftp.sftpXfer = `复制 ${copied.name}…`;
+  const v = sftp.cur;
+  if (!v || !copied || !dir || v.removing || sftp.sftpXfer || isSftpDeleting(dir)) return;
+  const { connId, entries } = copied;
+  if (connId !== v.connId) { say('只能在同一台服务器内粘贴文件', 'err'); return; }
+  if (entries.some(r => r.dir && (dir === r.path || dir.startsWith(r.path + '/')))) {
+    say('不能将文件夹粘贴到它自身或其子目录中', 'err');
+    return;
+  }
+  sftp.fctxMenu = null;
+  sftp.sftpXfer = '正在读取目标目录…';
   try {
-    // 粘贴前重新读取目标目录，避免缓存落后于服务器时误判重名并让 cp 失败。
     const kids = await invoke<SftpEntry[]>('sftp_list', { connId, path: dir });
-    const name = copyTargetName(copied.name, copied.dir, new Set(kids.map((item) => item.name)));
-    const target = sftpJoin(dir, name);
-    await invoke('sftp_copy', { connId, from: copied.path, to: target });
-    say(name === copied.name ? `已粘贴「${name}」` : `已粘贴为「${name}」`);
-    await loadDir(dir, true, false, sftp.views[connId]);
+    const taken = new Set(kids.map(item => item.name));
+    const errors: string[] = [];
+    let name = '';
+    for (const [i, entry] of entries.entries()) {
+      if (sftp.views[connId] !== v) return;
+      sftp.sftpXfer = `正在复制 ${i + 1}/${entries.length} · ${entry.name}`;
+      name = copyTargetName(entry.name, entry.dir, taken);
+      taken.add(name);
+      try {
+        await invoke('sftp_copy', { connId, from: entry.path, to: sftpJoin(dir, name) });
+      } catch (e) { errors.push(`${entry.name}：${String(e)}`); }
+    }
+    if (sftp.views[connId] !== v) return;
+    await loadDir(dir, true, false, v);
+    if (errors.length) say(`${errors.length} 项复制失败，${errors[0]}`, 'err');
+    else say(entries.length === 1 ? `已粘贴「${name}」` : `已粘贴 ${entries.length} 项`);
   } catch (e) { say(String(e), 'err'); }
   finally { sftp.sftpXfer = ''; }
 }
 export function duplicateSftpEntry(r: SftpRow) {
-  return pasteSftpEntry(sftp.sftpPath, { connId: sftp.sftpConnId, path: r.path, name: r.name, dir: r.dir && !r.link });
+  return pasteSftpEntry(sftp.sftpPath, { connId: sftp.sftpConnId, entries: [{ path: r.path, name: r.name, dir: r.dir && !r.link }] });
 }
 export function openMkdir(dir = sftp.sftpPath) { sftp.fsAsk = { mode: 'mkdir', connId: sftp.sftpConnId, dir, from: '', value: '', busy: false, err: '' }; }
 export function openNewFile(dir = sftp.sftpPath) { sftp.fsAsk = { mode: 'create', connId: sftp.sftpConnId, dir, from: '', value: '', busy: false, err: '' }; }
@@ -507,33 +550,63 @@ export async function confirmFsAsk() {
     await loadDir(dir, true, false, sftp.views[connId]);
   } catch (e) { if (sftp.fsAsk) { sftp.fsAsk.err = String(e); sftp.fsAsk.busy = false; } }
 }
-export async function sftpDelete(r: SftpRow) {
-  if (isSftpDeleting(r.path)) return;
-  const connId = sftp.sftpConnId;
-  const isDir = r.dir && !r.link;
-  const yes = await confirmDialog(
-    isDir ? `删除文件夹「${r.name}」及其中的全部内容？此操作不可撤销。` : `删除「${r.name}」？此操作不可撤销。`,
-    { title: isDir ? '删除文件夹' : '删除文件', kind: 'danger', confirmText: isDir ? '删除全部' : '删除' },
-  );
-  if (!yes) return;
-  const key = sftpDeletingKey(connId, r.path);
-  sftp.sftpDeleting = new Set(sftp.sftpDeleting).add(key);
+export async function sftpDeleteSelected(v: SftpView) {
+  if (v.removing || v.sftpBusy || sftp.fileRename || app.confirmState) return;
+  const { connId, navSeq } = v;
+  const selected = v.sftpRows.filter(r => v.selected.has(r.path));
+  if (!selected.length || selected.length !== v.selected.size) return;
+  const roots = sftpSelectionRoots(selected);
+  const dirs = roots.filter(r => r.dir && !r.link).length;
+  const count = selected.length;
+  const label = count > 1 ? `删除选中的 ${count} 项` : dirs ? '删除文件夹' : '删除文件';
+  const paths = roots.map(r => r.path + (r.dir && !r.link ? '/' : '')).join('\n');
+  const warning = dirs ? `包含 ${dirs} 个文件夹及其中的全部内容。` : '';
+  const keys = roots.map(r => sftpDeletingKey(connId, r.path));
+  v.removing = true;
+  sftp.fctxMenu = null;
   try {
-    await invoke('sftp_remove', { connId, path: r.path, dir: isDir });
-    const v = sftp.views[connId];
-    if (v) {
-      const prefix = `${r.path.replace(/\/+$/, '')}/`;
-      v.sftpOpenDirs = new Set([...v.sftpOpenDirs].filter((path) => path !== r.path && !path.startsWith(prefix)));
-      const kids = { ...v.sftpKids };
-      for (const path of Object.keys(kids)) if (path === r.path || path.startsWith(prefix)) delete kids[path];
-      v.sftpKids = kids;
-      await loadDir(parentOf(r.path), true, false, v);
+    const yes = await confirmDialog(`${warning}此操作不可撤销。\n\n${paths}`,
+      { title: label + '？', kind: 'danger', confirmText: count > 1 ? `删除 ${count} 项` : dirs ? '删除全部' : '删除' });
+    if (!yes || sftp.views[connId] !== v || v.navSeq !== navSeq) return;
+    const current = new Map(v.sftpRows.map(r => [r.path, r]));
+    if (v.selected.size !== count || selected.some(r => !v.selected.has(r.path) ||
+        current.get(r.path)?.dir !== r.dir || current.get(r.path)?.link !== r.link)) {
+      say('文件列表已变化，请重新选择', 'err');
+      return;
     }
-  } catch (e) { say(String(e), 'err'); }
-  finally {
+    sftp.sftpDeleting = new Set([...sftp.sftpDeleting, ...keys]);
+    const parents = new Set<string>();
+    const removed = new Set<string>();
+    const errors: string[] = [];
+    for (const r of roots) {
+      if (sftp.views[connId] !== v) break;
+      parents.add(parentOf(r.path));
+      try {
+        await invoke('sftp_remove', { connId, path: r.path, dir: r.dir && !r.link });
+        removed.add(r.path);
+      } catch (e) { errors.push(`${r.name}：${String(e)}`); }
+    }
+    if (v.navSeq === navSeq && sftp.views[connId] === v) {
+      const keep = (path: string) => {
+        for (let p = path; p && p !== '/'; p = parentOf(p)) if (removed.has(p)) return false;
+        return true;
+      };
+      v.sftpOpenDirs = new Set([...v.sftpOpenDirs].filter(keep));
+      v.sftpKids = Object.fromEntries(Object.entries(v.sftpKids).filter(([path]) => keep(path)));
+      v.selected = new Set([...v.selected].filter(keep));
+      if (!keep(v.anchor)) v.anchor = '';
+      for (const dir of parents) {
+        if (v.navSeq !== navSeq) break;
+        await loadDir(dir, true, false, v);
+      }
+      if (v.navSeq === navSeq) v.pruneSelection();
+    }
+    if (errors.length) say(`${errors.length} 项删除失败，${errors[0]}`, 'err');
+  } finally {
     const next = new Set(sftp.sftpDeleting);
-    next.delete(key);
+    for (const key of keys) next.delete(key);
     sftp.sftpDeleting = next;
+    v.removing = false;
   }
 }
 export function sftpDownloadSelected() {

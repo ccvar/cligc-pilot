@@ -49,6 +49,9 @@ pub struct ManagedConfig {
     /// 你手动点的照样跑、但也算进去）。到数了自动的就等窗口滚过去再接着做，余下的订阅额度留给你自己用。0＝不限
     #[serde(default = "default_ai_window")]
     pub ai_per_window: u32,
+    /// 自动托管为手动使用预留的订阅百分比，0 表示关闭。
+    #[serde(default)]
+    pub subscription_reserve: u32,
     /// 运营时段「起-止」（本地整点，如 "0-8"、"22-6"）：每个站点的体检、扫描、计划固定在这段里的某个时刻，各站错开。空＝全天
     #[serde(default)]
     pub ops_hours: String,

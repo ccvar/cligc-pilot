@@ -33,6 +33,8 @@ pub fn save_managed_config(state: tauri::State<'_, AppState>, config: ManagedCon
     c.parallel_jobs = config.parallel_jobs;
     c.ai_parallel = config.ai_parallel;
     c.ai_per_window = config.ai_per_window;
+    if config.subscription_reserve > 99 { return Err("订阅预留比例应在 0–99 之间".into()); }
+    c.subscription_reserve = config.subscription_reserve;
     c.ops_hours = hours;
     managed::save(&state.data_dir, &c)?;
     Ok(c)

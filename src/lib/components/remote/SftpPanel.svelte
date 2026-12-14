@@ -3,7 +3,7 @@
   import SftpTransfers from '$lib/SftpTransfers.svelte';
   import RefreshIcon from '$lib/components/icons/RefreshIcon.svelte';
   import { workbench, missingSshCredential } from '$lib/state/workbench.svelte.js';
-  import { sftp, EMPTY_VIEW, ensureSftpView, reopenSftpView, onSftpDragOver, onSftpDragLeave, onSftpDrop, sftpUp, commitPath, sftpGo, startPathEdit, sftpRefresh, openMkdir, isSftpDeleting, sftpUpload, sftpDownloadSelected, cancelSftpTransfer, clearSftpTransfers, revealSftpTransfer, retryOrRepairSftp, setSort, openFctx, isSftpDeleteTarget, onSftpDragStart, sftpOpenRow, toggleDir, focusFileRename, saveFileRename, openRename, fmtSize, fmtStamp, startColDrag, onColKey } from '$lib/state/sftp.svelte.js';
+  import { sftp, EMPTY_VIEW, ensureSftpView, reopenSftpView, onSftpDragOver, onSftpDragLeave, onSftpDrop, sftpUp, commitPath, sftpGo, startPathEdit, sftpRefresh, openMkdir, isSftpDeleting, sftpUpload, copySftpSelected, pasteSftpEntry, sftpDeleteSelected, sftpDownloadSelected, cancelSftpTransfer, clearSftpTransfers, revealSftpTransfer, retryOrRepairSftp, setSort, openFctx, isSftpDeleteTarget, onSftpDragStart, sftpOpenRow, toggleDir, focusFileRename, saveFileRename, openRename, fmtSize, fmtStamp, startColDrag, onColKey } from '$lib/state/sftp.svelte.js';
   import { isMac } from '$lib/state/env';
 
   // 每个窗格一块：显示 connId 那台机器的文件。solo＝主区收起时撑满整宽（只有聚焦的工作台会这样）
@@ -14,6 +14,13 @@
   const closed = $derived(sftp.closed.has(connId));
   $effect(() => { if (closed && workbench.termState[connId]?.on) { const id = connId; untrack(() => reopenSftpView(id)); } });
   const v = $derived(sftp.views[connId] ?? EMPTY_VIEW);
+  let listEl = $state<HTMLDivElement>();
+  $effect(() => {
+    const view = v;
+    if (view === EMPTY_VIEW || !listEl) return;
+    view.listEl = listEl;
+    return () => { view.listEl = null; };
+  });
   const rows = $derived(v.sftpRows);
   const selectedRow = $derived(rows.find((row) => row.path === v.sftpSel));
   const crumbs = $derived.by(() => {
@@ -34,11 +41,60 @@
   const crumb = (path: string) => {
     if (v !== EMPTY_VIEW) void sftpGo(path, v);
   };
+  function treeKey(e: KeyboardEvent) {
+    const target = e.target as HTMLElement;
+    if (e.repeat || e.isComposing || e.defaultPrevented || sftp.fileRename || v.removing ||
+        !target.matches('[role=tree], [role=treeitem]')) return;
+    const enter = e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
+    const open = isMac && e.metaKey && e.key === 'ArrowDown';
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      v.sftpSel = '';
+    } else if (e.key === 'Delete' || (isMac && e.key === 'Backspace')) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (v.selected.size) void sftpDeleteSelected(v);
+    } else if (enter || open || e.key === 'F2') {
+      if (v.selected.size > 1) return;
+      const row = rows.find(r => r.path === target.dataset.sftpDropPath) ?? selectedRow;
+      if (!row || isSftpDeleting(row.path, connId)) return;
+      claim();
+      e.preventDefault();
+      e.stopPropagation();
+      if ((isMac && enter) || e.key === 'F2') openRename(row);
+      else {
+        listEl?.focus({ preventScroll: true });
+        void sftpOpenRow(row);
+      }
+    }
+  }
+  function fileShortcut(e: KeyboardEvent) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.isComposing || e.defaultPrevented ||
+        v === EMPTY_VIEW || v.sftpPathEdit || sftp.fileRename || v.removing ||
+        (e.target as Element).closest('input, textarea, [contenteditable]')) return;
+    const key = e.key.toLowerCase();
+    if (key !== 'a' && key !== 'c' && key !== 'v') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.repeat) return;
+    claim();
+    if (key === 'c') copySftpSelected(v);
+    else if (key === 'v') {
+      if (!sftp.sftpClipboard || v.sftpNavigating) return;
+      // 选中一个目标文件夹就粘贴到里面。刚复制的文件夹仍选中时，在当前目录创建副本。
+      const folder = selectedRow?.dir && !selectedRow.link && !sftp.sftpClipboard.entries.some(r => r.path === selectedRow.path);
+      void pasteSftpEntry(folder ? selectedRow.path : v.sftpPath);
+    } else {
+      v.selected = new Set(rows.map(r => r.path));
+      v.anchor = rows[0]?.path ?? '';
+      listEl?.focus({ preventScroll: true });
+    }
+  }
   const over = $derived(sftp.sftpFileOver && sftp.sftpDropTarget?.connId === connId);
 </script>
 
 <aside class="files-wrap" class:solo class:fileover={over}
-    onpointerdowncapture={claim} onfocusincapture={claim} oncontextmenucapture={claim} ondragentercapture={claim} ondragovercapture={claim}
+    onkeydowncapture={fileShortcut} onpointerdowncapture={claim} onfocusincapture={claim} oncontextmenucapture={claim} ondragentercapture={claim} ondragovercapture={claim}
     style="{solo ? '' : `width:${workbench.wb.filesW}px;`} --fw-perm:{sftp.colW.perm}px; --fw-size:{sftp.colW.size}px; --fw-date:{sftp.colW.date}px"
     ondragenter={onSftpDragOver} ondragover={onSftpDragOver} ondragleave={onSftpDragLeave} ondrop={onSftpDrop}>
   {#if over}
@@ -64,7 +120,7 @@
     <button class="fbtn" aria-label="刷新" data-tip="刷新" onclick={() => sftpRefresh(v)} disabled={v.sftpBusy}><RefreshIcon spinning={v.sftpBusy} /></button>
     <button class="fbtn" aria-label="新建文件夹" data-tip="新建文件夹" onclick={() => openMkdir()} disabled={v.sftpBusy}><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M1.8 4.2A1.4 1.4 0 0 1 3.2 2.8h3l1.4 1.6h5.2a1.4 1.4 0 0 1 1.4 1.4v6a1.4 1.4 0 0 1-1.4 1.4H3.2a1.4 1.4 0 0 1-1.4-1.4v-7.6z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /><path d="M8 7.4v3.4M6.3 9.1h3.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg></button>
     <SftpTransfers records={sftp.sftpTransfers} busy={v.sftpBusy || !!sftp.sftpXfer || sftp.sftpNativeDragging}
-      canDownload={!sftp.fileRename && !!selectedRow && !isSftpDeleting(selectedRow.path)} selectedName={selectedRow?.name}
+      canDownload={!sftp.fileRename && !!selectedRow && !isSftpDeleting(selectedRow.path, connId)} selectedName={selectedRow?.name}
       cancellableIds={sftp.sftpCancellableIds} onupload={() => sftpUpload()} ondownload={sftpDownloadSelected}
       oncancel={cancelSftpTransfer} onclear={clearSftpTransfers} onreveal={revealSftpTransfer} />
   </div>
@@ -77,7 +133,13 @@
     <button class="fh fh-date" onclick={() => setSort('mtime')}>{@render colGrip('date')}日期{#if sftp.sftpSort.key === 'mtime'}<span class="fh-ar" class:desc={!sftp.sftpSort.asc}>^</span>{/if}</button>
   </div>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="files-list" role="tree" tabindex="-1" aria-label="远端文件" oncontextmenu={(e) => openFctx(e, null)}>
+  <div class="files-list" bind:this={listEl} role="tree" aria-multiselectable="true" onpointerdown={(e) => {
+    if (e.button === 0 && !(e.target as Element).closest('.frow')) {
+      v.sftpSel = '';
+      e.currentTarget.focus({ preventScroll: true });
+    }
+  }}
+  onkeydown={(e) => { if (e.target === e.currentTarget) treeKey(e); }} tabindex="-1" aria-label="远端文件" oncontextmenu={(e) => openFctx(e, null)}>
     {#if closed}
       <div class="files-off">
         <svg width="18" height="18" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M6.2 9.8 4.6 11.4a2.1 2.1 0 0 1-3-3L3.2 6.8M9.8 6.2l1.6-1.6a2.1 2.1 0 0 1 3 3l-1.6 1.6M5.6 2.2l.5 1.6M2.2 5.6l1.6.5M10.4 13.8l-.5-1.6M13.8 10.4l-1.6-.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /></svg>
@@ -90,16 +152,31 @@
       {#if !v.sftpErr && v.sftpKids[v.sftpPath]}<div class="files-empty">空目录</div>{/if}
     {:else}
       {#each rows as r (r.path)}
-        {@const deleting = isSftpDeleting(r.path)}
-        {@const deleteTarget = isSftpDeleteTarget(r.path)}
+        {@const deleting = isSftpDeleting(r.path, connId)}
+        {@const deleteTarget = isSftpDeleteTarget(r.path, connId)}
         {@const renaming = sftp.fileRename?.connId === connId && sftp.fileRename?.path === r.path}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="frow" class:on={v.sftpSel === r.path} class:deleting class:drop-target={over && sftp.sftpDropTarget?.remoteDir === r.path && r.dir && !r.link} data-sftp-drop-path={r.path} role="treeitem" tabindex="0" aria-selected={v.sftpSel === r.path} aria-expanded={r.dir && !r.link ? v.sftpOpenDirs.has(r.path) : undefined} aria-level={r.depth + 1} aria-busy={deleting}
+        <div class="frow" class:on={v.selected.has(r.path)} class:deleting class:drop-target={over && sftp.sftpDropTarget?.remoteDir === r.path && r.dir && !r.link} data-sftp-drop-path={r.path} role="treeitem" tabindex="0" aria-selected={v.selected.has(r.path)} aria-expanded={r.dir && !r.link ? v.sftpOpenDirs.has(r.path) : undefined} aria-level={r.depth + 1} aria-busy={deleting}
+          onkeydown={treeKey}
           draggable={isMac && !deleting && !renaming && !v.sftpBusy && !sftp.sftpXfer && !sftp.sftpNativeDragging} ondragstart={(e) => onSftpDragStart(e, r)}
-          onclick={() => { if (!deleting) v.sftpSel = r.path; }}
-          ondblclick={() => { if (!deleting && !renaming) sftpOpenRow(r); }}
-          oncontextmenu={(e) => { e.stopPropagation(); if (!deleting) openFctx(e, r); }}
-          onkeydown={(e) => { if (!deleting && !renaming && e.key === 'Enter') sftpOpenRow(r); }}>
+          onpointerdown={(e) => {
+            // macOS 将 Control + 单击转成 contextmenu，可能根本不发 click。
+            if (!isMac || !e.ctrlKey || e.button !== 0 || deleting || renaming || (e.target as Element).closest('.fchev')) return;
+            e.preventDefault();
+            e.currentTarget.focus({ preventScroll: true });
+            v.select(r.path, e);
+          }}
+          onclick={(e) => {
+            if (deleting || renaming || (isMac && e.ctrlKey)) return;
+            e.currentTarget.focus({ preventScroll: true });
+            v.select(r.path, e);
+          }}
+          ondblclick={(e) => { if (!deleting && !renaming && !e.shiftKey && !e.ctrlKey && !e.metaKey) { listEl?.focus({ preventScroll: true }); void sftpOpenRow(r); } }}
+          oncontextmenu={(e) => {
+            e.stopPropagation();
+            if (isMac && e.ctrlKey) { e.preventDefault(); return; }
+            if (!deleting) openFctx(e, r);
+          }}>
           <span class="fname" style="padding-left:{r.depth * 15}px">
             {#if r.dir && !r.link}
               <button class="fchev" class:open={v.sftpOpenDirs.has(r.path)} aria-label="展开" disabled={deleting} onclick={(e) => { e.stopPropagation(); if (!deleting) toggleDir(r); }}>
@@ -126,14 +203,19 @@
                   onkeydown={(e) => {
                     e.stopPropagation();
                     if (e.isComposing) return;
-                    if (e.key === 'Enter') { e.preventDefault(); void saveFileRename(); }
-                    if (e.key === 'Escape' && !sftp.fileRename?.busy) { e.preventDefault(); sftp.fileRename = null; }
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      if (!e.repeat) void saveFileRename().then(() => {
+                        if (!sftp.fileRename && document.activeElement === document.body) listEl?.focus({ preventScroll: true });
+                      });
+                    }
+                    if (e.key === 'Escape' && !sftp.fileRename?.busy) { e.preventDefault(); sftp.fileRename = null; listEl?.focus({ preventScroll: true }); }
                   }} />
                 {#if sftp.fileRename.err}<small role="alert">{sftp.fileRename.err}</small>{/if}
               </span>
             {:else}
-              <button type="button" class="fname-t" title="双击名称重命名" disabled={deleting}
-                ondblclick={(e) => { e.preventDefault(); e.stopPropagation(); openRename(r); }}>{r.name}</button>
+              <button type="button" class="fname-t" title={isMac ? '回车或双击名称重命名' : 'F2 或双击名称重命名'} disabled={deleting}
+                ondblclick={(e) => { e.preventDefault(); e.stopPropagation(); if (!e.shiftKey && !e.ctrlKey && !e.metaKey) openRename(r); }}>{r.name}</button>
             {/if}
             {#if deleteTarget}<span class="fdelete-state"><span class="fdelete-spin" aria-hidden="true"></span>删除中…</span>{/if}
           </span>
@@ -144,6 +226,14 @@
       {/each}
     {/if}
   </div>
+  {#if v.selected.size > 1}
+    <div class="file-selection">
+      <span>已选 {v.selected.size} 项</span>
+      <button onclick={() => v.sftpSel = ''} disabled={v.removing}>取消选择</button>
+      <button disabled={v.removing} onclick={() => copySftpSelected(v)}>复制</button>
+      <button class="remove" disabled={v.removing || v.sftpBusy} onclick={() => sftpDeleteSelected(v)}>{v.removing ? '处理中…' : '删除…'}</button>
+    </div>
+  {/if}
 </aside>
 
 <!-- 列宽手柄：坐在定宽列的左边缘上（就是列头之间那根分隔线）。做成 button 是为了键盘也够得着
@@ -203,6 +293,12 @@
   .fh-date { width: var(--fw-date); flex: none; }
   .fh-ar { font-size: 10px; line-height: 1; }
   .fh-ar.desc { transform: rotate(180deg); }
+  .file-selection { display: flex; align-items: center; gap: 6px; padding: 7px 10px; border-top: 1px solid var(--border); font-size: 12px; color: var(--dim); }
+  .file-selection span { margin-right: auto; }
+  .file-selection button { padding: 4px 7px; font: inherit; background: none; border: none; border-radius: 6px; color: inherit; cursor: pointer; }
+  .file-selection button:hover { background: var(--rail); }
+  .file-selection .remove { color: var(--err); background: var(--err-soft); }
+  .file-selection button:disabled { opacity: .55; cursor: default; }
   .files-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 6px 14px; }
   .files-empty { padding: 28px 0; text-align: center; color: var(--faint); font-size: 13px; }
   .files-off { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 40px 16px; color: var(--faint); font-size: 12.5px; }

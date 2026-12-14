@@ -25,6 +25,8 @@
   import { SITES_CONN_ID, SITES_CONN, LOCAL_CONN, REMOTES_CONN, CLOUDFLARES_CONN, GITHUBS_CONN } from '$lib/state/env';
   import { isServiceConn } from '$lib/state/datasrc.svelte.js';
   import { mask, maskTip } from '$lib/mask';
+  import SubscriptionQuota from '$lib/SubscriptionQuota.svelte';
+  import { launcher } from '$lib/state/launcher.svelte.js';
   const footName = $derived(app.activeConn ? connectionDisplayName(app.activeConn) : '未连接');
   // 制作中的站点单独计数，不算进「N 个站点」（和全部站点页一致）
   const makingN = $derived(makingSites().length);
@@ -92,6 +94,8 @@
       </div>
     </div>
   {/if}
+<!-- 页脚一行：左边切换连接，右边订阅用量圆环（各是各的按钮） -->
+<div class="foot-row" class:open={connections.switcherOpen}>
 <button class="rail-foot" class:open={connections.switcherOpen} onclick={() => { connections.switcherOpen = !connections.switcherOpen; }}>
   {#if app.isSiteConn && sites.active}<SiteIcon id={sites.active.id} size={18} />{:else if app.isSitesMode}<SiteMark size={18} />{:else if app.isCfConn}<CfMark size={18} />{:else if app.isGhConn}<GhMark size={18} />{:else if app.isSshConn}<SshMark size={18} />{:else if app.activeConn}<WorkspaceMark size={18} />{:else}<AppIcon size={18} />{/if}
   <span class="foot-main">
@@ -108,6 +112,8 @@
     <path d="M2.75 7.5L6 4.25L9.25 7.5" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
   </svg>
 </button>
+<SubscriptionQuota current={`${launcher.lBrain}::${launcher.lModel}`} onopen={() => { connections.switcherOpen = false; }} />
+</div>
 </div>
 
 <style>
@@ -116,10 +122,12 @@
   .foot-os { cursor: pointer; border-radius: 5px; padding: 0 3px; margin-left: -3px; }
   .foot-os:hover { background: var(--accent-soft); color: var(--text); }
   .foot-os :global(svg.distro) { transform: translateY(1px); }
-  .rail-foot { width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: none; border-top: 1px solid var(--border); background: none; cursor: pointer; text-align: left; -webkit-appearance: none; appearance: none; box-shadow: none; }
+  .foot-row { display: flex; align-items: center; border-top: 1px solid var(--border); }
+  .foot-row.open { border-top-color: transparent; }
+  .rail-foot { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: none; background: none; cursor: pointer; text-align: left; -webkit-appearance: none; appearance: none; box-shadow: none; }
   .rail-foot:focus, .rail-foot:active { outline: none; box-shadow: none; }
   .rail-foot:hover { background: #f5f4f1; }
-  .rail-foot.open { background: #f5f4f1; border-top-color: transparent; }
+  .rail-foot.open { background: #f5f4f1; }
   .foot-main { flex: 1; min-width: 0; }
   .foot-main b { display: block; font-size: 12.5px; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .foot-main small { display: block; color: var(--dim); font-size: 10.5px; line-height: 1.1; }

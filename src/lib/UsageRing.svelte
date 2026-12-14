@@ -47,7 +47,7 @@
   }
 
   // 本地用量参考（近 5 小时 / 今日，按 brain 汇总）：打开卡片时拉一次。
-  // 官方订阅额度无查询接口，这只是本地体感计量，换算不了剩余百分比。
+  // 本地计量不换算成订阅额度，订阅用量在侧栏独立显示。
   type UsageStats = { window_a: Record<string, number>; window_b: Record<string, number> };
   let usage = $state<UsageStats | null>(null);
   function apiUsage(window: Record<string, number> | undefined): number {

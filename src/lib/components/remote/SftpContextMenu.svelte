@@ -1,11 +1,15 @@
 <script lang="ts">
-  import { sftp, sftpOpenRow, sftpDownload, sftpUpload, openMkdir, copySftpEntry, duplicateSftpEntry, pasteSftpEntry, copyPath, openRename, sftpDelete, openNewFile, sftpRefresh } from '$lib/state/sftp.svelte.js';
+  import { sftp, sftpOpenRow, sftpDownload, sftpUpload, openMkdir, copySftpSelected, duplicateSftpEntry, pasteSftpEntry, copyPath, openRename, sftpDeleteSelected, openNewFile, sftpRefresh } from '$lib/state/sftp.svelte.js';
 </script>
 
-{#if sftp.fctxMenu}
+{#if sftp.fctxMenu && sftp.fctxMenu.connId === sftp.sftpConnId && sftp.cur}
+  {@const v = sftp.cur}
   <!-- 远程文件右键菜单。挂最外层：列表自己是滚动容器，菜单放里面会被裁掉。 -->
   <div bind:this={sftp.fctxMenuEl} class="ctx-menu fctx" style="left:{sftp.fctxMenu.x}px; top:{sftp.fctxMenu.y}px" role="menu" tabindex="-1">
-    {#if sftp.fctxMenu.row}
+    {#if sftp.fctxMenu.row && v.selected.size > 1}
+      <button class="ctx-item" role="menuitem" disabled={v.removing} onclick={() => copySftpSelected(v)}>复制选中的 {v.selected.size} 项</button>
+      <button class="ctx-item danger" role="menuitem" disabled={v.removing || v.sftpBusy} onclick={() => sftpDeleteSelected(v)}>删除选中的 {v.selected.size} 项…</button>
+    {:else if sftp.fctxMenu.row}
       {@const r = sftp.fctxMenu.row}
       <button class="ctx-item" role="menuitem" onclick={() => sftpOpenRow(r)}>{r.dir && !r.link ? '打开' : r.link ? '打开（跟随链接）' : '打开（编辑）'}</button>
       <button class="ctx-item" role="menuitem" onclick={() => sftpDownload(r)} disabled={!!sftp.sftpXfer}>下载…</button>
@@ -15,7 +19,7 @@
         <button class="ctx-item" role="menuitem" onclick={() => openMkdir(r.path)}>在这里新建文件夹</button>
       {/if}
       <div class="ctx-div"></div>
-      <button class="ctx-item" role="menuitem" onclick={() => copySftpEntry(r)}>复制</button>
+      <button class="ctx-item" role="menuitem" onclick={() => copySftpSelected(v)}>复制</button>
       <button class="ctx-item" role="menuitem" onclick={() => duplicateSftpEntry(r)} disabled={!!sftp.sftpXfer}>复制到当前目录</button>
       {#if r.dir && !r.link && sftp.sftpClipboard}
         <button class="ctx-item" role="menuitem" onclick={() => pasteSftpEntry(r.path)} disabled={!!sftp.sftpXfer || sftp.sftpClipboard.connId !== sftp.sftpConnId}>粘贴到这里</button>
@@ -23,7 +27,7 @@
       <button class="ctx-item" role="menuitem" onclick={() => copyPath(r.path)}>复制路径</button>
       <button class="ctx-item" role="menuitem" onclick={() => openRename(r)}>重命名</button>
       <div class="ctx-div"></div>
-      <button class="ctx-item danger" role="menuitem" onclick={() => sftpDelete(r)}>删除…</button>
+      <button class="ctx-item danger" role="menuitem" disabled={v.removing || v.sftpBusy || !v.selected.has(r.path)} onclick={() => sftpDeleteSelected(v)}>删除…</button>
     {:else}
       <button class="ctx-item" role="menuitem" onclick={() => openMkdir()}>新建文件夹</button>
       <button class="ctx-item" role="menuitem" onclick={() => openNewFile()}>新建文件</button>

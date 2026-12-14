@@ -219,7 +219,7 @@ async fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<
 
 /// Pilot 中粘贴的 Claude 订阅 Token 只从系统安全存储读入，并只注入即将启动的
 /// Claude 子进程。没有配置或安全存储暂时不可读时保持 CLI 原生登录路径。
-fn apply_claude_oauth_token(command: &mut Command) -> bool {
+pub(crate) fn apply_claude_oauth_token(command: &mut Command) -> bool {
     match crate::keychain::claude_oauth_token() {
         Ok(Some(token)) => {
             command

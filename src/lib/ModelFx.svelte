@@ -1,6 +1,7 @@
 <script lang="ts">
   // 模型 + 推理强度 合并面板：点开一个浮层，上半是模型列表、下半是可拖动的强度滑杆
   //（对标 ChatGPT/Claude 客户端的交互）。选择即回调，父组件负责真正落库/持久化。
+  import { modelQuota } from './quota.svelte.js';
   import BrainIcon from './BrainIcon.svelte';
   import { apiEffortValue, apiReasoningLevels, normalizeApiEffort } from './apiReasoning';
   import type { ModelOption } from './modelSelection';
@@ -146,7 +147,7 @@
         {#each options as o (o.value)}
           <button type="button" class="fx-opt" class:on={o.value === value} disabled={o.disabled || lockModel} onclick={() => pick(o)}>
             {#if o.icon}<BrainIcon brain={o.icon} size={14} />{/if}
-            <span class="fx-otext"><b>{o.label}</b>{#if o.sub}<small>{o.sub}</small>{/if}</span>
+            <span class="fx-otext"><b>{o.label}</b>{#if o.sub || modelQuota(o.value)}<small>{[o.sub, modelQuota(o.value)].filter(Boolean).join(' · ')}</small>{/if}</span>
             {#if o.value === value}<span class="fx-check">✓</span>{/if}
           </button>
         {/each}

@@ -82,6 +82,7 @@ mod sites;
 mod tools;
 mod turn_checkpoint;
 mod turn_deadline;
+mod quota;
 mod usage;
 
 use std::path::PathBuf;
@@ -5084,6 +5085,7 @@ pub fn run() {
             save_attachment_path,
             read_workdir_image,
             resolve_workdir_file,
+            quota::subscription_usage,
             usage_stats,
             install_codex,
             install_grok,

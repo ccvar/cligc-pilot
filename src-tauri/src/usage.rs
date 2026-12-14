@@ -1,5 +1,5 @@
 //! 本地用量日志：每轮 token 追加一行 JSONL（usage_log.jsonl），供「近 5 小时 / 今日」
-//! 参考统计。只做本地体感计量——订阅额度官方无查询接口，换算不了真实剩余百分比。
+//! 参考统计。真实订阅额度由 quota 模块读取，不从本地 token 换算。
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

@@ -304,7 +304,7 @@
   const ACT_LABEL = Object.fromEntries(ACTIONS.map((a) => [a.key, a.label]));
   // 托管设置（全局）：只比较这三项
   let digestSetOpen = $state(false);
-  const dirty = $derived(!!d && !!o && (d.digest !== o.config.digest || d.digest_hour !== o.config.digest_hour || (d.parallel_jobs || 0) !== (o.config.parallel_jobs || 0) || (d.ai_parallel || 0) !== (o.config.ai_parallel || 0) || Number(d.ai_per_window ?? 0) !== Number(o.config.ai_per_window ?? 0) || (d.ops_hours ?? '').trim() !== (o.config.ops_hours ?? '')));
+  const dirty = $derived(!!d && !!o && (d.digest !== o.config.digest || d.digest_hour !== o.config.digest_hour || (d.parallel_jobs || 0) !== (o.config.parallel_jobs || 0) || (d.ai_parallel || 0) !== (o.config.ai_parallel || 0) || Number(d.ai_per_window ?? 0) !== Number(o.config.ai_per_window ?? 0) || (d.subscription_reserve || 0) !== (o.config.subscription_reserve || 0) || (d.ops_hours ?? '').trim() !== (o.config.ops_hours ?? '')));
 
   const KIND: Record<string, { l: string; c: string; i: string }> = {
     shipped: { l: '已上线', c: 'ok', i: 'rocket' }, planned: { l: '计划', c: 'run', i: 'checks' }, proposed: { l: '待你确认', c: 'warn', i: 'bell' }, rolled_back: { l: '已回滚', c: 'err', i: 'undo' },
@@ -348,6 +348,11 @@
             <span class="sl">每 5 小时最多</span>
             <div class="sc"><input class="tin num" type="number" min="0" aria-label="每 5 小时最多几轮 AI" placeholder="不限" bind:value={() => d.ai_per_window || null, (v) => (d.ai_per_window = Number(v) || 0)} /><span class="u">轮 AI</span></div>
             <span class="sn">最近 5 小时跑了 {o?.ai_window_used ?? 0} 轮 · 到数了自动的等窗口滚过去，手动点的照跑</span>
+          </div>
+          <div class="set">
+            <span class="sl">订阅额度预留</span>
+            <div class="sc"><input class="tin num" type="number" min="0" max="99" step="1" aria-label="订阅额度预留百分比" placeholder="关闭" bind:value={() => d.subscription_reserve || null, (v) => (d.subscription_reserve = Number(v) || 0)} /><span class="u">%</span></div>
+            <span class="sn">填 10 表示剩余 10% 时换备用，均不足就等待。只影响自动托管，未知额度按原规则执行。0 关闭。</span>
           </div>
           <div class="set">
             <span class="sl">运营时段</span>

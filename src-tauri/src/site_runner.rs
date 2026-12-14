@@ -1792,6 +1792,22 @@ fn group_effort(g: &crate::managed::ManagedGroup, model: &(String, String)) -> S
 async fn run_conversation(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, message: String) -> Result<(String, crate::convo::Conversation), String> {
     let st = ctx.state();
     let (primary, fallback) = models_for(site, &st.data_dir)?;
+    // 仅定时托管预留订阅额度。不要把预留写进 MODEL_LIMIT，否则也会挡住手动任务。
+    let cfg = crate::managed::load(&st.data_dir);
+    let reserve = cfg.subscription_reserve;
+    let fallback = if reserve > 0 && !by_hand(&site.id) && model_override(&site.id).is_none() && cfg.group_of(&site.id).is_some() {
+        let data = crate::quota::subscription_usage(false).await;
+        if st.site_jobs.is_canceled(&site.id) { return Err("已取消".into()); }
+        let available = fallback.filter(|fb| !crate::quota::reserved(&data, fb, reserve));
+        if crate::quota::reserved(&data, &primary, reserve) {
+            let Some(fb) = available.filter(usable) else {
+                return Err(format!("{}已到订阅预留线 {reserve}%，没有可用的备用模型，额度恢复后继续", site_ops::AI_LIMIT));
+            };
+            st.site_jobs.line(&ctx.app, &site.id, &format!("主模型 {} 已到订阅预留线 {reserve}%，本轮使用 {}", model_label(&primary), model_label(&fb)));
+            return run_fallback(ctx, site, perm, work_dir, message, &fb).await;
+        }
+        available
+    } else { fallback };
     // 主模型额度用完了：有还能用的备用模型就直接用它；没有就这次不开，到恢复时间自动接着做
     if let Some(until) = model_limited(&primary) {
         let Some(fb) = fallback.as_ref().filter(|fb| usable(fb)) else { return Err(limit_err(until)) };
