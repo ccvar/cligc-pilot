@@ -1865,15 +1865,11 @@ const REPORT_IN_CHINESE: &str = "给我（运营人员）的说明一律用中�
 
 const STOPPED: &str = "这一轮 AI 被停止了，改到一半的不会上线；要继续就再交给 AI";
 
-// 在主备模型选定之后才填入操作步骤，避免把 Claude 的命令和联网要求传给 Gemini。
+// 在主备模型选定之后才填入操作步骤：只有 Claude 能联网核实，别的模型按断网写。
 const EDIT_STEPS: &str = "[[pilot:edit-steps]]";
 const FIX_STEPS: &str = "[[pilot:fix-steps]]";
 fn edit_prompt(message: String, brain: &str, build: &str, checks: &[String]) -> String {
     if !message.contains(EDIT_STEPS) && !message.contains(FIX_STEPS) { return message }
-    if brain == "antigravity" {
-        let steps = "仅用工作区文件工具查找、读取和编辑文件。不要调用终端、Git、联网或外部工具。直接保存修改，Pilot 负责检查、构建和提交。费率和规则只引用站内可核实的资料，无法核实的不要写，说明缺少的依据。";
-        return message.replace(EDIT_STEPS, steps).replace(FIX_STEPS, steps);
-    }
     let build = if build.is_empty() { "无需构建" } else { build };
     let checks = if checks.is_empty() { String::new() } else { format!("和检查（{}）", checks.join("、")) };
     let web = if brain == "claude" {
@@ -1916,11 +1912,11 @@ async fn run_conversation_with(ctx: &Ctx, site: &Site, perm: &str, work_dir: &st
         return Err(format!("{reason}，未改动文件，重试前额度已用完：{why}"));
     }
     if ctx.state().site_jobs.is_canceled(&site.id) { return Err("已取消".into()) }
-    ctx.state().site_jobs.line(&ctx.app, &site.id, &format!("{reason}，工作区未改动，仅用文件工具重试一次"));
-    let retry = format!("{message}\n上次未完成。请直接使用文件工具读取并编辑目标文件，不要执行命令。无法完成时请说明具体原因。");
+    ctx.state().site_jobs.line(&ctx.app, &site.id, &format!("{reason}，工作区未改动，提醒它哪些操作不能用后重试一次"));
+    let retry = format!("{message}\n上次未完成，有工具请求被拒绝了：推送、部署、删除文件、联网和工作区外的命令都不能用。请用文件工具编辑目标文件，构建和提交照常在工作区里跑。无法完成时请说明具体原因。");
     let result = run_model_once(ctx, site, perm, work_dir, retry, model).await.map_err(|e| {
         // 权限问题已经原地重试过，不再作为临时中断把整条任务重新排队。
-        if e.contains(crate::acp::MANAGED_DENIED) { format!("仅用文件工具重试后仍未完成，{e}") } else { e }
+        if e.contains(crate::acp::MANAGED_DENIED) { format!("重试后仍未完成，{e}") } else { e }
     })?;
     if result.1.messages.last().is_some_and(|m| m.role == "assistant" && m.text.trim().is_empty()) && unchanged_worktree(dir, &base).await {
         return Err(format!("{reason}，重试后仍为空回复，未改动文件"));
@@ -2560,26 +2556,7 @@ async fn content_apply(ctx: &Ctx, site: &Site, job: &Job, item_id: &str) -> Resu
     Ok(if rep.hard.is_empty() { "正文已写入线上，线上验收通过".into() } else { format!("正文已写入线上，但线上验收有问题要你核对：{}", rep.hard.join("；")) })
 }
 
-/// 只能改文件、不能跑命令的模型（Antigravity 按 edit_prompt 只用文件工具）
-fn file_only(brain: &str) -> bool {
-    brain == "antigravity"
-}
-
-/// 修构建这一轮常要跑站点自己的命令（dzpto 的 `npm run content:dates` 重算页面指纹和日期，构建里 `--check` 不过就是缺这一步）：
-/// 主模型只能改文件时，有能跑命令、现在能用的备用模型就交给它；没有就还是主模型（它会在说明里写缺哪条命令）
-async fn run_shell_round(ctx: &Ctx, site: &Site, work_dir: &str, message: String) -> Result<(String, crate::convo::Conversation), String> {
-    if let Ok((primary, Some(fb))) = models_for(site, &ctx.state().data_dir) {
-        if file_only(&primary.0) && !file_only(&fb.0) && usable(&fb) {
-            ctx.state().site_jobs.line(&ctx.app, &site.id, &format!("主模型 {} 只能改文件、不能跑命令，修构建这一轮交给备用模型 {}", model_label(&primary), model_label(&fb)));
-            return run_fallback(ctx, site, "auto", work_dir, message, &fb).await;
-        }
-    }
-    run_conversation(ctx, site, "auto", work_dir, message).await
-}
-
-/// shell：这一轮要跑命令才修得好（修构建），见 `run_shell_round`
-#[allow(clippy::too_many_arguments)]
-async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Path, msg: String, label: &str, commit: &str, shell: bool) -> Result<(), String> {
+async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Path, msg: String, label: &str, commit: &str) -> Result<(), String> {
     let site_dir = ctx.site_dir(&site.id);
     let before = crate::site_git::head_sha(wt).await;
     // 一条任务里最多再跑三轮 AI（修构建、重写、补链接）：每轮前都看额度，别一条就把本周的 token 花光
@@ -2591,7 +2568,7 @@ async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Pat
 最后另起一段，用两三句中文说明这次改了什么（{lang}）。",
         lang = REPORT_IN_CHINESE,
     );
-    let (_, conv) = if shell { run_shell_round(ctx, site, &wt.to_string_lossy(), msg).await? } else { run_conversation(ctx, site, "auto", &wt.to_string_lossy(), msg).await? };
+    let (_, conv) = run_conversation(ctx, site, "auto", &wt.to_string_lossy(), msg).await?;
     if job.canceled() {
         return Err("已取消".into());
     }
@@ -2757,7 +2734,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
 - 如果是本机环境问题（网络、代理、缺命令），和这次改动无关，就不要改文件，在说明里写清楚。\n",
                 title = item.opp.title,
             );
-            fix_round(ctx, site, job, item, &wt, msg, "构建没过后修复", "ops: fix checks", true).await?;
+            fix_round(ctx, site, job, item, &wt, msg, "构建没过后修复", "ops: fix checks").await?;
             return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
         }
     }
@@ -2889,7 +2866,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
                 title = item.opp.title,
                 pages = lonely.join("、"),
             );
-            fix_round(ctx, site, job, item, &wt, msg, "补站内链接", "ops: link new page", false).await?;
+            fix_round(ctx, site, job, item, &wt, msg, "补站内链接", "ops: link new page").await?;
             return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
         }
         if !lonely.is_empty() && level >= 5 && rules.lets("orphan") {
@@ -2928,7 +2905,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
 只改这些链接，不要改别的内容，不要改依赖、构建和部署配置。\n",
                 title = item.opp.title,
             );
-            fix_round(ctx, site, job, item, &wt, msg, "改打不开的站内链接", "ops: fix dead links", false).await?;
+            fix_round(ctx, site, job, item, &wt, msg, "改打不开的站内链接", "ops: fix dead links").await?;
             return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
         }
         if !dead.is_empty() {
@@ -3082,7 +3059,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             title = item.opp.title,
             files = files.join("、"),
         );
-        fix_round(ctx, site, job, item, &wt, msg, "质检没过后重写", &format!("ops: revise {} after quality check", path_of(&item.opp.page)), false).await?;
+        fix_round(ctx, site, job, item, &wt, msg, "质检没过后重写", &format!("ops: revise {} after quality check", path_of(&item.opp.page))).await?;
         // 再走一遍：构建、检查、规则、质检（这次 jev_rewritten 已经记上，不会再重写）
         return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
     }
@@ -6422,13 +6399,12 @@ mod tests {
         let render = |brain| edit_prompt(format!("任务\n{EDIT_STEPS}\n（主模型中断）"), brain, "make build", &["go test ./...".into()]);
         let claude = render("claude");
         assert!(claude.contains("go test ./...") && claude.contains("先联网核实"));
+        // Gemini 托管时能在工作区里跑命令（危险命令被 acp 拒绝）：和 Codex 一样自己构建、提交，只是不能联网
         let gemini = render("antigravity");
-        assert!(gemini.contains("工作区文件工具") && gemini.contains("主模型中断"));
-        for forbidden in ["go test", "git add", "make build", "先联网核实", EDIT_STEPS] {
-            assert!(!gemini.contains(forbidden));
-        }
+        assert!(gemini.contains("make build") && gemini.contains("git commit") && gemini.contains("主模型中断") && gemini.contains("没法联网"));
+        assert!(!gemini.contains("先联网核实") && !gemini.contains(EDIT_STEPS));
         assert!(!render("codex").contains("先联网核实"));
-        assert!(!edit_prompt(FIX_STEPS.into(), "antigravity", "make build", &[]).contains("git commit"));
+        assert!(edit_prompt(FIX_STEPS.into(), "antigravity", "make build", &[]).contains("git commit"));
         assert_eq!(persistent_failure("Your organization has disabled Claude subscription access for Claude Code"), Some("所在组织已禁用 Claude Code 订阅访问"));
     }
 

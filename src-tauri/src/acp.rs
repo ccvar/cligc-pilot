@@ -86,6 +86,11 @@ fn antigravity_managed_permission(
     mode: PermMode,
 ) -> bool {
     let tool = &params["toolCall"];
+    // 托管时可以跑命令（构建、站点自己的生成脚本、git commit），和无人值守的 Claude 用同一份危险清单
+    // （推送、部署、删文件、外发、连服务器、读密钥，见 permit::is_dangerous）；还要在这次任务的工作区里跑
+    if matches!(tool["name"].as_str(), Some("run_command" | "run_terminal_command")) {
+        return mode != PermMode::Plan && managed_command_ok(&tool["rawInput"], work_dir);
+    }
     let write = match (tool["kind"].as_str(), tool["name"].as_str()) {
         (Some("read" | "search"), Some(
             "read_file" | "view_file" | "list_dir" | "grep_search" | "find_by_name"
@@ -118,6 +123,47 @@ fn antigravity_managed_permission(
         !write || (path != root
             && (!relative.starts_with(".pilot") || relative.starts_with(".pilot/content"))
             && !crate::api_agent::executes_code(relative))
+    })
+}
+
+/// 托管的 Antigravity 想跑的命令能不能放行：不在危险清单里；工作目录在这次任务的工作区里；
+/// 命令里写到的绝对路径、`..` 路径不出工作区（系统程序、/tmp、/dev/null 除外），不碰家目录
+fn managed_command_ok(raw: &serde_json::Value, work_dir: &Path) -> bool {
+    let Some(cmd) = raw.get("CommandLine").or_else(|| raw.get("command")).and_then(|s| s.as_str()) else { return false };
+    if cmd.trim().is_empty() || crate::permit::is_dangerous(cmd) || cmd.contains("$HOME") || cmd.contains("${HOME}") {
+        return false;
+    }
+    let Ok(root) = work_dir.canonicalize() else { return false };
+    let inside = |p: &Path| {
+        // 还不存在的路径（要新建的文件）：看它最近的已有上级
+        let mut probe = p.to_path_buf();
+        loop {
+            if let Ok(c) = probe.canonicalize() { return c.starts_with(&root) }
+            if !probe.pop() { return false }
+        }
+    };
+    for key in ["Cwd", "cwd", "WorkingDirectory", "Directory"] {
+        if let Some(d) = raw.get(key).and_then(|s| s.as_str()).filter(|d| !d.trim().is_empty()) {
+            if !inside(&root.join(d)) {
+                return false;
+            }
+        }
+    }
+    const SYSTEM: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "/tmp", "/private/tmp", "/usr/", "/bin/", "/opt/homebrew/"];
+    let seps = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '=' | '`');
+    cmd.split(seps).filter(|t| !t.is_empty()).all(|t| {
+        if t.starts_with('~') {
+            return false;
+        }
+        if t.starts_with("..") {
+            return inside(&root.join(t));
+        }
+        if !t.starts_with('/') || SYSTEM.iter().any(|s| t == s.trim_end_matches('/') || t.starts_with(s)) {
+            return true;
+        }
+        // 正则、sed 表达式这类以 / 开头但不是路径的（/^title/）：第一段在磁盘上不存在就不当路径
+        let first = t.trim_start_matches('/').split('/').next().unwrap_or("");
+        first.is_empty() || !Path::new("/").join(first).exists() || inside(Path::new(t))
     })
 }
 
@@ -1290,8 +1336,20 @@ mod tests {
         });
         assert!(antigravity_managed_permission(&read("index.html"), &work, PermMode::Plan));
         assert!(!antigravity_managed_permission(&read("../outside.html"), &work, PermMode::Ask));
-        let command = json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "git status"}}});
-        assert!(!antigravity_managed_permission(&command, &work, PermMode::Ask));
+        let command = |c: &str| json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": c}}});
+        // 工作区里的构建、生成脚本、提交放行；计划档不跑命令
+        for c in ["git status", "npm run content:dates -- --reword && npm run build", "node scripts/page-dates.mjs --check 2>/dev/null", "git add -A && git commit -m 'ops: x'", "grep -n '/^title/' src/a.md", "ls /tmp"] {
+            assert!(antigravity_managed_permission(&command(c), &work, PermMode::Ask), "{c}");
+        }
+        assert!(!antigravity_managed_permission(&command("git status"), &work, PermMode::Plan));
+        // 推送、部署、删文件、外发、出工作区、家目录照旧拒绝
+        let outside = t.path().to_string_lossy().to_string();
+        for c in ["git push origin main", "npx wrangler pages deploy dist", "rm -rf src", "curl https://x.com", "ssh root@host", "cat ~/.zshrc", "ls $HOME", "cd ../ && ls", &format!("ls {outside}"), "ls /Users"] {
+            assert!(!antigravity_managed_permission(&command(c), &work, PermMode::Ask), "{c}");
+        }
+        let cwd = |d: &str| json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "npm run build", "Cwd": d}}});
+        assert!(antigravity_managed_permission(&cwd(&work.to_string_lossy()), &work, PermMode::Ask));
+        assert!(!antigravity_managed_permission(&cwd(&outside), &work, PermMode::Ask));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(t.path(), work.join("escape")).unwrap();
