@@ -2560,7 +2560,26 @@ async fn content_apply(ctx: &Ctx, site: &Site, job: &Job, item_id: &str) -> Resu
     Ok(if rep.hard.is_empty() { "正文已写入线上，线上验收通过".into() } else { format!("正文已写入线上，但线上验收有问题要你核对：{}", rep.hard.join("；")) })
 }
 
-async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Path, msg: String, label: &str, commit: &str) -> Result<(), String> {
+/// 只能改文件、不能跑命令的模型（Antigravity 按 edit_prompt 只用文件工具）
+fn file_only(brain: &str) -> bool {
+    brain == "antigravity"
+}
+
+/// 修构建这一轮常要跑站点自己的命令（dzpto 的 `npm run content:dates` 重算页面指纹和日期，构建里 `--check` 不过就是缺这一步）：
+/// 主模型只能改文件时，有能跑命令、现在能用的备用模型就交给它；没有就还是主模型（它会在说明里写缺哪条命令）
+async fn run_shell_round(ctx: &Ctx, site: &Site, work_dir: &str, message: String) -> Result<(String, crate::convo::Conversation), String> {
+    if let Ok((primary, Some(fb))) = models_for(site, &ctx.state().data_dir) {
+        if file_only(&primary.0) && !file_only(&fb.0) && usable(&fb) {
+            ctx.state().site_jobs.line(&ctx.app, &site.id, &format!("主模型 {} 只能改文件、不能跑命令，修构建这一轮交给备用模型 {}", model_label(&primary), model_label(&fb)));
+            return run_fallback(ctx, site, "auto", work_dir, message, &fb).await;
+        }
+    }
+    run_conversation(ctx, site, "auto", work_dir, message).await
+}
+
+/// shell：这一轮要跑命令才修得好（修构建），见 `run_shell_round`
+#[allow(clippy::too_many_arguments)]
+async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Path, msg: String, label: &str, commit: &str, shell: bool) -> Result<(), String> {
     let site_dir = ctx.site_dir(&site.id);
     let before = crate::site_git::head_sha(wt).await;
     // 一条任务里最多再跑三轮 AI（修构建、重写、补链接）：每轮前都看额度，别一条就把本周的 token 花光
@@ -2572,7 +2591,7 @@ async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Pat
 最后另起一段，用两三句中文说明这次改了什么（{lang}）。",
         lang = REPORT_IN_CHINESE,
     );
-    let (_, conv) = run_conversation(ctx, site, "auto", &wt.to_string_lossy(), msg).await?;
+    let (_, conv) = if shell { run_shell_round(ctx, site, &wt.to_string_lossy(), msg).await? } else { run_conversation(ctx, site, "auto", &wt.to_string_lossy(), msg).await? };
     if job.canceled() {
         return Err("已取消".into());
     }
@@ -2738,7 +2757,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
 - 如果是本机环境问题（网络、代理、缺命令），和这次改动无关，就不要改文件，在说明里写清楚。\n",
                 title = item.opp.title,
             );
-            fix_round(ctx, site, job, item, &wt, msg, "构建没过后修复", "ops: fix checks").await?;
+            fix_round(ctx, site, job, item, &wt, msg, "构建没过后修复", "ops: fix checks", true).await?;
             return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
         }
     }
@@ -2787,10 +2806,20 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             known.push(a);
         }
     }
+    // 删掉的推荐内容在改动后的同一个文件里还有（重复提了两遍、删了一遍）：不算删掉
+    let mut kept = Vec::new();
+    if level >= 5 {
+        for (file, a) in crate::managed::removed_money_atoms(&money_diff).into_iter().take(40) {
+            if crate::site_git::git(&wt, &["grep", "-q", "-F", "-e", &a, "HEAD", "--", &file], "").await.is_ok_and(|o| o.ok) {
+                kept.push((file, a));
+            }
+        }
+    }
     // 构建脚本每次都会重写的数据文件（比如同步手续费）：AI 跑构建时顺手提交进来的，不算它的改动
     let generated = crate::managed::build_outputs(&site.app_dir(&wt));
     let mut rules = managed.rules(&site.ops.content_code);
     rules.known = &known;
+    rules.kept = &kept;
     rules.generated = &generated;
     // 构建、检查、部署会跑到的脚本：scripts/ 里别的辅助脚本只改数据时按内容算
     // 部署命令（VPS 的 ./scripts/publish-production.sh publish）跑到的脚本也算
@@ -2860,7 +2889,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
                 title = item.opp.title,
                 pages = lonely.join("、"),
             );
-            fix_round(ctx, site, job, item, &wt, msg, "补站内链接", "ops: link new page").await?;
+            fix_round(ctx, site, job, item, &wt, msg, "补站内链接", "ops: link new page", false).await?;
             return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
         }
         if !lonely.is_empty() && level >= 5 && rules.lets("orphan") {
@@ -2899,7 +2928,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
 只改这些链接，不要改别的内容，不要改依赖、构建和部署配置。\n",
                 title = item.opp.title,
             );
-            fix_round(ctx, site, job, item, &wt, msg, "改打不开的站内链接", "ops: fix dead links").await?;
+            fix_round(ctx, site, job, item, &wt, msg, "改打不开的站内链接", "ops: fix dead links", false).await?;
             return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
         }
         if !dead.is_empty() {
@@ -3053,7 +3082,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             title = item.opp.title,
             files = files.join("、"),
         );
-        fix_round(ctx, site, job, item, &wt, msg, "质检没过后重写", &format!("ops: revise {} after quality check", path_of(&item.opp.page))).await?;
+        fix_round(ctx, site, job, item, &wt, msg, "质检没过后重写", &format!("ops: revise {} after quality check", path_of(&item.opp.page)), false).await?;
         // 再走一遍：构建、检查、规则、质检（这次 jev_rewritten 已经记上，不会再重写）
         return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
     }
@@ -6369,7 +6398,7 @@ mod tests {
         let diff = g::git_ok(&repo, &["diff", base.as_str(), "HEAD"], "").await.unwrap();
         let outs = crate::managed::build_outputs(&repo);
         assert_eq!(outs, vec!["serif-fonts.json"]);
-        let rules = crate::managed::Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &outs, build_scripts: None, deps: &[], key_uses: &[] };
+        let rules = crate::managed::Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &outs, build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
         let why: Vec<String> = crate::managed::verdict(&diff, &rules).into_iter().map(|b| b.text).collect();
         assert!(why.iter().all(|w| !w.contains("woff2")), "{why:?}");
     }
