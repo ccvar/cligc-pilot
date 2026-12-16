@@ -88,8 +88,12 @@ fn antigravity_managed_permission(
     let tool = &params["toolCall"];
     // 托管时可以跑命令（构建、站点自己的生成脚本、git commit），和无人值守的 Claude 用同一份危险清单
     // （推送、部署、删文件、外发、连服务器、读密钥，见 permit::is_dangerous）；还要在这次任务的工作区里跑
+    // 计划档只读：只放 Pilot 的站点数据工具和只读查看命令（find / ls / grep 这类）
     if matches!(tool["name"].as_str(), Some("run_command" | "run_terminal_command")) {
-        return mode != PermMode::Plan && managed_command_ok(&tool["rawInput"], work_dir);
+        let raw = &tool["rawInput"];
+        let cmd = raw.get("CommandLine").or_else(|| raw.get("command")).and_then(|s| s.as_str()).unwrap_or("");
+        return pilot_site_data_call(cmd)
+            || (managed_command_ok(raw, work_dir) && (mode != PermMode::Plan || read_only_command(cmd)));
     }
     let write = match (tool["kind"].as_str(), tool["name"].as_str()) {
         (Some("read" | "search"), Some(
@@ -123,6 +127,36 @@ fn antigravity_managed_permission(
         !write || (path != root
             && (!relative.starts_with(".pilot") || relative.starts_with(".pilot/content"))
             && !crate::api_agent::executes_code(relative))
+    })
+}
+
+/// Pilot 自己的站点数据工具：`node <数据目录>/tools/site-data.cjs <数据目录>/sites/<站点>/cache …`，只读 Pilot 拉好的 JSON。
+/// 任务说明里让模型用它查查询词等数据（计划、写内容都要），路径在工作区外面，单独认；整条命令不能再接别的
+pub(crate) fn pilot_site_data_call(cmd: &str) -> bool {
+    if cmd.contains([';', '|', '&', '`', '$', '>', '<', '\n']) {
+        return false;
+    }
+    // 路径里有空格（Application Support），模型会给两段路径加双引号：按引号拆成 node / 工具 / 空白 / 缓存目录 / 其余参数
+    let quoted: Vec<&str> = cmd.split('"').collect();
+    let (Some(tool), Some(cache)) = (quoted.get(1), quoted.get(3)) else { return false };
+    let Some(root) = tool.strip_suffix("/tools/site-data.cjs").map(Path::new) else { return false };
+    quoted[0].trim() == "node"
+        && quoted.get(2).is_some_and(|g| g.trim().is_empty())
+        && root.join("sites.json").is_file()
+        && Path::new(cache).strip_prefix(root.join("sites")).is_ok_and(|rest| rest.components().count() == 2 && rest.ends_with("cache"))
+        && !cache.contains("..")
+}
+
+/// 只读的查看命令：每一段（可以用 | 接起来）都是 find / ls / grep / rg / cat / head / tail / wc，find 不带 -exec / -delete
+fn read_only_command(cmd: &str) -> bool {
+    if cmd.contains([';', '&', '`', '>', '\n']) || cmd.contains("$(") {
+        return false;
+    }
+    cmd.split('|').all(|seg| {
+        let mut w = seg.split_whitespace();
+        let first = w.next().unwrap_or("");
+        ["find", "ls", "grep", "rg", "cat", "head", "tail", "wc", "sort", "uniq"].contains(&first)
+            && !seg.contains("-exec") && !seg.contains("-delete") && !seg.contains("-ok") && !seg.contains("-fprint")
     })
 }
 
@@ -546,7 +580,12 @@ async fn drive(
     };
 
     if managed {
-        prompt.push_str("\n\n托管回合只能用文件工具查看和编辑当前工作树。需要修改时用文件编辑工具。Pilot 会在这一轮结束后执行构建检查、提交和上线。请报告改动。");
+        // 和 antigravity_managed_permission 放行的范围一致，别让模型以为不能跑命令（dzpto：被告知只能用文件工具，构建要的生成命令没人跑）
+        prompt.push_str(if mode == PermMode::Plan {
+            "\n\n托管计划回合是只读的：不要修改文件；可以运行 Pilot 的站点数据工具（node …/tools/site-data.cjs）和 find、ls、grep 这类只读命令。"
+        } else {
+            "\n\n托管回合：可以在当前工作树里运行构建、检查、站点自己的脚本和 git add / git commit；推送、部署、删除文件、联网和工作树以外的路径会被拒绝。上线由 Pilot 执行。请报告改动。"
+        });
     }
     send(
         stdin,
@@ -1341,11 +1380,27 @@ mod tests {
         for c in ["git status", "npm run content:dates -- --reword && npm run build", "node scripts/page-dates.mjs --check 2>/dev/null", "git add -A && git commit -m 'ops: x'", "grep -n '/^title/' src/a.md", "ls /tmp"] {
             assert!(antigravity_managed_permission(&command(c), &work, PermMode::Ask), "{c}");
         }
-        assert!(!antigravity_managed_permission(&command("git status"), &work, PermMode::Plan));
         // 推送、部署、删文件、外发、出工作区、家目录照旧拒绝
         let outside = t.path().to_string_lossy().to_string();
         for c in ["git push origin main", "npx wrangler pages deploy dist", "rm -rf src", "curl https://x.com", "ssh root@host", "cat ~/.zshrc", "ls $HOME", "cd ../ && ls", &format!("ls {outside}"), "ls /Users"] {
             assert!(!antigravity_managed_permission(&command(c), &work, PermMode::Ask), "{c}");
+        }
+        // 计划档：只读命令和 Pilot 的站点数据工具放行，构建、提交不放
+        for c in ["find src -maxdepth 4 -not -path '*/.*' | sort", "grep -rn title src | head -20"] {
+            assert!(antigravity_managed_permission(&command(c), &work, PermMode::Plan), "{c}");
+        }
+        for c in ["npm run build", "find . -delete", "git commit -m x", "ls > a.txt"] {
+            assert!(!antigravity_managed_permission(&command(c), &work, PermMode::Plan), "{c}");
+        }
+        let data = t.path().join("Pilot Data");
+        std::fs::create_dir_all(data.join("sites/abc/cache")).unwrap();
+        std::fs::write(data.join("sites.json"), "[]").unwrap();
+        let d = data.to_string_lossy();
+        let call = format!("node \"{d}/tools/site-data.cjs\" \"{d}/sites/abc/cache\" opportunities --limit 20");
+        assert!(antigravity_managed_permission(&command(&call), &work, PermMode::Plan));
+        assert!(antigravity_managed_permission(&command(&call), &work, PermMode::Ask));
+        for bad in [format!("{call}; rm -rf ~"), format!("node \"{d}/tools/site-data.cjs\" \"{d}/../cache\" summary"), format!("node \"{d}/tools/x.cjs\" \"{d}/sites/abc/cache\" summary"), format!("node \"/tmp/tools/site-data.cjs\" \"/tmp/sites/abc/cache\" summary")] {
+            assert!(!antigravity_managed_permission(&command(&bad), &work, PermMode::Plan), "{bad}");
         }
         let cwd = |d: &str| json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "npm run build", "Cwd": d}}});
         assert!(antigravity_managed_permission(&cwd(&work.to_string_lossy()), &work, PermMode::Ask));
