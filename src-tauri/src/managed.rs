@@ -980,6 +980,19 @@ pub fn declared_deps(app_dir: &Path) -> Vec<String> {
 }
 
 /// 新加的代码里不该自动上线的写法：读环境变量 / 密钥、调外部服务、执行命令、动态执行、引入新的外部包。
+/// 这一行里有没有不是「写死的本地相对路径」的动态 import：拼出来的、变量、包名、node: 模块、网址都算
+fn foreign_dynamic_import(t: &str) -> bool {
+    t.match_indices("import(").any(|(i, _)| {
+        let rest = t[i + "import(".len()..].trim_start();
+        let Some(q) = rest.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else { return true };
+        let body = &rest[1..];
+        let Some(end) = body.find(q) else { return true };
+        let spec = &body[..end];
+        let local = (spec.starts_with("./") || spec.starts_with("../")) && !spec.contains("${");
+        !(local && body[end + 1..].trim_start().starts_with(')'))
+    })
+}
+
 pub fn risky_code(line: &str) -> Option<&'static str> {
     let t = line.trim();
     if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
@@ -1023,6 +1036,10 @@ pub fn risky_code(line: &str) -> Option<&'static str> {
         ("os.popen(", "执行命令"),
         ("shutil.rmtree", "删除文件"),
     ] {
+        // 动态 import 一个写死的本仓库相对路径（测试里 `await import("../src/lib/calculators.js")`）：和普通 import 本地文件一样
+        if pat == "import(" && !foreign_dynamic_import(t) {
+            continue;
+        }
         if t.contains(pat) {
             return Some(why);
         }
@@ -1371,7 +1388,12 @@ pub fn build_scripts(app_dir: &Path, commands: &[String]) -> Option<Vec<String>>
     while i < files.len() && i < 200 {
         let f = files[i].clone();
         let base = app_dir.join(&f);
-        if let Ok(src) = std::fs::read_to_string(&base) {
+        if let Ok(raw) = std::fs::read_to_string(&base) {
+            // JS / Python 里注释提到别的脚本（「由 scripts/capture-exchange-shots.mjs 生成」）不是调用：去掉整行注释再找。
+            // shell 脚本里的路径常是拼出来的（"$root/scripts/x.sh"），照原文找
+            let shell = f.ends_with(".sh") || f.ends_with(".bash");
+            let py = f.ends_with(".py");
+            let src: String = if shell { raw } else { raw.lines().filter(|l| { let t = l.trim_start(); !(t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || (py && t.starts_with('#'))) }).collect::<Vec<_>>().join("\n") };
             for c in &candidates {
                 let name = c.rsplit('/').next().unwrap_or(c);
                 if src.contains(name) && !files.iter().any(|x| x.rsplit('/').next() == Some(name)) {
@@ -2976,7 +2998,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 44;
+pub const RULES_V: u32 = 45;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3903,6 +3925,13 @@ mod tests {
         std::fs::write(dir.join("scripts/check.mjs"), "import { rules } from './rules.mjs';").unwrap();
         let b = build_scripts(&dir, &["npm run check".into()]).unwrap();
         assert_eq!(b, vec!["check.mjs".to_string(), "postbuild.mjs".to_string(), "rules.mjs".to_string()]);
+        // dzpto：内容模块的注释里提到截图脚本（「由 scripts/capture-shots.mjs 生成」）不是调用，不算构建会跑到
+        std::fs::write(dir.join("scripts/capture-shots.mjs"), "export const shots = [];").unwrap();
+        std::fs::write(dir.join("scripts/rules.mjs"), "// Written by scripts/capture-shots.mjs\n/*\n * see capture-shots.mjs\n */\nexport const rules = {};").unwrap();
+        assert!(!build_scripts(&dir, &["npm run check".into()]).unwrap().contains(&"capture-shots.mjs".to_string()));
+        std::fs::write(dir.join("scripts/rules.mjs"), "import { shots } from './capture-shots.mjs';").unwrap();
+        assert!(build_scripts(&dir, &["npm run check".into()]).unwrap().contains(&"capture-shots.mjs".to_string()), "真 import 的照样算");
+        std::fs::write(dir.join("scripts/rules.mjs"), "export const rules = {};").unwrap();
         let b: &'static [String] = Box::leak(b.into_boxed_slice());
         let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(b), deps: &[], key_uses: &[], kept: &[] };
         let d = |file: &str, line: &str| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -39 +39,2 @@\n+{line}\n");
@@ -4227,6 +4256,12 @@ mod tests {
         assert_eq!(verdict(&d("src/content/a.md", &["<iframe src=\"https://www.youtube.com/embed/x\"></iframe>"]), &Rules { tier: "open", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] }).len(), 0);
         // .mdx 的 import / export 是构建期代码
         assert!(v(&d("src/content/a.mdx", &["export const d = await (await import('node:' + 'fs')).promises.readFile('/etc/hosts')"])).iter().any(|r| r.contains("动态加载代码")));
+        // 动态 import 写死的本仓库相对路径（测试里常见）和普通 import 一样；拼出来的、变量、包名照样拦
+        assert_eq!(risky_code("  const { estimateLiquidationPrice } = await import(\"../src/lib/calculators.js\");"), None);
+        assert_eq!(risky_code("const m = await import('./data.js')"), None);
+        for bad in ["await import(name)", "await import(`./${x}.js`)", "await import('lodash')", "await import('https://x.com/a.js')", "await import('./a.js' + s)", "import('./a.js'); import(p)"] {
+            assert_eq!(risky_code(bad), Some("动态加载代码"), "{bad}");
+        }
         // 结构化数据的 <script type="application/ld+json"> 不算脚本
         assert!(!v(&d("src/layouts/Base.astro", &["<script type=\"application/ld+json\" set:html={JSON.stringify(ld)} />"])).iter().any(|r| r.contains("插入脚本")));
         assert!(v(&d("public/a.html", &["<script type=\"application/ld+json\" src=\"https://evil/x.js\"></script>"])).iter().any(|r| r.contains("插入脚本")));
