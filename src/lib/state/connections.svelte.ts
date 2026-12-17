@@ -159,11 +159,10 @@ export async function selectConn(id: string) {
   }
   if (isSiteConnId(id)) {
     // 站点：进入站点页（看板 / 待处理 / 部署 / 设置），侧栏是该站的会话。
-    // 站点会话会改代码、可能推送：和 GitHub / CF 一样默认「自动」而非「全自动」。
+    // 站点、GitHub、Cloudflare 都沿用你选的档位（默认全自动）；只有 SSH 远程机器降为「自动」。
     if (switching) {
       app.view = 'site';
       launcher.lSite = '';
-      if (launcher.lPerm === 'full') launcher.lPerm = 'auto';
       if (sites.tab === 'settings') sites.draft = null;
     }
     touchRecent(siteIdOf(id));
@@ -186,17 +185,15 @@ export async function selectConn(id: string) {
     // 只在真正换连接时清输入 + 拨默认档；同连接重选（如刷新）不动用户已填的项目名。
     if (switching) {
       app.cfProjects = []; launcher.lSite = ''; launcher.lStyle = '';
-      if (launcher.lPerm === 'full') launcher.lPerm = 'auto'; // CF 默认「自动」——部署/改 DNS 弹确认，防手滑
     }
     try { const ps = await invoke<string[]>('list_cf_projects', { connId: id }); if (seq === connections.selSeq) app.cfProjects = ps; }
     catch (e) { if (seq === connections.selSeq) say(String(e), 'err'); }
     return;
   }
   if (conn?.kind === 'github') {
-    // GitHub：选仓库再开会话。Codex / Claude 推送、提 PR 都走权限确认，默认「自动」而非「全自动」。
+    // GitHub：选仓库再开会话
     if (switching) {
       launcher.lSite = '';
-      if (launcher.lPerm === 'full') launcher.lPerm = 'auto';
     }
     void loadGhRepos(id);
     return;

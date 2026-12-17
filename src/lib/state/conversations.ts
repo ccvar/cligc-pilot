@@ -23,7 +23,6 @@ export function newChat() {
     // 还没进具体站点：默认选最近用过的站点（没有就第一个），左下角可换
     const ids = new Set(sites.list.map((s) => s.id));
     if (!ids.has(launcher.lSite)) launcher.lSite = sites.recent.find((id) => ids.has(id)) ?? sites.list[0]?.id ?? '';
-    if (launcher.lPerm === 'full') launcher.lPerm = 'auto';
   }
   // 远程连接没有启动页：新对话＝把底部对话面板腾空（工作台留在原地，终端不断）。
   // 它不换「页面」，所以必须给点看得见的反馈：把面板打开并把光标放进输入框。

@@ -241,7 +241,7 @@ export async function startChat(opts: { perm?: string } = {}) {
     return;
   }
   const taskType: TaskType = site ? 'site' : app.isSshConn ? 'remote' : app.isCfConn ? 'sitebuild' : app.isGhConn ? 'repo' : 'workspace';
-  launcher.prefs.brain = launcher.lBrain; launcher.prefs.model = launcher.lModel; launcher.prefs.perm = launcher.lPerm; launcher.prefs.effort = launcher.lEffort; savePrefs(launcher.prefs);
+  launcher.prefs.brain = launcher.lBrain; launcher.prefs.model = launcher.lModel; if (!app.isSshConn) launcher.prefs.perm = launcher.lPerm; /* SSH 是降过档的，不当成默认 */ launcher.prefs.effort = launcher.lEffort; savePrefs(launcher.prefs);
   const model = launcher.lModel;
   const perm = opts.perm || launcher.lPerm;
   // CF 建站：把所选视觉风格的 tokens 指令拼进首条消息（可见、可追溯）。
