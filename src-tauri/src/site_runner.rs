@@ -3545,6 +3545,49 @@ fn shipped_for(rider: &QueueItem, sh: &Shipped) -> Shipped {
     own
 }
 
+/// 页面文件名末尾的语言后缀（guide.en.html → guide.en → guide）：Go 这类站一篇文章按语言放几份模板
+fn strip_lang_suffix(stem: &str) -> String {
+    match stem.rsplit_once('.') {
+        Some((n, l)) if !n.is_empty() && (2..=5).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphabetic() || c == '-' || c == '_') => n.to_string(),
+        _ => stem.to_string(),
+    }
+}
+
+/// 新建页面文件的名字能对上的 sitemap 网址（最多 10 个）。太短的名字和 index 不认，免得认领到同名的老页面
+fn sitemap_new_pages(new_files: &[&str], locs: &[String]) -> Vec<String> {
+    let stems: HashSet<String> = new_files.iter().filter(|f| crate::managed::is_page_file(f)).map(|f| strip_lang_suffix(&page_stem(f))).filter(|s| s.chars().count() >= 4 && s != "index").collect();
+    locs.iter().filter(|u| stems.contains(&page_stem(u))).take(10).cloned().collect()
+}
+
+/// 服务端渲染的站（Go 这类）没有构建产物可比，AI 又没在回复里报新页面（excxf 的 USDC 提币网络指南）：
+/// 上线后到线上 sitemap 里按这次新建的页面文件名找它的网址，补进新页面——卡片上有链接，复查、收录跟踪也带上它。
+/// 只认线上 sitemap 真列出来的网址，不猜
+async fn live_new_pages(ctx: &Ctx, site: &Site, item_id: &str, job: &Job) {
+    let site_dir = ctx.site_dir(&site.id);
+    let Some(item) = site_ops::load_queue(&site_dir).into_iter().find(|i| i.id == item_id) else { return };
+    if !item.new_pages.is_empty() || site.domain.is_empty() || item.base_sha.is_empty() || item.head_sha.is_empty() {
+        return;
+    }
+    let Ok(dir) = crate::site_git::code_dir(site, None) else { return };
+    let names = crate::site_git::git_ok(&dir, &["diff", "--name-only", "--diff-filter=A", &item.base_sha, &item.head_sha], "").await.unwrap_or_default();
+    let files: Vec<&str> = names.lines().filter(|f| crate::managed::is_page_file(f)).collect();
+    if files.is_empty() {
+        return;
+    }
+    let locs = crate::site_verify::sitemap_locs(&crate::site_verify::client(), &site.domain).await;
+    let found = sitemap_new_pages(&files, &locs);
+    if found.is_empty() {
+        return;
+    }
+    job.line(&format!("线上 sitemap 里找到这次新建的页面：{}", found.iter().map(|u| path_of(u)).collect::<Vec<_>>().join("、")));
+    let _ = site_ops::update_item(&site_dir, item_id, now(), |i| {
+        if i.new_pages.is_empty() {
+            i.new_pages = found.clone();
+        }
+    });
+    ctx.emit_queue(&site.id);
+}
+
 /// 页面文件或网址路径的「名字」：去掉扩展名的末段；index 取上一级目录名（src/pages/foo/index.astro 和 /foo/ 都是 foo）
 fn page_stem(p: &str) -> String {
     let segs: Vec<&str> = p.trim_end_matches('/').split('/').filter(|s| !s.is_empty()).collect();
@@ -3857,6 +3900,7 @@ pub async fn accept(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: bool
         for r in &ride {
             record_shipped(ctx, site, &r.id, &shipped_for(r, &sh))?;
         }
+        live_new_pages(ctx, site, item_id, job).await;
         return Ok(format!("{}{}", if sh.url.is_empty() { "已上线".to_string() } else { format!("已上线 {}", sh.url) }, ride_note(&ride)));
     }
     if item.status != "proposed" {
@@ -3922,6 +3966,7 @@ pub async fn accept(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: bool
     for r in &ride {
         record_shipped(ctx, site, &r.id, &shipped_for(r, &sh))?;
     }
+    live_new_pages(ctx, site, item_id, job).await;
     if auto {
         ctx.notify(&format!("{} · 已自动上线", site.name), &item.opp.title);
     }
@@ -4255,6 +4300,7 @@ pub async fn accept_many(ctx: &Ctx, site: &Site, job: &Job, ids: &str) -> Result
         Ok(sh) => {
             for (i, _) in &merged {
                 record_shipped(ctx, site, &i.id, &sh)?;
+                live_new_pages(ctx, site, &i.id, job).await;
             }
             for r in &ride {
                 record_shipped(ctx, site, &r.id, &sh)?;
@@ -5156,6 +5202,9 @@ async fn watch(ctx: &Ctx, site: &Site, job: &Job) -> Result<String, String> {
     // 停止托管的站点、不在方案里的站点也复查，但不替人回滚
     let auto_plan = group_rules(ctx, site).is_some_and(|g| g.autonomy == "auto" && g.active_for(&site.id));
     for i in due {
+        // 上线时 sitemap 还没刷新、或更早上线的条目：复查前再找一次新页面的网址
+        live_new_pages(ctx, site, &i.id, job).await;
+        let i = site_ops::load_queue(&site_dir).into_iter().find(|x| x.id == i.id).unwrap_or(i);
         // 和上线时一样多等几次（最多 5 分钟多）：复查撞上 CDN / 源站抖动不能把当天上线的全回滚。
         // 上线时「新内容已生效」没过的，复查时再对照一次：线上有了，这条待核对就跟着没了。
         // 上线时过了的不再对照（隔了几小时别的改动可能已经改掉那段话）
@@ -6229,6 +6278,18 @@ mod dirty_advice_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn server_site_new_pages_come_from_the_live_sitemap() {
+        // excxf：Go 站按语言放两份模板，线上网址是 /zh/guides/<slug>/、/en/guides/<slug>/
+        let files = ["internal/web/guides/usdc-withdrawal-network-fees.en.html", "internal/web/guides/usdc-withdrawal-network-fees.zh.html", "internal/web/guides_data.go"];
+        let locs: Vec<String> = ["https://excxf.com/zh/guides/usdc-withdrawal-network-fees/", "https://excxf.com/en/guides/usdc-withdrawal-network-fees/", "https://excxf.com/en/guides/usdt-trc20-erc20-bep20/", "https://excxf.com/en/"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(sitemap_new_pages(&files, &locs), locs[..2].to_vec());
+        // index、太短的名字不认；sitemap 里没有就是没有
+        assert!(sitemap_new_pages(&["src/pages/en/index.astro", "content/faq.md"], &["https://x.com/en/".to_string(), "https://x.com/faq/".to_string()]).is_empty());
+        assert_eq!(strip_lang_suffix("guide.zh-cn"), "guide");
+        assert_eq!(strip_lang_suffix("v1.2"), "v1.2");
+    }
+
     #[test]
     fn fixing_a_broken_main_goes_first() {
         let mk = |id: &str, kind: &str| super::QueueItem { id: id.into(), opp: super::Opportunity { kind: kind.into(), ..Default::default() }, ..Default::default() };

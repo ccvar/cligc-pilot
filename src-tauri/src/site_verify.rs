@@ -176,7 +176,7 @@ fn unreachable(err: &str) -> bool {
     matches!(err, "打不开" | "超时")
 }
 
-fn client() -> reqwest::Client {
+pub(crate) fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::limited(8))

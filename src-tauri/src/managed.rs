@@ -1835,7 +1835,7 @@ pub fn shell_pages(diff: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_page_file(f: &str) -> bool {
+pub(crate) fn is_page_file(f: &str) -> bool {
     ["md", "mdx", "markdown", "html", "htm", "tmpl", "gohtml", "astro"].iter().any(|e| f.ends_with(&format!(".{e}")))
 }
 
