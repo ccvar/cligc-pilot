@@ -2280,6 +2280,9 @@ struct FileDiff {
     /// added 里的这些下标前面隔着没改的行或另一段改动（新文件里不和上一条新加的行挨着）
     added_gaps: Vec<usize>,
     gap: bool,
+    /// 每段连着的改动（中间没有没改的行）在 removed / added 里的起点
+    blocks: Vec<(usize, usize)>,
+    in_block: bool,
 }
 
 /// 这次真正新加的行。页面里有几段一样的代码时，git 会把没动的行显示成「删掉又加上」，这些不算新加的。
@@ -2314,17 +2317,128 @@ fn split_diff(diff: &str) -> Vec<FileDiff> {
             f.deleted = true;
         } else if line.starts_with("@@") || line.starts_with(' ') || line.is_empty() {
             f.gap = true;
+            f.in_block = false;
         } else if line.starts_with("+++") || line.starts_with("---") || line.starts_with("index ") {
-        } else if let Some(a) = line.strip_prefix('+') {
-            if std::mem::take(&mut f.gap) {
-                f.added_gaps.push(f.added.len());
+        } else if line.starts_with('+') || line.starts_with('-') {
+            if !std::mem::replace(&mut f.in_block, true) {
+                f.blocks.push((f.removed.len(), f.added.len()));
             }
-            f.added.push(a.to_string());
-        } else if let Some(r) = line.strip_prefix('-') {
-            f.removed.push(r.to_string());
+            push_change(f, line);
         }
     }
     out
+}
+
+fn push_change(f: &mut FileDiff, line: &str) {
+    if let Some(a) = line.strip_prefix('+') {
+        if std::mem::take(&mut f.gap) {
+            f.added_gaps.push(f.added.len());
+        }
+        f.added.push(a.to_string());
+    } else if let Some(r) = line.strip_prefix('-') {
+        f.removed.push(r.to_string());
+    }
+}
+
+/// 每段连着的改动：（删掉的行，加上的行）
+fn change_blocks(f: &FileDiff) -> Vec<(&[String], &[String])> {
+    let ends: Vec<(usize, usize)> = f.blocks.iter().skip(1).copied().chain([(f.removed.len(), f.added.len())]).collect();
+    f.blocks.iter().zip(ends).map(|(&(r0, a0), (r1, a1))| (&f.removed[r0..r1], &f.added[a0..a1])).collect()
+}
+
+/// JS / TS 代码切成记号：字符串（连引号原样）、标识符 / 数字、单个标点；`//` 后面的注释不要。
+/// 反引号、块注释、`/`（可能是正则）不切，交回 None
+fn js_tokens(lines: &[String]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for line in lines {
+        let mut chars = line.trim().chars().peekable();
+        while let Some(c) = chars.next() {
+            if c.is_whitespace() {
+                continue;
+            }
+            if c == '/' && chars.peek() == Some(&'/') {
+                break;
+            }
+            if c == '`' || c == '/' {
+                return None;
+            }
+            if c == '\'' || c == '"' {
+                let mut tok = String::from(c);
+                let mut closed = false;
+                while let Some(d) = chars.next() {
+                    tok.push(d);
+                    if d == '\\' {
+                        tok.push(chars.next()?);
+                    } else if d == c {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                out.push(tok);
+            } else if c.is_alphanumeric() || c == '_' || c == '$' {
+                let mut tok = String::from(c);
+                while let Some(&d) = chars.peek().filter(|d| d.is_alphanumeric() || **d == '_' || **d == '$') {
+                    tok.push(d);
+                    chars.next();
+                }
+                out.push(tok);
+            } else {
+                out.push(c.to_string());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// 把纯字面量的数组 / 对象（里面只有字符串、数字、true / false / null 和「键: 字面量」）从里往外收成一个 `#`。
+/// 下标 `x["a"]` 不收（前面挨着标识符、括号、字符串），字面量外面的代码和字符串原样留着
+fn collapse_literals(mut t: Vec<String>) -> Vec<String> {
+    let lit = |s: &str| s == "#" || s.starts_with(['"', '\'']) || s.chars().next().is_some_and(|c| c.is_ascii_digit()) || matches!(s, "true" | "false" | "null");
+    let key = |s: &str| s.starts_with(['"', '\'']) || s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    loop {
+        let Some(j) = (0..t.len()).find(|&j| {
+            (t[j] == "]" || t[j] == "}") && {
+                let open = if t[j] == "]" { "[" } else { "{" };
+                t[..j].iter().rposition(|x| matches!(x.as_str(), "[" | "]" | "{" | "}")).is_some_and(|i| t[i] == open)
+            }
+        }) else {
+            return t;
+        };
+        let i = t[..j].iter().rposition(|x| matches!(x.as_str(), "[" | "{")).unwrap_or(0);
+        let prev_ok = i == 0 || matches!(t[i - 1].as_str(), "(" | "[" | "," | "=" | ":" | "?" | "return");
+        let items_ok = t[i + 1..j].split(|x| x == ",").all(|e| match e {
+            [] => true,
+            [v] => lit(v),
+            [m, v] if m == "-" => lit(v),
+            [k, c, v] if c == ":" && t[i] == "{" => key(k) && lit(v),
+            _ => false,
+        });
+        if !(prev_ok && items_ok) {
+            return t;
+        }
+        t.splice(i..=j, ["#".to_string()]);
+    }
+}
+
+/// 一段改动只动了字面量里的数据：删掉的行和加上的行把纯字面量的数组 / 对象收起来以后，记号一个不差。
+/// vsvar 的 make-og.mjs 把一行写完的 `OpenCC.CustomConverter([['賬戶', '帳戶'], …])` 拆成每组一行再加几组对照词：
+/// 调用那几行单看不像数据，但调用本身没变，变的只是传进去的对照表
+fn literal_only_block(removed: &[String], added: &[String]) -> bool {
+    if removed.is_empty() || added.is_empty() {
+        return false;
+    }
+    match (js_tokens(removed), js_tokens(added)) {
+        (Some(r), Some(a)) => collapse_literals(r) == collapse_literals(a),
+        _ => false,
+    }
+}
+
+/// 每段改动要么每行都是数据行（`line_ok`，照调用方原来的规矩），要么只动了字面量里的数据（见 literal_only_block）。.py 不用这条
+fn literal_data_change(f: &FileDiff, line_ok: impl Fn(&str) -> bool) -> bool {
+    !f.file.ends_with(".py") && !f.blocks.is_empty() && change_blocks(f).into_iter().all(|(r, a)| r.iter().chain(a).all(|l| line_ok(l)) || literal_only_block(r, a))
 }
 
 /// 内容数据文件：放在 data / content 目录下的 .ts / .js（很多 Astro 站把文章写成数据文件）。
@@ -2998,7 +3112,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 45;
+pub const RULES_V: u32 = 46;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3109,12 +3223,12 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
         // Python 辅助脚本里的元组 `("图名", "说明", "网址", 1)` 是数据，不是调用（见 py_tuples）
         let py = file.ends_with(".py");
         let folded = if py { f.added.clone() } else { fold_template_strings(&f) };
-        if idle && !f.deleted && (table_data(file) || folded.iter().chain(&f.removed).all(|l| data_line(l) || data_line(&drop_var_interp(l)) || (py && data_line(&py_tuples(l))))) {
+        if idle && !f.deleted && (table_data(file) || folded.iter().chain(&f.removed).all(|l| data_line(l) || data_line(&drop_var_interp(l)) || (py && data_line(&py_tuples(l)))) || literal_data_change(&f, |l| data_line(l) || data_line(&drop_var_interp(l)))) {
             changed += f.added.len().min(f.removed.len()) + f.removed.len();
             new_lines += f.added.len().saturating_sub(f.removed.len());
             continue;
         }
-        let data = (data_file(file) || content_json(file)) && f.added.iter().chain(&f.removed).all(|l| data_line(l));
+        let data = (data_file(file) || content_json(file)) && (f.added.iter().chain(&f.removed).all(|l| data_line(l)) || literal_data_change(&f, data_line));
         // 翻译文件（Go 站的 internal/i18n/locales/en.toml、locales/zh-CN.json 这类）：只改了「键 = 文字」的行，
         // 就是页面上的标题、描述、正文，按内容算；占位符变了、删了条目、文字里写脚本，照样留给你确认
         let locale = !f.deleted && locale_file(file) && f.added.iter().chain(&f.removed).all(|l| locale_kv(file, l).is_some());
@@ -3960,6 +4074,25 @@ mod tests {
         assert!(why(&d("scripts/insert-screenshots.py", py), &Rules { build_scripts: Some(&b2), ..r }).contains("构建 / 检查 / 部署会跑到的脚本"));
         b2.push("pages.tsv".into());
         assert!(why(&d("scripts/pages.tsv", "a\tb"), &Rules { build_scripts: Some(&b2), ..r }).contains("构建 / 检查 / 部署会跑到的脚本"));
+        // vsvar：make-og.mjs 把一行写完的对照表调用拆成每组一行，再加几组对照词：调用没变，只动了表里的数据，放行
+        let og = |old: &str, new: &[&str]| format!("diff --git a/scripts/make-og.mjs b/scripts/make-og.mjs\n--- a/scripts/make-og.mjs\n+++ b/scripts/make-og.mjs\n@@ -15 +15,{} @@\n-{old}\n{}\n", new.len(), new.iter().map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n"));
+        let old = "const twFix = OpenCC.CustomConverter([['賬戶', '帳戶'], ['平臺', '平台']]);";
+        let split = ["const twFix = OpenCC.CustomConverter([", "  ['賬戶', '帳戶'],", "  ['平臺', '平台'],", "  ['臺灣', '台灣'], // 繁体习惯", "]);"];
+        assert!(verdict(&og(old, &split), &r).is_empty(), "{}", why(&og(old, &split), &r));
+        // 调用、参数里的字符串、下标、变量引用变了：照样拦
+        for bad in [
+            ["const twFix = OpenCC.Converter([", "  ['賬戶', '帳戶'],", "]);"],
+            ["const twFix = OpenCC.CustomConverter([", "  ['賬戶', x],", "]);"],
+            ["const twFix = OpenCC.CustomConverter([", "  [run('a'), '帳戶'],", "]);"],
+            ["const twFix = OpenCC.CustomConverter([['a', 'b']], ", "  globalThis['eval'],", ");"],
+        ] {
+            assert!(why(&og(old, &bad), &r).contains("辅助脚本改了代码"), "{bad:?}");
+        }
+        let exec = |a: &str| format!("diff --git a/scripts/x.mjs b/scripts/x.mjs\n--- a/scripts/x.mjs\n+++ b/scripts/x.mjs\n@@ -1 +1 @@\n-exec('ls', [['a']]);\n+exec('{a}', [['a']]);\n");
+        assert!(why(&exec("rm -rf ."), &r).contains("辅助脚本改了代码"), "调用里的字符串不算数据");
+        // 两段改动之间挪代码：每段单独比，照样拦
+        let moved = "diff --git a/scripts/x.mjs b/scripts/x.mjs\n--- a/scripts/x.mjs\n+++ b/scripts/x.mjs\n@@ -1 +1 @@\n-run();\n+check();\n@@ -9 +9 @@\n-check();\n+run();\n";
+        assert!(why(moved, &r).contains("辅助脚本改了代码"));
         // dzpto：文章写在 src/content/hans/guides.js 里，生成 llms.txt 的构建脚本 import 它。只加数据行：按内容算；加代码照样拦
         b2.push("guides.js".into());
         assert!(verdict(&d("src/content/hans/guides.js", "    title: \"OKX 和币安手续费差多少\","), &Rules { build_scripts: Some(&b2), ..r }).is_empty());
