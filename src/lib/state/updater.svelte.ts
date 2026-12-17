@@ -1,5 +1,5 @@
 import { getVersion } from '@tauri-apps/api/app';
-import { check as checkUpdate } from '@tauri-apps/plugin-updater';
+import { check as checkUpdate, type Update } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { isMainWindow } from './env';
 import { say, confirmDialog } from './app.svelte.js';
@@ -30,7 +30,8 @@ function sameUpdateVersion(a: string, b: string): boolean {
 }
 
 // 只检查并释放 updater 资源句柄；主窗口统一调度，连接子窗口不重复请求更新源。
-export async function checkPilotUpdate(silent = true) {
+// prompt：用户手动点「检查更新」时，查到新版本直接弹确认框下载安装，不用再点一次「更新到 x」
+export async function checkPilotUpdate(silent = true, prompt = false) {
   if (!isMainWindow || updater.updBusy || updater.pilotUpdateStatus === 'checking') return;
   updater.pilotUpdateStatus = 'checking';
   updater.pilotUpdateError = '';
@@ -48,6 +49,7 @@ export async function checkPilotUpdate(silent = true) {
     updater.pilotReleaseNotes = upd.body || '';
     updater.pilotPublishedAt = upd.date || '';
     updater.pilotUpdateStatus = 'available';
+    if (prompt) { await installPilotUpdate(upd); return; }
     try { await upd.close(); } catch { /* */ }
   } catch (e) {
     updater.updateCheckedAt = Date.now();
@@ -57,7 +59,7 @@ export async function checkPilotUpdate(silent = true) {
   }
 }
 
-async function installPilotUpdate() {
+async function installPilotUpdate(found: Update | null = null) {
   if (!isMainWindow) { say('请在 Pilot 主窗口中更新客户端', 'err'); return; }
   if (updater.updBusy) return;
   updater.updBusy = true; updater.updMsg = '检查中…'; updater.updPct = -1;
@@ -65,7 +67,7 @@ async function installPilotUpdate() {
   let installed = false;
   let upd: Awaited<ReturnType<typeof checkUpdate>> = null;
   try {
-    upd = await checkUpdate();
+    upd = found ?? await checkUpdate();
     updater.updateCheckedAt = Date.now();
     if (!upd) {
       updater.updAvail = ''; updater.updMsg = '已是最新版本'; updater.pilotUpdateStatus = 'current';

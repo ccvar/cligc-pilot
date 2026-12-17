@@ -87,7 +87,7 @@ export function initAppMenu() {
     if (!isMainWindow) return;
     const un = listen<string>('app-menu', (e) => {
       // 检查更新：打开设置，结果显示在设置底部的版本行
-      if (e.payload === 'update') { openConnectionSetup(); void checkPilotUpdate(false); }
+      if (e.payload === 'update') { openConnectionSetup(); void checkPilotUpdate(false, true); }
       else if (e.payload === 'settings') openConnectionSetup();
     });
     return () => void un.then((f) => f());

@@ -361,7 +361,7 @@
           </button>
         {:else}
           {@const busy = updater.updBusy || updater.pilotUpdateStatus === 'checking'}
-          <button class="btn small ghost bare about-update-entry" onclick={() => void checkPilotUpdate(false)} disabled={!isMainWindow || busy}>
+          <button class="btn small ghost bare about-update-entry" onclick={() => void checkPilotUpdate(false, true)} disabled={!isMainWindow || busy}>
             {#if busy}<span class="wr-spin"></span>{:else}<UpdateIcon size={14} />{/if}
             <span>{updater.updBusy ? '更新中…' : busy ? '检查中…' : '检查更新'}</span>
           </button>
