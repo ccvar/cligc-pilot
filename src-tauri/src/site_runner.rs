@@ -1155,8 +1155,9 @@ async fn work_queue(ctx: &Ctx, site: &Site, job: &Job, trigger: &str) -> (usize,
     }
     // 已经有改好的条目因为本地文件夹不干净上不了线：先别让 AI 接着改新的，不然越堆越多、白花额度；文件夹干净了调度会先把卡住的接着上线
     if rules.is_some() && site.source == "local" {
-        let stuck = site_ops::load_queue(&site_dir).iter().filter(|i| i.status == "proposed" && i.verdict.starts_with("自动上线失败：站点文件夹")).count();
-        if stuck > 0 && !local_ready_now(site).await {
+        let stuck_items: Vec<QueueItem> = site_ops::load_queue(&site_dir).into_iter().filter(|i| i.status == "proposed" && i.verdict.starts_with("自动上线失败：站点文件夹")).collect();
+        let stuck = stuck_items.len();
+        if stuck > 0 && !local_ready_now(site, stuck_items.first().map(|i| i.branch.as_str())).await {
             let why = format!("站点文件夹有你没提交的改动（或不在 {} 分支），已有 {stuck} 条改好的等着上线，这一轮先不让 AI 改新的", site.default_branch);
             job.line(&why);
             return (0, vec![why], None);
@@ -4026,6 +4027,9 @@ async fn merge_item(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem) -> Resu
         }
         _ => {
             let main = crate::site_git::code_dir(site, None)?;
+            if crate::site_git::current_branch(&main).await == site.default_branch {
+                settle_incoming(&main, &item.branch, job).await;
+            }
             if let Some(why) = local_not_ready(site, &main, &site_dir).await {
                 return Err(format!("{why}。{FOLDER_WAIT}"));
             }
@@ -5807,6 +5811,44 @@ async fn revert_generated(site: &Site, wt: &Path, base: &str) -> Vec<String> {
 pub const LOCAL_NOT_READY: &str = "站点文件夹没准备好：";
 const FOLDER_WAIT: &str = "处理好后再上线；托管里自动上线的条目，文件夹干净了 Pilot 会自己接着上线（Pilot 不会动你正在改的东西）";
 
+/// 文件夹里没提交的文件和这次要合并的分支上一模一样（ucneo：在主文件夹里构建过一次，gen-hant 把繁体版重新生成了，
+/// 生成的正好是这条分支提交的内容）：合并带进来的就是这些字节，你的东西一点不会丢。
+/// 没提交的已跟踪文件得全部对得上；分支新加、文件夹里也有（没跟踪）的文件也得一样，不然合并会报「会被覆盖」。
+/// 返回 (要还原的已跟踪文件, 要挪走的没跟踪文件)；有一个对不上就是 None
+async fn dirty_matches_incoming(main: &Path, branch: &str) -> Option<(Vec<String>, Vec<String>)> {
+    if branch.is_empty() {
+        return None;
+    }
+    let tracked: Vec<String> = crate::site_git::git_ok(main, &["-c", "core.quotepath=off", "diff", "--name-only", "HEAD"], "").await.ok()?.lines().map(str::trim).filter(|f| !f.is_empty()).map(str::to_string).collect();
+    if tracked.is_empty() {
+        return None;
+    }
+    let added: HashSet<String> = crate::site_git::git_ok(main, &["-c", "core.quotepath=off", "diff", "--name-only", "--diff-filter=A", "HEAD", branch], "").await.ok()?.lines().map(|f| f.trim().to_string()).collect();
+    let untracked: Vec<String> = crate::site_git::git_ok(main, &["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard"], "").await.unwrap_or_default().lines().map(str::trim).filter(|f| added.contains(*f)).map(str::to_string).collect();
+    for f in tracked.iter().chain(&untracked) {
+        let here = crate::site_git::git_ok(main, &["hash-object", "--", f], "").await.ok()?;
+        let there = crate::site_git::git_ok(main, &["rev-parse", &format!("{branch}:{f}")], "").await.ok()?;
+        if here.trim() != there.trim() {
+            return None;
+        }
+    }
+    Some((tracked, untracked))
+}
+
+/// 合并前：没提交的改动和要合并的内容一模一样就先还原（合并会原样带回来），见 dirty_matches_incoming
+async fn settle_incoming(main: &Path, branch: &str, job: &Job) {
+    let Some((tracked, untracked)) = dirty_matches_incoming(main, branch).await else { return };
+    let mut args = vec!["checkout", "--"];
+    args.extend(tracked.iter().map(String::as_str));
+    if !crate::site_git::git(main, &args, "").await.is_ok_and(|o| o.ok) {
+        return;
+    }
+    for f in &untracked {
+        let _ = std::fs::remove_file(main.join(f));
+    }
+    job.line(&format!("文件夹里没提交的 {} 个文件和这次要合并的内容一模一样（多半是在这里构建时生成的），先还原，合并会原样带回来", tracked.len() + untracked.len()));
+}
+
 /// 本地文件夹站点合并 / 回滚前：要在默认分支上、没有未提交的改动（构建脚本自动重写的数据文件先还原）。
 /// 不行就返回原因，写明在哪个分支、哪些文件没提交。
 async fn local_not_ready(site: &Site, main: &Path, site_dir: &Path) -> Option<String> {
@@ -5847,9 +5889,14 @@ fn dirty_advice(files: &[String], live: &[String]) -> String {
 }
 
 /// 不改动文件夹地看一眼：在默认分支上、没有未提交的改动（只有构建脚本重写的数据文件也算干净）。
-async fn local_ready_now(site: &Site) -> bool {
+/// branch：要合并的分支，没提交的改动和它一模一样也算干净（见 dirty_matches_incoming）
+async fn local_ready_now(site: &Site, branch: Option<&str>) -> bool {
     let Ok(main) = crate::site_git::code_dir(site, None) else { return false };
-    crate::site_git::current_branch(&main).await == site.default_branch && dirty_files(site, &main).await.is_some_and(|(f, generated)| f.is_empty() || generated)
+    crate::site_git::current_branch(&main).await == site.default_branch
+        && (dirty_files(site, &main).await.is_some_and(|(f, generated)| f.is_empty() || generated) || match branch {
+            Some(b) => dirty_matches_incoming(&main, b).await.is_some(),
+            None => false,
+        })
 }
 
 async fn settle_build_outputs(site: &Site, main: &Path) -> bool {
@@ -6087,7 +6134,7 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                     // 自动上线时本地文件夹不干净（有你没提交的改动、不在主分支）卡住的：文件夹收拾好了就自动「重新检查」接着上线
                     if let Some(it) = site_ops::load_queue(&dir).into_iter().find(|i| i.status == "proposed" && !i.branch.is_empty() && (i.verdict.starts_with("自动上线失败：站点文件夹") || i.verdict.contains("nothing to commit"))) {
                         if let Ok(site) = st.sites.get(id) {
-                            if site.source == "local" && local_ready_now(&site).await && start(ctx.clone(), id, "recheck", "schedule", Some(it.id.clone())).is_ok() {
+                            if site.source == "local" && local_ready_now(&site, Some(&it.branch)).await && start(ctx.clone(), id, "recheck", "schedule", Some(it.id.clone())).is_ok() {
                                 log_item(&ctx, &site, "planned", &it, "站点文件夹准备好了，自动接着上线");
                                 continue;
                             }
@@ -6107,7 +6154,7 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                         if site.deploy.mode != "none" {
                             if let Some(it) = site_ops::load_queue(&dir).into_iter().find(|i| reship_due(i, now())) {
                                 // 在等你收拾文件夹的：收拾好了才试，不用每半小时失败一次
-                                if !it.note.contains(LOCAL_NOT_READY) || local_ready_now(&site).await {
+                                if !it.note.contains(LOCAL_NOT_READY) || local_ready_now(&site, None).await {
                                     let _ = start(ctx.clone(), id, "accept", "schedule", Some(it.id));
                                 }
                             }
@@ -6278,6 +6325,35 @@ mod dirty_advice_tests {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn dirty_files_identical_to_the_incoming_branch_do_not_block() {
+        // ucneo：主文件夹里构建时 gen-hant 生成的繁体文件，和要合并的分支一模一样
+        let dir = std::env::temp_dir().join(format!("pilot-incoming-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let g = |args: &[&str]| assert!(std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&dir).status().unwrap().success());
+        g(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.md"), "old\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-qm", "base"]);
+        g(&["checkout", "-qb", "pilot/x"]);
+        std::fs::write(dir.join("a.md"), "new\n").unwrap();
+        std::fs::write(dir.join("b.md"), "added\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-qm", "change"]);
+        g(&["checkout", "-q", "main"]);
+        std::fs::write(dir.join("a.md"), "new\n").unwrap();
+        std::fs::write(dir.join("b.md"), "added\n").unwrap();
+        assert_eq!(dirty_matches_incoming(&dir, "pilot/x").await, Some((vec!["a.md".to_string()], vec!["b.md".to_string()])));
+        // 你自己改的（和分支不一样）：照样拦
+        std::fs::write(dir.join("a.md"), "mine\n").unwrap();
+        assert_eq!(dirty_matches_incoming(&dir, "pilot/x").await, None);
+        std::fs::write(dir.join("a.md"), "new\n").unwrap();
+        std::fs::write(dir.join("b.md"), "mine\n").unwrap();
+        assert_eq!(dirty_matches_incoming(&dir, "pilot/x").await, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn server_site_new_pages_come_from_the_live_sitemap() {
         // excxf：Go 站按语言放两份模板，线上网址是 /zh/guides/<slug>/、/en/guides/<slug>/
