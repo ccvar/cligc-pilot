@@ -247,6 +247,8 @@ pub(crate) fn detect_usage_limit(material: &str) -> Option<i64> {
         "too many requests",
         "insufficient_quota",
         "quota exceeded",
+        // Antigravity（Gemini）：「⚠ Individual quota reached. Please upgrade your subscription… Resets in 27h34m52s.」
+        "quota reached",
         "resets at",
         "spending-limit",
         "payment required",
@@ -278,7 +280,35 @@ pub(crate) fn detect_usage_limit(material: &str) -> Option<i64> {
             }
         }
     }
-    Some(resets_clock(&low, chrono::Local::now()).unwrap_or(0))
+    Some(resets_in(&low, chrono::Local::now().timestamp()).or_else(|| resets_clock(&low, chrono::Local::now())).unwrap_or(0))
+}
+
+/// 「resets in 27h34m52s」「Resets in 3h 5m」「resets in 45m」：从现在往后算多久恢复。读不出返回 None
+fn resets_in(low: &str, now: i64) -> Option<i64> {
+    let i = low.find("resets in")?;
+    let rest = &low[i + "resets in".len()..];
+    let (mut secs, mut num, mut any) = (0i64, String::new(), false);
+    for c in rest.trim_start().chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        if c == ' ' && num.is_empty() {
+            continue;
+        }
+        let unit = match c {
+            'd' => 86_400,
+            'h' => 3_600,
+            'm' => 60,
+            's' => 1,
+            _ => break,
+        };
+        let Ok(n) = num.parse::<i64>() else { break };
+        secs += n * unit;
+        any = true;
+        num.clear();
+    }
+    any.then_some(now + secs)
 }
 
 /// 「resets 12:10am (Asia/Taipei)」「resets 3pm」「resets at 3:30 PM」：取出几点几分，算成之后第一次到这个钟点的时间（本机时区）。
@@ -3946,6 +3976,11 @@ mod tests {
             detect_usage_limit("insufficient_quota: upgrade your plan"),
             Some(0)
         );
+        let gem = detect_usage_limit("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27h34m52s.").unwrap();
+        let want = chrono::Local::now().timestamp() + 27 * 3600 + 34 * 60 + 52;
+        assert!((gem - want).abs() <= 5, "Antigravity 的额度用完，读出 27 小时后恢复");
+        assert_eq!(resets_in("resets in 3h 5m", 100), Some(100 + 3 * 3600 + 5 * 60));
+        assert_eq!(resets_in("resets in a while", 100), None);
         assert_eq!(detect_usage_limit("没找到这个文件"), None);
         assert_eq!(detect_usage_limit("connection reset by peer"), None); // reset≠限额
     }

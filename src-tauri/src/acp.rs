@@ -80,6 +80,12 @@ fn antigravity_managed_profile() -> Result<tempfile::TempDir, String> {
 
 pub(crate) const MANAGED_DENIED: &str = "Antigravity 托管权限拒绝了工具请求";
 
+/// Antigravity 当作回复发回来的额度提示：很短、只有这一段，并且认得出是限额
+fn antigravity_quota_notice(text: &str) -> bool {
+    let t = text.trim();
+    t.chars().count() < 400 && agent::detect_usage_limit(t).is_some() && (t.starts_with('⚠') || t.to_ascii_lowercase().contains("quota"))
+}
+
 fn antigravity_managed_permission(
     params: &serde_json::Value,
     work_dir: &Path,
@@ -384,6 +390,9 @@ pub async fn run_turn(
             "end_turn" if antigravity && crate::brains::antigravity_needs_verification(&s.text) => (
                 false, String::new(), crate::brains::ANTIGRAVITY_VERIFY.into()
             ),
+            // 额度用完时 Antigravity 不报错，把「⚠ Individual quota reached… Resets in 27h…」当成一条正常回复结束这一轮：
+            // 当成功的话托管会记成「AI 没有做出任何改动」、接着拿它开新回合，一条条失败下去
+            "end_turn" if antigravity && s.tools.is_empty() && antigravity_quota_notice(&s.text) => (false, s.text.clone(), s.text.trim().to_string()),
             "end_turn" | "cancelled" if s.managed_denied && s.text.trim().is_empty() && (done.stop_reason == "end_turn" || done.cancel_category == "PermissionRejected") =>
                 (false, String::new(), MANAGED_DENIED.into()),
             "end_turn" => (true, s.text.clone(), String::new()),
@@ -1172,6 +1181,12 @@ pub(crate) fn permission_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn antigravity_quota_reply_is_a_limit() {
+        assert!(super::antigravity_quota_notice("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27h34m52s."));
+        assert!(!super::antigravity_quota_notice("改好了：把标题改成了「USDT 提现选哪个网络」，rate limit 相关说明也加上了。"));
+    }
+
     use super::*;
     use serde_json::json;
 
