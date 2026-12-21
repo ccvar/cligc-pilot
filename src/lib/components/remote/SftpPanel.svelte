@@ -3,7 +3,7 @@
   import SftpTransfers from '$lib/SftpTransfers.svelte';
   import RefreshIcon from '$lib/components/icons/RefreshIcon.svelte';
   import { workbench, missingSshCredential } from '$lib/state/workbench.svelte.js';
-  import { sftp, EMPTY_VIEW, ensureSftpView, reopenSftpView, onSftpDragOver, onSftpDragLeave, onSftpDrop, sftpUp, commitPath, sftpGo, startPathEdit, sftpRefresh, openMkdir, isSftpDeleting, sftpUpload, copySftpSelected, pasteSftpEntry, sftpDeleteSelected, sftpDownloadSelected, cancelSftpTransfer, clearSftpTransfers, revealSftpTransfer, retryOrRepairSftp, setSort, openFctx, isSftpDeleteTarget, onSftpDragStart, sftpOpenRow, toggleDir, focusFileRename, saveFileRename, openRename, fmtSize, fmtStamp, startColDrag, onColKey } from '$lib/state/sftp.svelte.js';
+  import { sftp, EMPTY_VIEW, ensureSftpView, reopenSftpView, onSftpDragOver, onSftpDragLeave, onSftpDrop, sftpUp, commitPath, sftpGo, startPathEdit, sftpRefresh, openMkdir, isSftpDeleting, sftpUpload, copySftpSelected, pasteSftpEntry, sftpDeleteSelected, sftpDownloadSelected, cancelSftpTransfer, clearSftpTransfers, revealSftpTransfer, retryOrRepairSftp, setSort, openFctx, isSftpDeleteTarget, onSftpDragStart, sftpOpenRow, toggleDir, focusFileRename, saveFileRename, sftpPendingLabel, openRename, fmtSize, fmtStamp, startColDrag, onColKey } from '$lib/state/sftp.svelte.js';
   import { isMac } from '$lib/state/env';
 
   // 每个窗格一块：显示 connId 那台机器的文件。solo＝主区收起时撑满整宽（只有聚焦的工作台会这样）
@@ -155,8 +155,9 @@
         {@const deleting = isSftpDeleting(r.path, connId)}
         {@const deleteTarget = isSftpDeleteTarget(r.path, connId)}
         {@const renaming = sftp.fileRename?.connId === connId && sftp.fileRename?.path === r.path}
+        {@const pending = sftpPendingLabel(r.path, connId)}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="frow" class:on={v.selected.has(r.path)} class:deleting class:drop-target={over && sftp.sftpDropTarget?.remoteDir === r.path && r.dir && !r.link} data-sftp-drop-path={r.path} role="treeitem" tabindex="0" aria-selected={v.selected.has(r.path)} aria-expanded={r.dir && !r.link ? v.sftpOpenDirs.has(r.path) : undefined} aria-level={r.depth + 1} aria-busy={deleting}
+        <div class="frow" class:on={v.selected.has(r.path)} class:deleting class:pending={!!pending} class:drop-target={over && sftp.sftpDropTarget?.remoteDir === r.path && r.dir && !r.link} data-sftp-drop-path={r.path} role="treeitem" tabindex="0" aria-selected={v.selected.has(r.path)} aria-expanded={r.dir && !r.link ? v.sftpOpenDirs.has(r.path) : undefined} aria-level={r.depth + 1} aria-busy={deleting}
           onkeydown={treeKey}
           draggable={isMac && !deleting && !renaming && !v.sftpBusy && !sftp.sftpXfer && !sftp.sftpNativeDragging} ondragstart={(e) => onSftpDragStart(e, r)}
           onpointerdown={(e) => {
@@ -171,11 +172,11 @@
             e.currentTarget.focus({ preventScroll: true });
             v.select(r.path, e);
           }}
-          ondblclick={(e) => { if (!deleting && !renaming && !e.shiftKey && !e.ctrlKey && !e.metaKey) { listEl?.focus({ preventScroll: true }); void sftpOpenRow(r); } }}
+          ondblclick={(e) => { if (!deleting && !renaming && !pending && !e.shiftKey && !e.ctrlKey && !e.metaKey) { listEl?.focus({ preventScroll: true }); void sftpOpenRow(r); } }}
           oncontextmenu={(e) => {
             e.stopPropagation();
             if (isMac && e.ctrlKey) { e.preventDefault(); return; }
-            if (!deleting) openFctx(e, r);
+            if (!deleting && !pending) openFctx(e, r);
           }}>
           <span class="fname" style="padding-left:{r.depth * 15}px">
             {#if r.dir && !r.link}
@@ -217,6 +218,7 @@
               <button type="button" class="fname-t" title={isMac ? '回车或双击名称重命名' : 'F2 或双击名称重命名'} disabled={deleting}
                 ondblclick={(e) => { e.preventDefault(); e.stopPropagation(); if (!e.shiftKey && !e.ctrlKey && !e.metaKey) openRename(r); }}>{r.name}</button>
             {/if}
+            {#if pending}<span class="fdelete-state"><span class="fdelete-spin" aria-hidden="true"></span>{pending}</span>{/if}
             {#if deleteTarget}<span class="fdelete-state"><span class="fdelete-spin" aria-hidden="true"></span>删除中…</span>{/if}
           </span>
           <span class="fperm">{r.perms}</span>
@@ -309,6 +311,7 @@
   .frow:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   .frow.on { background: var(--accent-soft); }
   .frow.drop-target { background: var(--accent-soft); outline: 1px solid var(--border2); outline-offset: -1px; }
+  .frow.pending .fname-t, .frow.pending .fic, .frow.pending .fperm, .frow.pending .fsize, .frow.pending .fdate { opacity: .55; }
   .frow.deleting, .frow.deleting:hover, .frow.deleting.on { background: var(--rail); opacity: .52; cursor: progress; }
   .fname { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 13px; padding: 5px 0; }
   .fname-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 0; padding: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: default; }

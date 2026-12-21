@@ -993,6 +993,10 @@ impl SshSessions {
 
     pub async fn rename(&self, conn_id: &str, from: &str, to: &str) -> Result<(), String> {
         let sftp = self.sftp(conn_id).await?;
+        // 界面不再先列一遍目录查重名（网络慢时要多等一个来回），在这里查：目标已存在就不改，免得盖掉别的文件
+        if from != to && sftp.symlink_metadata(to).await.is_ok() {
+            return Err("同名文件或文件夹已存在，请换一个名字".into());
+        }
         sftp.rename(from, to)
             .await
             .map_err(|e| format!("重命名失败: {e}"))

@@ -126,6 +126,8 @@ class SftpState {
   sftpClipboard = $state<null | { connId: string; entries: Pick<SftpRow, 'path' | 'name' | 'dir'>[] }>(null);
   // connId + path：切换服务器时，旧服务器仍在进行的删除不会误伤当前列表状态。
   sftpDeleting = $state(new Set<string>());
+  // 重命名 / 粘贴先在列表里改好（新名字、新条目），这里记着还没等到服务器确认的：行变淡、名字后面写「重命名中…」「粘贴中…」
+  sftpPending = $state<Record<string, string>>({});
   colW = $state(loadColW());
   // ---- 右键菜单 ----
   fctxMenu = $state<null | { x: number; y: number; connId: string; row: SftpRow | null }>(null);
@@ -230,6 +232,18 @@ export function isSftpDeleting(path: string, connId = sftp.sftpConnId): boolean 
     if (sftp.sftpDeleting.has(sftpDeletingKey(connId, p))) return true;
   }
   return false;
+}
+export function sftpPendingLabel(path: string, connId = sftp.sftpConnId): string { return sftp.sftpPending[sftpDeletingKey(connId, path)] ?? ''; }
+function setPending(connId: string, path: string, label: string) {
+  const k = sftpDeletingKey(connId, path);
+  const n = { ...sftp.sftpPending };
+  if (label) n[k] = label; else delete n[k];
+  sftp.sftpPending = n;
+}
+/** 直接改本地缓存的目录列表（不等服务器重新列一遍） */
+function patchKids(v: SftpView, dir: string, f: (list: SftpEntry[]) => SftpEntry[]) {
+  const list = v.sftpKids[dir];
+  if (list) v.sftpKids = { ...v.sftpKids, [dir]: f(list) };
 }
 function sftpJoin(dir: string, name: string): string { return dir === '/' ? '/' + name : dir + '/' + name; }
 export function parentOf(p: string): string { return p.replace(/\/[^/]+\/?$/, '') || '/'; }
@@ -465,27 +479,46 @@ export async function pasteSftpEntry(dir = sftp.sftpPath, copied = sftp.sftpClip
     return;
   }
   sftp.fctxMenu = null;
-  sftp.sftpXfer = '正在读取目标目录…';
+  // 目标目录已经列过就直接用（服务器那边复制前还会再查一次目标在不在），省一次往返；没列过才去读
+  if (!v.sftpKids[dir]) {
+    sftp.sftpXfer = '正在读取目标目录…';
+    const ok = await loadDir(dir, true, false, v);
+    if (!ok || sftp.views[connId] !== v) { sftp.sftpXfer = ''; return; }
+  }
+  // 粘贴到子文件夹里：把它展开，看得到新条目
+  if (dir !== v.sftpPath && !v.sftpOpenDirs.has(dir)) v.sftpOpenDirs = new Set([...v.sftpOpenDirs, dir]);
+  const taken = new Set((v.sftpKids[dir] ?? []).map(item => item.name));
+  // 先把要粘贴的条目放进列表（变淡、写「粘贴中…」），复制完一条确认一条
+  const jobs = entries.map(entry => {
+    const name = copyTargetName(entry.name, entry.dir, taken);
+    taken.add(name);
+    const src = v.sftpKids[parentOf(entry.path)]?.find(k => k.name === entry.name);
+    const row: SftpEntry = { name, dir: entry.dir, link: src?.link ?? false, perms: src?.perms ?? '', size: src?.size ?? 0, mtime: Math.floor(Date.now() / 1000) };
+    return { entry, name, row, target: sftpJoin(dir, name) };
+  });
+  patchKids(v, dir, list => [...list, ...jobs.map(j => j.row)]);
+  for (const j of jobs) setPending(connId, j.target, '粘贴中…');
+  const errors: string[] = [];
   try {
-    const kids = await invoke<SftpEntry[]>('sftp_list', { connId, path: dir });
-    const taken = new Set(kids.map(item => item.name));
-    const errors: string[] = [];
-    let name = '';
-    for (const [i, entry] of entries.entries()) {
+    for (const [i, j] of jobs.entries()) {
       if (sftp.views[connId] !== v) return;
-      sftp.sftpXfer = `正在复制 ${i + 1}/${entries.length} · ${entry.name}`;
-      name = copyTargetName(entry.name, entry.dir, taken);
-      taken.add(name);
+      sftp.sftpXfer = `正在复制 ${i + 1}/${jobs.length} · ${j.entry.name}`;
       try {
-        await invoke('sftp_copy', { connId, from: entry.path, to: sftpJoin(dir, name) });
-      } catch (e) { errors.push(`${entry.name}：${String(e)}`); }
+        await invoke('sftp_copy', { connId, from: j.entry.path, to: j.target });
+      } catch (e) {
+        errors.push(`${j.entry.name}：${String(e)}`);
+        patchKids(v, dir, list => list.filter(k => k !== j.row && k.name !== j.name));
+      } finally { setPending(connId, j.target, ''); }
     }
     if (sftp.views[connId] !== v) return;
-    await loadDir(dir, true, false, v);
     if (errors.length) say(`${errors.length} 项复制失败，${errors[0]}`, 'err');
-    else say(entries.length === 1 ? `已粘贴「${name}」` : `已粘贴 ${entries.length} 项`);
-  } catch (e) { say(String(e), 'err'); }
-  finally { sftp.sftpXfer = ''; }
+    else say(jobs.length === 1 ? `已粘贴「${jobs[0].name}」` : `已粘贴 ${jobs.length} 项`);
+  } finally {
+    for (const j of jobs) setPending(connId, j.target, '');
+    sftp.sftpXfer = '';
+  }
+  // 后台再列一次，换上服务器上真实的大小、时间和权限
+  if (sftp.views[connId] === v) void loadDir(dir, true, true, v);
 }
 export function duplicateSftpEntry(r: SftpRow) {
   return pasteSftpEntry(sftp.sftpPath, { connId: sftp.sftpConnId, entries: [{ path: r.path, name: r.name, dir: r.dir && !r.link }] });
@@ -494,7 +527,7 @@ export function openMkdir(dir = sftp.sftpPath) { sftp.fsAsk = { mode: 'mkdir', c
 export function openNewFile(dir = sftp.sftpPath) { sftp.fsAsk = { mode: 'create', connId: sftp.sftpConnId, dir, from: '', value: '', busy: false, err: '' }; }
 export function openRename(r: SftpRow) {
   sftp.fctxMenu = null;
-  if (sftp.fileRename?.busy || isSftpDeleting(r.path)) return;
+  if (sftp.fileRename?.busy || isSftpDeleting(r.path) || sftpPendingLabel(r.path)) return;
   sftp.sftpSel = r.path;
   sftp.fileRename = { connId: sftp.sftpConnId, path: r.path, name: r.name, directory: r.dir, value: r.name, busy: false, err: '' };
 }
@@ -515,23 +548,35 @@ export async function saveFileRename() {
     edit.err = '名字不能为空，也不能包含 /、空字符或使用 .、..'; return;
   }
   if (name === edit.name) { sftp.fileRename = null; return; }
-  edit.busy = true; edit.err = '';
+  const v = sftp.views[edit.connId];
   const dir = parentOf(edit.path);
   const target = sftpJoin(dir, name);
+  // 同名先按手上的列表挡一下（服务器那边改名前还会再查一次）
+  if (v?.sftpKids[dir]?.some(entry => entry.name === name)) { edit.err = '同名文件或文件夹已存在，请换一个名字'; return; }
+  // 不等服务器：输入框马上收起，列表里先换成新名字（变淡、写「重命名中…」）；失败再换回来、把输入框打开让你改
+  const old = v?.sftpKids[dir]?.find(entry => entry.name === edit.name);
+  const renamed = old ? { ...old, name } : null;
+  const prefix = `${edit.path}/`;
+  sftp.fileRename = null;
+  if (v && old && renamed) {
+    patchKids(v, dir, list => list.map(k => (k === old ? renamed : k)));
+    if (v.sftpSel === edit.path) v.sftpSel = target;
+    if (v.selected.has(edit.path)) v.selected = new Set([...v.selected].map(p => (p === edit.path ? target : p)));
+    v.sftpOpenDirs = new Set([...v.sftpOpenDirs].filter(path => path !== edit.path && !path.startsWith(prefix)));
+  }
+  setPending(edit.connId, target, '重命名中…');
   try {
-    const entries = await invoke<SftpEntry[]>('sftp_list', { connId: edit.connId, path: dir });
-    if (entries.some(entry => entry.name === name)) throw new Error('同名文件或文件夹已存在，请换一个名字');
     await invoke('sftp_rename', { connId: edit.connId, from: edit.path, to: target });
-    if (sftp.fileRename === edit) sftp.fileRename = null;
-    const v = sftp.views[edit.connId];
-    if (v) {
-      if (v.sftpSel === edit.path) v.sftpSel = target;
-      const prefix = `${edit.path}/`;
-      v.sftpOpenDirs = new Set([...v.sftpOpenDirs].filter(path => path !== edit.path && !path.startsWith(prefix)));
-      await loadDir(dir, true, false, v);
-    }
+    setPending(edit.connId, target, '');
+    if (v) void loadDir(dir, true, true, v);
   } catch (e) {
-    if (sftp.fileRename === edit) { edit.err = String(e); edit.busy = false; }
+    setPending(edit.connId, target, '');
+    if (v && old && renamed) {
+      patchKids(v, dir, list => list.map(k => (k === renamed ? old : k)));
+      if (v.sftpSel === target) v.sftpSel = edit.path;
+      if (v.selected.has(target)) v.selected = new Set([...v.selected].map(p => (p === target ? edit.path : p)));
+    }
+    if (!sftp.fileRename && sftp.sftpConnId === edit.connId) sftp.fileRename = { ...edit, value: name, busy: false, err: String(e) };
     else say(String(e), 'err');
   }
 }
