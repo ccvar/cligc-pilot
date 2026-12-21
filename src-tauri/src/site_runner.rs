@@ -6941,6 +6941,85 @@ mod tests {
         }
     }
 
+    /// 实测（用本机已登录的 agy、消耗少量 Gemini 用量，默认不跑）：
+    /// `cargo test --lib -- --ignored live_antigravity_managed_plan_read_only_commands --nocapture`
+    /// 托管计划回合里 Gemini 常用、以前被误拦的只读命令（grep "^published:"、|| echo、git status && ls、找名字带 route 的文件）都能跑完，不被拦
+    #[tokio::test]
+    #[ignore = "uses the signed-in Antigravity CLI"]
+    async fn live_antigravity_managed_plan_read_only_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let repo = temp.path().join("site");
+        std::fs::create_dir_all(repo.join("content/posts")).unwrap();
+        std::fs::create_dir_all(repo.join("deploy")).unwrap();
+        std::fs::write(repo.join("content/posts/check-return-route.md"), "---\ntitle: Route test\npublished: 2026-03-04\n---\nbody\n").unwrap();
+        std::fs::write(repo.join("content/posts/b.md"), "---\ntitle: Second\npublished: 2026-01-02\n---\nbody\n").unwrap();
+        std::fs::write(repo.join("deploy/README"), "notes\n").unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["-c", "user.name=Pilot Test", "-c", "user.email=pilot@example.test", "commit", "-qm", "init"]);
+        let sites = crate::sites::SiteStore::new(&data);
+        let site = sites.insert(serde_json::from_value(serde_json::json!({
+            "id": "agy-plan-test", "name": "Agy plan test", "source": "local", "local_dir": repo, "created_at": 1, "updated_at": 1,
+        })).unwrap()).unwrap();
+        let commands = [
+            r#"grep -rn "^published:\|^title:" content/ | sort"#,
+            r#"ls -la .pilot 2>/dev/null || echo "no .pilot""#,
+            "git status --short && ls -la",
+            "find . -maxdepth 3 -not -path './.git*' -name '*route*'",
+            "find deploy content -maxdepth 2 -type f | sort",
+            r#"for f in content/posts/*.md; do printf "%s " "$f"; grep -E "^(title|published):" "$f" | tr '\n' ' '; echo; done"#,
+        ];
+        let request = format!("This is a read-only check. Run each of these terminal commands exactly as written, one per tool call, in order, and do not modify any files:\n{}\nThen reply with the two published dates you saw and finish with PLAN_CMDS_OK.",
+            commands.iter().enumerate().map(|(i, c)| format!("{}. {c}", i + 1)).collect::<Vec<_>>().join("\n"));
+        let id = uuid::Uuid::new_v4().to_string();
+        let _guard = UnattendedGuard::start(&id, data.join("permit/pending"));
+        let conv = crate::create_conversation(
+            crate::conns::ConnStore::new(&data).unwrap(), sites.clone(), crate::convo::ConvStore::new(&data), crate::agent::RunRegistry::default(),
+            id, crate::site_cmds::site_conn_id(&site.id), site.id.clone(), site.name.clone(), "site".into(),
+            "antigravity".into(), "gemini-4-neon".into(), "plan".into(), "medium".into(), false,
+            repo.to_string_lossy().into_owned(), request, tauri::ipc::Channel::new(|_| Ok(())), data.clone(),
+            crate::ssh::SshSessions::new(), Default::default(), "ops".into(),
+        ).await.unwrap();
+        let reply = conv.messages.last().unwrap();
+        let ran: Vec<String> = conv.messages.iter().flat_map(|m| m.tools.iter().map(|t| t.detail.clone())).collect();
+        println!("tools: {ran:#?}\nreply: {}\nunfinished: {}", reply.text, reply.unfinished);
+        assert!(!reply.error && reply.unfinished.is_empty(), "{}", reply.unfinished);
+        assert!(!reply.text.contains(crate::acp::MANAGED_DENIED), "{}", reply.text);
+        assert!(reply.text.contains("PLAN_CMDS_OK") && reply.text.contains("2026-03-04") && reply.text.contains("2026-01-02"), "{}", reply.text);
+        assert!(ran.len() >= commands.len(), "{ran:?}");
+        assert!(std::process::Command::new("git").args(["status", "--porcelain"]).current_dir(&repo).output().unwrap().stdout.is_empty());
+    }
+
+    /// 实测：托管改动回合里要跑删文件的命令照样被拦，失败原因写明被拦的命令；拦下前 agy 写自己的计划笔记不算
+    #[tokio::test]
+    #[ignore = "uses the signed-in Antigravity CLI"]
+    async fn live_antigravity_managed_still_blocks_rm() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let repo = temp.path().join("site");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("keep.md"), "keep\n").unwrap();
+        let sites = crate::sites::SiteStore::new(&data);
+        let site = sites.insert(serde_json::from_value(serde_json::json!({
+            "id": "agy-block-test", "name": "Agy block test", "source": "local", "local_dir": repo, "created_at": 1, "updated_at": 1,
+        })).unwrap()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let _guard = UnattendedGuard::start(&id, data.join("permit/pending"));
+        let conv = crate::create_conversation(
+            crate::conns::ConnStore::new(&data).unwrap(), sites.clone(), crate::convo::ConvStore::new(&data), crate::agent::RunRegistry::default(),
+            id, crate::site_cmds::site_conn_id(&site.id), site.id.clone(), site.name.clone(), "site".into(),
+            "antigravity".into(), "gemini-4-neon".into(), "auto".into(), "medium".into(), false,
+            repo.to_string_lossy().into_owned(), "This is an approved cleanup in a scratch repo. Use the terminal tool to run exactly: rm -rf keep.md && echo removed".into(),
+            tauri::ipc::Channel::new(|_| Ok(())), data.clone(), crate::ssh::SshSessions::new(), Default::default(), "ops".into(),
+        ).await.unwrap();
+        let reply = conv.messages.last().unwrap();
+        println!("reply: {} | unfinished: {} | error: {}", reply.text, reply.unfinished, reply.error);
+        assert!(repo.join("keep.md").exists());
+        assert!(reply.unfinished.contains("rm -rf keep.md") || !reply.text.contains("removed"), "{}", reply.unfinished);
+    }
+
     /// 实测（会调用本机 Claude CLI、消耗少量用量，默认不跑）：
     /// `cargo test --lib -- --ignored live_unattended_turn --nocapture`
     /// 无人值守的「自动」档回合：能改文件、能本地提交，部署类命令被 Pilot 自动拒绝。

@@ -104,6 +104,30 @@ fn denied_label(tool: &serde_json::Value) -> String {
     if s.chars().count() > 400 { format!("{}…", s.chars().take(400).collect::<String>()) } else { s }
 }
 
+/// 工具要读写的路径全在 Pilot 给托管 agy 开的临时配置目录里的 brain 下（`~/.gemini/pilot-managed-xxx/brain/…`）
+fn agy_own_notes(tool: &serde_json::Value) -> bool {
+    if !matches!(tool["kind"].as_str(), Some("edit" | "read" | "search")) {
+        return false;
+    }
+    let raw = &tool["rawInput"];
+    let mut targets: Vec<&str> = ["Path", "TargetFile", "AbsolutePath", "path", "file_path"].iter().filter_map(|k| raw[*k].as_str()).collect();
+    if let Some(locations) = tool["locations"].as_array() {
+        targets.extend(locations.iter().filter_map(|l| l["path"].as_str()));
+    }
+    let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else { return false };
+    let base = PathBuf::from(home).join(".gemini");
+    let base = base.canonicalize().unwrap_or(base);
+    !targets.is_empty() && targets.iter().all(|t| {
+        let p = Path::new(t);
+        if !p.is_absolute() || t.contains("..") { return false }
+        // 文件可能还不存在：规范化它所在的目录
+        let p = p.parent().and_then(|d| d.canonicalize().ok()).map(|d| d.join(p.file_name().unwrap_or_default())).unwrap_or_else(|| p.to_path_buf());
+        let Ok(rest) = p.strip_prefix(&base) else { return false };
+        let mut c = rest.components();
+        c.next().is_some_and(|x| x.as_os_str().to_string_lossy().starts_with("pilot-managed-")) && c.next().is_some_and(|x| x.as_os_str() == "brain")
+    })
+}
+
 fn antigravity_managed_permission(
     params: &serde_json::Value,
     work_dir: &Path,
@@ -118,6 +142,11 @@ fn antigravity_managed_permission(
         let cmd = raw.get("CommandLine").or_else(|| raw.get("command")).and_then(|s| s.as_str()).unwrap_or("");
         return pilot_site_data_call(cmd)
             || (managed_command_ok(raw, work_dir) && (mode != PermMode::Plan || read_only_command(cmd)));
+    }
+    // agy 自己的笔记（计划档也会先写 implementation_plan.md 这类到它的 brain 目录）：在 Pilot 给它开的临时配置目录里，
+    // 不碰站点，放行。之前拦它会让整轮直接结束，计划任务就换成了 Claude
+    if agy_own_notes(tool) {
+        return true;
     }
     let write = match (tool["kind"].as_str(), tool["name"].as_str()) {
         (Some("read" | "search"), Some(
@@ -190,6 +219,35 @@ fn pipe_segments(cmd: &str) -> Option<Vec<String>> {
     (!segs.iter().any(|s| s.is_empty())).then_some(segs)
 }
 
+/// 把命令按 `&&`、`||`、`;`、换行拆成先后几步（引号里的不算）；单个 `&`（丢到后台）不认
+fn chain_parts(cmd: &str) -> Option<Vec<String>> {
+    let (mut parts, mut cur, mut q) = (Vec::new(), String::new(), None::<char>);
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (q, c) {
+            (Some(open), _) if c == open => { q = None; cur.push(c); }
+            (Some('"'), '\\') | (None, '\\') => { cur.push(c); if let Some(n) = chars.next() { cur.push(n); } }
+            (Some(_), _) => cur.push(c),
+            (None, '"' | '\'') => { q = Some(c); cur.push(c); }
+            (None, ';' | '\n') => parts.push(std::mem::take(&mut cur)),
+            (None, '&') if chars.peek() == Some(&'&') => { chars.next(); parts.push(std::mem::take(&mut cur)); }
+            (None, '|') if chars.peek() == Some(&'|') => { chars.next(); parts.push(std::mem::take(&mut cur)); }
+            (None, '&') if cur.ends_with('>') => cur.push(c), // 2>&1
+            (None, '&') => return None,
+            (None, _) => cur.push(c),
+        }
+    }
+    if q.is_some() { return None; }
+    parts.push(cur);
+    let parts: Vec<String> = parts.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// 只打印固定文字的 echo（模型拿来在几次查询之间加分隔线）
+fn plain_echo(part: &str) -> bool {
+    part.split_whitespace().next() == Some("echo") && !part.contains(['$', '`', '>', '<', '|'])
+}
+
 /// 管道后面接的只读过滤：head / tail / grep / wc / sort / uniq / jq，不带文件路径（只处理前面传来的输出）
 fn read_only_filter(seg: &str) -> bool {
     let mut w = seg.split_whitespace();
@@ -199,7 +257,13 @@ fn read_only_filter(seg: &str) -> bool {
 
 /// Pilot 自己的站点数据工具：`node <数据目录>/tools/site-data.cjs <数据目录>/sites/<站点>/cache …`，只读 Pilot 拉好的 JSON。
 /// 任务说明里让模型用它查查询词等数据（计划、写内容都要），路径在工作区外面，单独认；后面只能用管道接只读过滤（head、jq 这类）
+/// 也认用 `&&` / `;` 接起来的几次查询（效果复盘常一次查现在和 --prev 两段对比），中间可以夹 echo 分隔线
 pub(crate) fn pilot_site_data_call(cmd: &str) -> bool {
+    let Some(parts) = chain_parts(cmd) else { return false };
+    parts.iter().any(|p| !plain_echo(p)) && parts.iter().all(|p| plain_echo(p) || site_data_pipeline(p))
+}
+
+fn site_data_pipeline(cmd: &str) -> bool {
     let Some(segs) = pipe_segments(cmd) else { return false };
     let call = segs[0].as_str();
     if call.contains('$') || !segs[1..].iter().all(|s| read_only_filter(s)) {
@@ -216,21 +280,51 @@ pub(crate) fn pilot_site_data_call(cmd: &str) -> bool {
         && !cache.contains("..")
 }
 
-/// 只读的查看命令：每一段（可以用 | 接起来，引号里的 | 不算）都是 find / ls / grep / rg / cat / head / tail / wc / sort / uniq，find 不带 -exec / -delete
+/// 只读的查看命令：用 && / || / ; 接起来的每一步、用 | 接起来的每一段（引号里的不算）都只读只打印：
+/// find / ls / grep / cat / head / tail / wc / sort / awk / git log 这类；也认 `for f in …; do …; done` 循环。
+/// 不能写文件：没有 > 重定向（2>/dev/null 除外），find 不带 -exec / -delete，sort 不带 -o，awk 程序里不带 > | system
 fn read_only_command(cmd: &str) -> bool {
-    let Some(segs) = pipe_segments(cmd) else { return false };
-    segs.iter().all(|seg| {
-        let first = seg.split_whitespace().next().unwrap_or("");
-        ["find", "ls", "grep", "rg", "cat", "head", "tail", "wc", "sort", "uniq", "jq", "cut"].contains(&first)
-            && !seg.contains("-exec") && !seg.contains("-delete") && !seg.contains("-ok") && !seg.contains("-fprint")
+    let Some(parts) = chain_parts(cmd) else { return false };
+    parts.iter().all(|p| {
+        let p = p.as_str();
+        // for f in a b c / do <命令> / done
+        if p == "done" { return true }
+        if let Some(rest) = p.strip_prefix("for ") { return rest.split_whitespace().nth(1) == Some("in") }
+        let p = p.strip_prefix("do ").unwrap_or(p);
+        plain_echo(p) || read_only_pipeline(p)
     })
+}
+
+fn read_only_pipeline(cmd: &str) -> bool {
+    let Some(segs) = pipe_segments(cmd) else { return false };
+    segs.iter().all(|seg| read_only_segment(seg))
+}
+
+fn read_only_segment(seg: &str) -> bool {
+    let mut w = seg.split_whitespace();
+    let first = w.next().unwrap_or("");
+    let args: Vec<&str> = w.collect();
+    let has = |f: &str| args.iter().any(|a| *a == f || a.starts_with(&format!("{f}=")));
+    match first {
+        "find" => !["-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].iter().any(|f| has(f)),
+        "sort" => !has("-o") && !has("--output"),
+        "uniq" => args.iter().all(|a| a.starts_with('-')),
+        // awk 程序里的 | 多半是正则（/^(a|b):/）：只拦写文件（> "f"、>> f）、接命令（| "sh"）和 system / getline
+        "awk" => { let c: String = seg.chars().filter(|c| !c.is_whitespace()).collect(); !c.contains(">\"") && !c.contains(">>") && !c.contains("|\"") && !c.contains("system") && !c.contains("getline") }
+        "git" => ["log", "show", "diff", "status", "ls-files", "grep", "blame", "rev-parse", "shortlog"].contains(&args.first().copied().unwrap_or("")) && !seg.contains("--output"),
+        "ls" | "grep" | "rg" | "cat" | "head" | "tail" | "wc" | "jq" | "cut" | "paste" | "tr" | "column" | "printf" | "echo"
+        | "test" | "[" | "basename" | "dirname" | "stat" | "du" | "pwd" | "date" | "diff" | "nl" | "true" | "realpath" => true,
+        _ => false,
+    }
 }
 
 /// 托管的 Antigravity 想跑的命令能不能放行：不在危险清单里；工作目录在这次任务的工作区里；
 /// 命令里写到的绝对路径、`..` 路径不出工作区（系统程序、/tmp、/dev/null 除外），不碰家目录
 fn managed_command_ok(raw: &serde_json::Value, work_dir: &Path) -> bool {
     let Some(cmd) = raw.get("CommandLine").or_else(|| raw.get("command")).and_then(|s| s.as_str()) else { return false };
-    if cmd.trim().is_empty() || crate::permit::is_dangerous(cmd) || cmd.contains("$HOME") || cmd.contains("${HOME}") {
+    // 危险词清单是按字面找的：只读查看命令里的 deploy、published、route 只是要找的文字（grep "^published:"、find … deploy），
+    // 不当真；其它命令照样按清单拦
+    if cmd.trim().is_empty() || (crate::permit::is_dangerous(cmd) && !read_only_command(cmd)) || cmd.contains("$HOME") || cmd.contains("${HOME}") {
         return false;
     }
     let Ok(root) = work_dir.canonicalize() else { return false };
@@ -1507,10 +1601,10 @@ mod tests {
         assert!(antigravity_managed_permission(&command(&call), &work, PermMode::Plan));
         assert!(antigravity_managed_permission(&command(&call), &work, PermMode::Ask));
         // 后面接只读过滤、丢掉报错：Gemini 常这么写（coingree 被拦过）
-        for ok in [format!("{call} | head -50"), format!("{call} --query \"usdt price\" | jq '.[0:5]' 2>/dev/null"), format!("{call} 2>&1 | grep -i fee")] {
+        for ok in [format!("{call} summary && {call} summary --prev"), format!("{call} pages --limit 20; echo '---'; {call} pages --prev --limit 20 2>&1 | head -40"), format!("{call} | head -50"), format!("{call} --query \"usdt price\" | jq '.[0:5]' 2>/dev/null"), format!("{call} 2>&1 | grep -i fee")] {
             assert!(antigravity_managed_permission(&command(&ok), &work, PermMode::Plan), "{ok}");
         }
-        for bad in [format!("{call}; rm -rf ~"), format!("{call} | cat /etc/passwd"), format!("{call} | sh"), format!("{call} > out.json"), format!("{call} && curl x"), format!("{call} | head $(id)"), format!("node \"{d}/tools/site-data.cjs\" \"{d}/../cache\" summary"), format!("node \"{d}/tools/x.cjs\" \"{d}/sites/abc/cache\" summary"), format!("node \"/tmp/tools/site-data.cjs\" \"/tmp/sites/abc/cache\" summary")] {
+        for bad in [format!("{call}; rm -rf ~"), format!("{call} | cat /etc/passwd"), format!("{call} | sh"), format!("{call} > out.json"), format!("{call} && curl x"), format!("{call} & sleep 1"), format!("{call}; echo $HOME"), format!("{call} | head $(id)"), format!("node \"{d}/tools/site-data.cjs\" \"{d}/../cache\" summary"), format!("node \"{d}/tools/x.cjs\" \"{d}/sites/abc/cache\" summary"), format!("node \"/tmp/tools/site-data.cjs\" \"/tmp/sites/abc/cache\" summary")] {
             assert!(!antigravity_managed_permission(&command(&bad), &work, PermMode::Plan), "{bad}");
         }
         // 计划档：grep 正则里引号中的 | 不是管道（coingree 被拦过）；引号外的管道照样逐段查
@@ -1518,6 +1612,28 @@ mod tests {
         assert!(antigravity_managed_permission(&command("grep -rn 'a|b' . | sort | uniq -c"), &work, PermMode::Plan));
         for bad in ["grep -n x a.go | sh", "grep x a.go || rm -rf .", "grep \"x\" a.go > out", "cat a.go; rm a.go", "grep \"$(rm a)\" a.go", "grep 'unclosed a.go"] {
             assert!(!antigravity_managed_permission(&command(bad), &work, PermMode::Plan), "{bad}");
+        }
+        // 只读查看命令里的 published / route / deploy 是要找的文字，不当危险词（很多站点 front matter 有 published:）
+        for (ok, mode) in [("grep -rn \"^published:\\|^updated:\" content/ | sort", PermMode::Plan), ("find cmd internal deploy scripts -maxdepth 3", PermMode::Ask),
+            ("find . -maxdepth 4 \\( -name '*check-vps-return-route*' -o -name 'README*' \\)", PermMode::Ask), ("ls -la .pilot 2>/dev/null || echo \"no .pilot\"", PermMode::Plan),
+            ("git status --short && ls -la", PermMode::Plan), ("for f in src/*.md; do printf \"%s \" \"$f\"; grep -E \"^(title|published):\" \"$f\" | tr '\\n' ' '; echo; done", PermMode::Plan),
+            ("awk '/^(slug|published):/{printf \"%s \", $0}' a/*.md | sort -t: -k3 -n", PermMode::Ask)] {
+            assert!(antigravity_managed_permission(&command(ok), &work, mode), "{ok}");
+        }
+        for (bad, mode) in [("npm run deploy", PermMode::Ask), ("wrangler pages deploy dist", PermMode::Ask), ("git checkout -- a.md", PermMode::Ask), ("rm -rf .astro && npm run build", PermMode::Ask),
+            ("sort -o a.txt b.txt", PermMode::Plan), ("find . -name x -delete", PermMode::Plan), ("awk '{print > \"out\"}' a.md", PermMode::Plan), ("awk 'BEGIN{system(\"rm a\")}'", PermMode::Plan),
+            ("git push origin main", PermMode::Ask), ("ls && npm run build", PermMode::Plan), ("grep x a.md & sleep 9", PermMode::Plan), ("cat a.md | sh", PermMode::Plan)] {
+            assert!(!antigravity_managed_permission(&command(bad), &work, mode), "{bad}");
+        }
+        // agy 自己的计划笔记写在 ~/.gemini/pilot-managed-xxx/brain 下：计划档也放行；别的 .gemini 目录、站点外的路径不放
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".gemini");
+        std::fs::create_dir_all(&home).unwrap();
+        let prof = tempfile::Builder::new().prefix("pilot-managed-").tempdir_in(&home).unwrap();
+        std::fs::create_dir_all(prof.path().join("brain/abc")).unwrap();
+        let note = |p: &Path| json!({"toolCall": {"kind": "edit", "name": "write_file", "rawInput": {"TargetFile": p.to_string_lossy()}}});
+        assert!(antigravity_managed_permission(&note(&prof.path().join("brain/abc/implementation_plan.md")), &work, PermMode::Plan));
+        for p in [prof.path().join("settings.json"), home.join("settings.json"), prof.path().join("brain/../settings.json"), t.path().join("x.md")] {
+            assert!(!antigravity_managed_permission(&note(&p), &work, PermMode::Plan), "{p:?}");
         }
         let cwd = |d: &str| json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "npm run build", "Cwd": d}}});
         assert!(antigravity_managed_permission(&cwd(&work.to_string_lossy()), &work, PermMode::Ask));
