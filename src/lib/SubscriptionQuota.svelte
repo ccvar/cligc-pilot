@@ -23,12 +23,21 @@
   let extraUpdated = 0;
   let generation = 0;
   const accountLabel = (label:string) => label.includes('@') ? maskAccountEmail(label) : label;
+  // 别的账号的用量：先拿后台上次读到的立刻显示，过了 5 分钟再在后台重读（agy 读一次约 6 秒），
+  // 重读时旧数字照常显示，不再整块变成「查询中」。面板没打开时也跟着定时刷新，打开就有数
   async function readOthers(force:boolean) {
-    if (!open || extraBusy || (!force && now() - extraUpdated < 300)) return;
+    if (extraBusy || (!force && now() - extraUpdated < 300)) return;
     const request = generation;
     extraBusy = true;
     extraError = false;
     try {
+      if (!extra.length) {
+        const cached = await invoke<{accounts:OtherAccount[]}>('agy_accounts',{action:'other_cached',id:'',value:''});
+        if (request !== generation) return;
+        extra = cached.accounts;
+        const t = Math.min(...cached.accounts.map(a => a.updated || 0));
+        if (!force && cached.accounts.length && t && now() - t < 300) { extraUpdated = t; return; }
+      }
       const result = await invoke<{accounts:OtherAccount[]}>('agy_accounts',{action:'other_usage',id:'',value:''});
       if (request !== generation) return;
       extra = result.accounts;
@@ -82,6 +91,7 @@
     function poll() {
       quotas.now = now();
       if (!document.hidden && (!quotas.data.length || quotas.now - quotas.data[0].updated >= 300)) void refresh();
+      else if (!document.hidden) void readOthers(false);
     }
 
     function changed(){
@@ -126,7 +136,7 @@
           {:else}<p class="muted">{busy ? '查询中…' : snapshot?.note || '暂无数据'}</p>{/if}
           {@render third(groupWindows('third'))}
           {#each extra as account (account.id)}
-            {@const rows = account.windows.filter(w => quotas.now - account.updated < 360 && (!w.reset || w.reset > quotas.now))}
+            {@const rows = account.windows.filter(w => !w.reset || w.reset > quotas.now)}
             {@const gemini = rows.filter(w => w.group === 'gemini')}
             <div class="name additional"><BrainIcon brain={p.id} size={13} />Gemini
               <span class="muted email">{accountLabel(account.name || account.email) || (account.id === 'local' ? '本机 agy' : 'Pilot')}</span>

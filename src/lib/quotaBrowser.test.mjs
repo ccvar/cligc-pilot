@@ -19,6 +19,7 @@ test('subscription rings and model labels use shared windows, never token counts
 
             const updated = Math.floor(Date.now()/1000);
             const row = (group,label,used) => ({group,label,used,reset:updated+7200});
+            if(cmd==='agy_accounts' && args.action==='other_cached') return {accounts:[]};
             if(cmd==='agy_accounts' && args.action==='other_usage') {
               return {accounts:window.single ? [] : [{id:'extra',email:window.swapped?'alphadev@example.org':'alphatest@example.org',name:'',updated,error:'',
                 windows:[row('gemini','每周',77),row('gemini','5 小时',12),row('third','每周',56)]}]};

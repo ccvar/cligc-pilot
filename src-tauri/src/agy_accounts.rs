@@ -694,6 +694,26 @@ async fn add(terminal: bool) -> Res<()> {
     changed();
     Ok(())
 }
+/// 别的账号最近一次读到的用量（只在内存里，不写进 accounts.json）：打开用量面板先拿它显示，
+/// 不用每次都等 agy 跑完（读一次约 6 秒），后台再刷新
+static LAST: std::sync::Mutex<Vec<Account>> = std::sync::Mutex::new(Vec::new());
+fn remember(a: &Account) {
+    if a.error.is_empty() && !a.windows.is_empty() {
+        let mut last = LAST.lock().unwrap();
+        last.retain(|x| x.id != a.id);
+        last.push(a.clone());
+    }
+}
+fn with_last(mut cfg: Accounts) -> Accounts {
+    let last = LAST.lock().unwrap();
+    for a in &mut cfg.accounts {
+        if let Some(x) = last.iter().find(|x| x.id == a.id && (a.email.is_empty() || x.email == a.email)) {
+            a.windows = x.windows.clone();
+            a.updated = x.updated;
+        }
+    }
+    cfg
+}
 async fn inspect(mut a: Account) -> Account {
     let result = async {
         let p = Profile::open(a.clone(), false)?;
@@ -707,6 +727,7 @@ async fn inspect(mut a: Account) -> Account {
     if let Err(e) = result {
         a.error = e;
     }
+    remember(&a);
     a
 }
 async fn list() -> Res<Accounts> {
@@ -728,9 +749,11 @@ pub async fn agy_accounts(action: String, id: String, value: String) -> Res<Acco
     match action.as_str() {
         "list" => {}
         // The subscription summary already probes the active profile.
-        "other_usage" => {
+        "other_usage" | "other_cached" => {
             let mut cfg = load()?;
             cfg.accounts.retain(|a| a.id != cfg.active);
+            // other_cached：只拿上次读到的（立刻返回），没读过的 updated 是 0
+            if action == "other_cached" { return Ok(with_last(cfg)); }
             return inspect_accounts(cfg).await;
         }
         "cancel" => {
