@@ -83,6 +83,7 @@ mod tools;
 mod turn_checkpoint;
 mod turn_deadline;
 mod quota;
+mod agy_accounts;
 mod usage;
 
 use std::path::PathBuf;
@@ -4926,6 +4927,7 @@ pub fn run() {
         .setup(|app| {
             let _ = APP.set(app.handle().clone());
             let data_dir = app.path().app_data_dir()?;
+            agy_accounts::init(&data_dir);
             std::fs::create_dir_all(&data_dir)?;
             // 托管 Node（若已自举过）：bin + npm 全局 bin 前置进程 PATH——
             // 探测（which 读 PATH）与之后 spawn 的全部 CLI 子进程自动继承。
@@ -5086,6 +5088,7 @@ pub fn run() {
             read_workdir_image,
             resolve_workdir_file,
             quota::subscription_usage,
+            agy_accounts::agy_accounts,
             usage_stats,
             install_codex,
             install_grok,

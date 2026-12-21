@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { untrack } from 'svelte';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -248,6 +249,13 @@ export async function rebind(b: Brain) {
 }
 
 export function initSettings() {
+  $effect(() => {
+    const off = listen('agy-accounts-changed', () => {
+      window.dispatchEvent(new Event('agychange'));
+      void refreshBrains();
+    });
+    return () => { void off.then(f => f()); };
+  });
   const installedCodex = $derived(app.brains?.codex.version);
   $effect(() => {
     if (!settings.setupAddOpen) return;

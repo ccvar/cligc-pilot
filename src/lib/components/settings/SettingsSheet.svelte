@@ -8,6 +8,7 @@
   import ApiServices from '$lib/ApiServices.svelte';
   import TypeSafeSection from './TypeSafeSection.svelte';
   import BackgroundSection from './BackgroundSection.svelte';
+  import AgyAccounts from './AgyAccounts.svelte';
   import GrowthSection from './GrowthSection.svelte';
   import type { ApiProfile } from '$lib/apiProfiles';
   import AppIcon from '$lib/AppIcon.svelte';
@@ -334,13 +335,14 @@
           <div class="brain-row">
             <span class="brain-ic"><BrainIcon brain="antigravity" size={18} /></span>
             <span class="brain-main"><b>Antigravity</b>
-              <small>{!agy.found ? '未安装' : agy.logged_in === false ? '未登录' : agy.version ? `agy ${agy.version}` : '已安装'} · 本地对话</small>
+              <small>{!agy.found ? '未安装' : agy.logged_in === false ? '未登录' : agy.version ? `agy ${agy.version}` : '已安装'} · 本地客户端</small>
             </span>
             <span class="brain-dot"><span class="dot {agy.logged_in ? 'ok' : agy.found ? 'warn' : 'off'}"></span></span>
             {#if !agy.found || agy.logged_in === false}
               <button class="authbtn" onclick={() => void openUrl(!agy.found ? 'https://antigravity.google/docs/cli/getting-started/' : 'https://antigravity.google/docs/install/?tab=cli')}>{agy.found ? '登录说明 ↗' : '安装说明 ↗'}</button>
             {/if}
           </div>
+          {#if agy.found}<AgyAccounts />{/if}
           {#if agy.detail}<div class="cli-result" role="status">{agy.detail}</div>{/if}
         </div>
         </div>

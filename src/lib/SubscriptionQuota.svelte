@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { mask, maskAccountEmail } from './mask';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import BrainIcon from './BrainIcon.svelte';
   import Icon from './components/site/Icon.svelte';
-  import { quotas, groupWindows, limitingWindow, percent, quotaColor, type QuotaSnapshot } from './quota.svelte.js';
+  import { quotas, groupWindows, limitingWindow, percent, quotaColor, type QuotaWindow, type QuotaSnapshot } from './quota.svelte.js';
 
   const providers = [
     { id: 'claude', group: 'claude', label: 'Claude' },
@@ -15,6 +16,30 @@
   // 这里不直接引启动器、连接状态，组件能单独挂起来测
   let { current = '', onopen = () => {} }: { current?: string; onopen?: () => void } = $props();
   let open = $state(false);
+  type OtherAccount = {id:string; email:string; name:string; windows:QuotaWindow[]; error:string; updated:number};
+  let extra = $state<OtherAccount[]>([]);
+  let extraBusy = $state(false);
+  let extraError = $state(false);
+  let extraUpdated = 0;
+  let generation = 0;
+  const accountLabel = (label:string) => label.includes('@') ? maskAccountEmail(label) : label;
+  async function readOthers(force:boolean) {
+    if (!open || extraBusy || (!force && now() - extraUpdated < 300)) return;
+    const request = generation;
+    extraBusy = true;
+    extraError = false;
+    try {
+      const result = await invoke<{accounts:OtherAccount[]}>('agy_accounts',{action:'other_usage',id:'',value:''});
+      if (request !== generation) return;
+      extra = result.accounts;
+      extraUpdated = now();
+    } catch {
+      if (request === generation) { extra = []; extraError = true; }
+    } finally {
+      if (request === generation) extraBusy = false;
+    }
+  }
+  let pending=false;
   let busy = $state(false);
   let error = $state(false);
   let root: HTMLDivElement;
@@ -41,13 +66,16 @@
   const stamp = (t: number) => new Date(t * 1000).toLocaleString('zh-CN', {month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false});
 
   async function refresh(force = false) {
+    void readOthers(force);
     if (busy) return;
     busy = true;
     try {
-      quotas.data = await invoke<QuotaSnapshot[]>('subscription_usage', {force});
+      const snapshots = await invoke<QuotaSnapshot[]>('subscription_usage', {force});
+      if (pending) return;
+      quotas.data = snapshots;
       error = false;
     } catch { error = true; quotas.data = []; }
-    finally { quotas.now = now(); busy = false; }
+    finally { quotas.now = now(); busy = false; if(pending){pending=false;void refresh()} }
   }
 
   onMount(() => {
@@ -55,10 +83,18 @@
       quotas.now = now();
       if (!document.hidden && (!quotas.data.length || quotas.now - quotas.data[0].updated >= 300)) void refresh();
     }
+
+    function changed(){
+      generation++; extra=[]; extraUpdated=0; extraBusy=false; extraError=false;
+      quotas.data=quotas.data.filter(s=>s.brain!=='antigravity');
+      if(busy){pending=true;return}
+      void refresh();
+    }
+    window.addEventListener('agychange',changed);
     poll();
     const timer = setInterval(poll, 30000);
     document.addEventListener('visibilitychange', poll);
-    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', poll); };
+    return () => { clearInterval(timer); window.removeEventListener("agychange",changed); document.removeEventListener('visibilitychange', poll); };
   });
 </script>
 
@@ -76,20 +112,37 @@
   </button>
   {#if open}
     <section class="detail" aria-label="订阅额度详情">
-      <header><strong>订阅用量</strong><button type="button" class="refresh" class:spin={busy} aria-label="刷新" data-tip={busy ? '更新中…' : '刷新'} disabled={busy} onclick={() => refresh(true)}><Icon name="refresh" size={13} /></button></header>
+      <header><strong>订阅用量</strong><button type="button" class="refresh" class:spin={busy || extraBusy} aria-label="刷新" data-tip={busy || extraBusy ? '更新中…' : '刷新'} disabled={busy || extraBusy} onclick={() => refresh(true)}><Icon name="refresh" size={13} /></button></header>
       {#if error}<p class="muted">读取失败，请稍后刷新</p>{/if}
       {#each providers as p}
         {@const snapshot = quotas.data.find(s => s.brain === p.id)}
         {@const windows = groupWindows(p.group)}
-        {#if p.id === 'grok' || !windows.length}
+        {#if p.id === 'antigravity'}
+          <div class="name"><BrainIcon brain={p.id} size={13} />Gemini
+            {#if extra.length}<span class="active">使用中</span>{/if}
+            <span class="muted email">{accountLabel(snapshot?.account || '')}</span>
+          </div>
+          {#if windows.length}{@render bars(windows)}
+          {:else}<p class="muted">{busy ? '查询中…' : snapshot?.note || '暂无数据'}</p>{/if}
+          {@render third(groupWindows('third'))}
+          {#each extra as account (account.id)}
+            {@const rows = account.windows.filter(w => quotas.now - account.updated < 360 && (!w.reset || w.reset > quotas.now))}
+            {@const gemini = rows.filter(w => w.group === 'gemini')}
+            <div class="name additional"><BrainIcon brain={p.id} size={13} />Gemini
+              <span class="muted email">{accountLabel(account.name || account.email) || (account.id === 'local' ? '本机 agy' : 'Pilot')}</span>
+            </div>
+            {#if account.error}<p class="muted">未读到额度，请在设置中检查账号</p>
+            {:else if gemini.length}{@render bars(gemini)}
+            {:else}<p class="muted">{extraBusy ? '查询中…' : '暂无数据'}</p>{/if}
+            {@render third(rows.filter(w => w.group === 'third'))}
+          {/each}
+          {#if extraError}<p class="muted">其他账号读取失败，请刷新</p>
+          {:else if extraBusy && !extra.length}<p class="muted">正在查询其他账号…</p>{/if}
+        {:else if p.id === 'grok' || !windows.length}
           <div class="name"><BrainIcon brain={p.id} size={13} />{p.label}<span class="muted">{p.id === 'grok' ? '暂无额度接口' : busy ? '查询中…' : snapshot?.note || '暂无数据'}</span></div>
         {:else}
-          <div class="name"><BrainIcon brain={p.id} size={13} />{p.label}</div>
-          {@render bars(p.group)}
-        {/if}
-        {#if p.id === 'antigravity' && groupWindows('third').length}
-          <div class="name sub">第三方模型（Antigravity）</div>
-          {@render bars('third')}
+          <div class="name"><BrainIcon brain={p.id} size={13} />{p.label}{#if snapshot?.account}<span class="muted">{mask(snapshot.account)}</span>{/if}</div>
+          {@render bars(windows)}
         {/if}
       {/each}
       {#if updated}<p class="muted foot">更新于 {stamp(updated)}</p>{/if}
@@ -97,8 +150,19 @@
   {/if}
 </div>
 
-{#snippet bars(group: string)}
-  {#each groupWindows(group).sort((a,b) => Number(b.label === '5 小时') - Number(a.label === '5 小时')) as w}
+{#snippet third(rows: QuotaWindow[])}
+  {#if rows.length}
+    {#if extra.length}
+      <details><summary class="muted">第三方模型（Antigravity）</summary>{@render bars(rows)}</details>
+    {:else}
+      <div class="name sub">第三方模型（Antigravity）</div>
+      {@render bars(rows)}
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet bars(rows: QuotaWindow[])}
+  {#each rows.slice().sort((a,b) => Number(b.label === '5 小时') - Number(a.label === '5 小时')) as w}
     <div class="line" data-tip={w.reset ? stamp(w.reset) + ' 重置' : w.reset_text ? w.reset_text + ' 重置' : undefined}>
       <span class="lbl">{w.label.replace(/^(Sonnet|Opus) 每周$/, '$1')}</span>
       <span class="track"><i style:width={Math.min(w.used, 100)+'%'} style:background={quotaColor(w.used)}></i></span>
@@ -125,6 +189,10 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   .name { display: flex; gap: 6px; align-items: center; font-weight: 600; font-size: 12px; margin: 10px 0 3px; white-space: nowrap; }
   .name .muted { font-weight: 400; margin-left: auto; }
+  .email { overflow: hidden; text-overflow: ellipsis; }
+  .active { font-size: 10px; font-weight: 500; color: var(--ok, #12805c); }
+  .additional { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 7px; }
+  summary { cursor: pointer; padding: 4px 0; }
   .name.sub { font-weight: 400; color: var(--dim); font-size: 11px; margin-top: 6px; }
   .muted { color: var(--dim); font-size: 11px; margin: 0; }
   .line { display: grid; grid-template-columns: 38px minmax(0, 1fr) 32px 54px; gap: 6px; align-items: center; height: 20px; }

@@ -16,13 +16,18 @@ test('subscription rings and model labels use shared windows, never token counts
         if (id==='\0quota-ipc') return `
           export async function invoke(cmd,args) {
             if (cmd==='usage_stats') return {window_a:{grok:1250}};
-            if (cmd!=='subscription_usage') throw Error(cmd);
+
             const updated = Math.floor(Date.now()/1000);
             const row = (group,label,used) => ({group,label,used,reset:updated+7200});
+            if(cmd==='agy_accounts' && args.action==='other_usage') {
+              return {accounts:window.single ? [] : [{id:'extra',email:window.swapped?'alphadev@example.org':'alphatest@example.org',name:'',updated,error:'',
+                windows:[row('gemini','每周',77),row('gemini','5 小时',12),row('third','每周',56)]}]};
+            }
+            if (cmd!=='subscription_usage') throw Error(cmd);
             return [
               {brain:'claude',updated,windows:[row('claude','5 小时',0),row('claude','每周',15)]},
               {brain:'codex',updated,windows:[row('codex','5 小时',args.force?92:83),row('codex','每周',44)]},
-              {brain:'antigravity',updated,windows:[row('gemini','每周',4.03),row('gemini','5 小时',0),row('third','每周',99)]}
+              {brain:'antigravity',account:window.swapped?'alphatest@example.org':'alphadev@example.org',updated,windows:[row('gemini','每周',4.03),row('gemini','5 小时',0),row('third','每周',99)]}
             ];
           }`;
       },
@@ -60,9 +65,23 @@ test('subscription rings and model labels use shared windows, never token counts
   await page.getByRole('button',{name:/AI 订阅用量/}).click();
   await page.getByText('83%',{exact:true}).waitFor();
   assert.deepEqual(await page.evaluate(()=>['claude::opus','codex::gpt','antigravity::gemini-4-neon','api:x::gpt','grok::grok'].map(window.label)),['剩余 85%','剩余 17%','剩余 96%','','']);
+  await page.getByText('al***ev@example.org').waitFor();
+  await page.getByText('al***st@example.org').waitFor();
+  assert.equal(await page.getByText('使用中').count(),1);
+  assert.equal(await page.locator('.additional').count(),1);
+  await page.getByText('77%',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.label('antigravity::gemini-4-neon')),'剩余 96%');
   await page.screenshot({path:'/tmp/pilot-quota-preview.png'});
   await page.getByRole('button',{name:'刷新'}).click();
   await page.getByText('92%',{exact:true}).waitFor();
+  await page.locator('summary').last().click();
+  await page.getByText('56%',{exact:true}).waitFor();
+  await page.evaluate(()=>{window.swapped=true;window.dispatchEvent(new Event('agychange'))});
+  await page.locator('.additional').getByText('al***ev@example.org').waitFor();
+  assert.equal(await page.locator('.name:has(.active) .email').innerText(),'al***st@example.org');
+  await page.evaluate(()=>{window.single=true;window.dispatchEvent(new Event('agychange'))});
+  await page.getByText('99%',{exact:true}).waitFor();
+  assert.equal(await page.locator('.additional').count(),0);
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.detail').count(),0);
 });

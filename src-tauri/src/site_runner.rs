@@ -660,7 +660,14 @@ static MODEL_DOWN: std::sync::Mutex<Vec<(String, u64, String)>> = std::sync::Mut
 const MODEL_DOWN_SECS: u64 = 30 * 60;
 
 fn model_key(m: &(String, String)) -> String {
+    if m.0=="antigravity" {return agy_key(m,&crate::agy_accounts::active_id())}
     format!("{}::{}", m.0, m.1)
+}
+
+fn agy_key(m:&(String,String),id:&str)->String{format!("{}::{}@{}",m.0,m.1,id)}
+pub fn agy_limited(m:&(String,String),id:&str)->bool{
+    let key=agy_key(m,id);
+    MODEL_LIMIT.lock().unwrap().iter().any(|(k,t)|k==&key&&*t>now())
 }
 
 /// 报错是不是短时间好不了的那种；是就返回一句说明（和前端 opsErrorHint 认的是同一类）。限流、服务商临时故障不算。
@@ -764,6 +771,7 @@ fn limit_err(until: u64) -> String {
 /// 这个站点现在开不了 AI：主模型额度用完、又没有还能用的备用模型时，返回恢复时间
 pub fn site_ai_limited(site: &Site, data_dir: &Path) -> Option<u64> {
     let (primary, fallback) = models_for(site, data_dir).ok()?;
+    if crate::agy_accounts::enabled(&primary) && crate::agy_accounts::has_alternative(&primary) {return None}
     let p = model_limited(&primary)?;
     match fallback {
         // 备用模型也用不了（余额、密钥、组织要验证）：等主模型恢复
@@ -774,7 +782,7 @@ pub fn site_ai_limited(site: &Site, data_dir: &Path) -> Option<u64> {
 
 /// 这个模型现在能用：额度没用完，也没有短时间好不了的问题
 fn usable(m: &(String, String)) -> bool {
-    model_limited(m).is_none() && model_down(m).is_none()
+    (model_limited(m).is_none() || (crate::agy_accounts::enabled(m) && crate::agy_accounts::has_alternative(m))) && model_down(m).is_none()
 }
 
 /// 用备用模型跑一轮：它也因为短时间好不了的原因失败（余额、密钥、组织要验证）就记下来，这段时间不再换它
@@ -1796,11 +1804,13 @@ async fn run_conversation(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, me
     // 仅定时托管预留订阅额度。不要把预留写进 MODEL_LIMIT，否则也会挡住手动任务。
     let cfg = crate::managed::load(&st.data_dir);
     let reserve = cfg.subscription_reserve;
-    let fallback = if reserve > 0 && !by_hand(&site.id) && model_override(&site.id).is_none() && cfg.group_of(&site.id).is_some() {
+    let scheduled = !by_hand(&site.id) && model_override(&site.id).is_none() && cfg.group_of(&site.id).is_some();
+    let fallback = if scheduled && reserve > 0 {
         let data = crate::quota::subscription_usage(false).await;
         if st.site_jobs.is_canceled(&site.id) { return Err("已取消".into()); }
-        let available = fallback.filter(|fb| !crate::quota::reserved(&data, fb, reserve));
-        if crate::quota::reserved(&data, &primary, reserve) {
+        // 可轮换的账号等到真正要跑该模型时再核对，避免主模型健康时切换备用账号。
+        let available = fallback.filter(|fb| crate::agy_accounts::enabled(fb) || !crate::quota::reserved(&data, fb, reserve));
+        if !crate::agy_accounts::enabled(&primary) && crate::quota::reserved(&data, &primary, reserve) {
             let Some(fb) = available.filter(usable) else {
                 return Err(format!("{}已到订阅预留线 {reserve}%，没有可用的备用模型，额度恢复后继续", site_ops::AI_LIMIT));
             };
@@ -1810,7 +1820,7 @@ async fn run_conversation(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, me
         available
     } else { fallback };
     // 主模型额度用完了：有还能用的备用模型就直接用它；没有就这次不开，到恢复时间自动接着做
-    if let Some(until) = model_limited(&primary) {
+    if let Some(until) = model_limited(&primary).filter(|_| !(scheduled && crate::agy_accounts::enabled(&primary))) {
         let Some(fb) = fallback.as_ref().filter(|fb| usable(fb)) else { return Err(limit_err(until)) };
         st.site_jobs.line(&ctx.app, &site.id, &format!("主模型 {} 额度用完了（{} 恢复），这次直接用备用模型 {}", model_label(&primary), clock(until), model_label(fb)));
         // 备用模型也没跑成：按额度用完算（到点自动接着做），不算这条任务失败
@@ -1889,6 +1899,52 @@ async fn unchanged_worktree(dir: &Path, base: &str) -> bool {
 }
 
 async fn run_conversation_with(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, message: String, model: &(String, String)) -> Result<(String, crate::convo::Conversation), String> {
+    if !crate::agy_accounts::enabled(model) || by_hand(&site.id) || model_override(&site.id).is_some(){
+        return run_account_turn(ctx,site,perm,work_dir,message,model).await
+    }
+    let st=ctx.state();
+    let cfg=crate::managed::load(&st.data_dir);
+    if cfg.group_of(&site.id).is_none(){return run_account_turn(ctx,site,perm,work_dir,message,model).await}
+    let reserve=cfg.subscription_reserve;
+    let source=crate::agy_accounts::active_id();
+    let data=crate::quota::subscription_usage(false).await;
+    let limited = model_limited(model).is_some() || crate::quota::reserved(&data,model,reserve) || crate::quota::gemini_empty(&data);
+    managed_gemini_turn(model, source, reserve, limited, message,
+        || st.site_jobs.is_canceled(&site.id),
+        |line| { st.site_jobs.line(&ctx.app, &site.id, line); },
+        |prompt| run_account_turn(ctx,site,perm,work_dir,prompt,model),
+    ).await
+}
+
+pub(crate) async fn managed_gemini_turn<T, F: std::future::Future<Output=Result<T,String>>>(
+    model: &(String,String), source: String, reserve: u32, limited: bool, message: String,
+    canceled: impl Fn() -> bool, report: impl Fn(&str), mut turn: impl FnMut(String) -> F,
+) -> Result<T,String> {
+    let mut tried=Vec::new();
+    if canceled(){return Err("已取消".into())}
+    if limited {
+        if !crate::agy_accounts::rotate(&source,reserve,model,&[]).await {
+            return Err(format!("{}Gemini 账号额度不足，暂时没有可切换的账号",site_ops::AI_LIMIT));
+        }
+        tried.push(source);
+        report("Gemini 额度不足，已切换 Google 账号");
+    }
+    let mut prompt=message;
+    let mut continued=false;
+    loop {
+        if canceled(){return Err("已取消".into())}
+        let id=crate::agy_accounts::active_id();
+        let result=turn(prompt.clone()).await;
+        if !result.as_ref().is_err_and(|e|e.starts_with(site_ops::AI_LIMIT)) || canceled(){return result}
+        tried.push(id.clone());
+        if !crate::agy_accounts::rotate(&id,reserve,model,&tried).await{return result}
+        if canceled(){return Err("已取消".into())}
+        report("Gemini 额度已用完，已切换 Google 账号，继续使用原模型");
+        if !continued {continued=true;prompt.push_str("\n上一轮因额度不足而中断，请先检查工作区已有改动，再继续任务。")}
+    }
+}
+
+async fn run_account_turn(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, message: String, model: &(String, String)) -> Result<(String, crate::convo::Conversation), String> {
     let edit = model.0 == "antigravity" && perm == "auto" && !work_dir.is_empty() && message.contains(EDIT_STEPS);
     let message = edit_prompt(message, &model.0, &site.build.build, &site.build.checks);
     let dir = Path::new(work_dir);
@@ -1937,6 +1993,7 @@ async fn run_model_once(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, mess
     }
     let _slot = ai_slot(ctx, site).await?;
     if st.site_jobs.is_canceled(&site.id) { return Err("已取消".into()) }
+    let _account_turn = if model.0=="antigravity" {Some(crate::agy_accounts::TURNS.read().await)}else{None};
     // 排队这段时间里别的站点可能刚撞上这个模型的额度
     if let Some(until) = model_limited(model) {
         return Err(limit_err(until));

@@ -12,6 +12,18 @@ export function mask(s: string | null | undefined): string {
     .replace(IPV4, (_, a: string, _b: string, _c: string, d: string) => `${a}.*.*.${d}`);
 }
 
+/** 多账号列表保留邮箱首尾，短用户名至少隐藏一位。 */
+export function maskAccountEmail(email: string): string {
+  if (!email) return '';
+  const at = email.lastIndexOf('@');
+  if (at < 1) return '***';
+  const user = Array.from(email.slice(0, at));
+  const keep = user.length >= 6 ? 2 : 1;
+  const head = user.length > 1 ? user.slice(0, keep).join('') : '';
+  const tail = user.length > 2 ? user.slice(-keep).join('') : '';
+  return head + '***' + tail + email.slice(at);
+}
+
 /** 设备序列号之类的长 id：留头 4 位和尾 3 位。 */
 export function maskId(s: string | null | undefined): string {
   if (!s) return '';

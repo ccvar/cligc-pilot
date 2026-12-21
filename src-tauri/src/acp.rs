@@ -254,6 +254,21 @@ pub async fn run_turn(
     // 托管（无人值守）的放行范围由 antigravity_managed_permission 自己定，只分计划档和其它档；
     // 你自己开的对话和 Grok 一样，按你选的询问 / 自动 / 全自动档走 decide
     let mode = if managed && mode != PermMode::Plan { PermMode::Ask } else { mode };
+    let _account_guard = if antigravity {Some(crate::agy_accounts::TURNS.read().await)} else {None};
+    let account = if antigravity {
+        let p = match crate::agy_accounts::Profile::current(!managed) {
+            Ok(p) => p, Err(e) => return fail(e, session_ref),
+        };
+        if let Err(e)=p.verify_bound().await {return fail(e,session_ref)}
+        Some(p)
+    } else {None};
+    let session_ref = if let Some(p)=&account {
+        if !is_first && !session_ref.is_empty() {
+            let (id,sid)=session_ref.strip_prefix("pilot-agy:").and_then(|r|r.split_once(':')).unwrap_or(("local",&session_ref));
+            if id!=p.id(){return fail("这段对话属于另一个 Google 账号，请切回原账号或新建对话".into(),session_ref)}
+            sid.to_string()
+        } else {session_ref}
+    }else{session_ref};
     let profile = if managed {
         match antigravity_managed_profile() {
             Ok(profile) => Some(profile),
@@ -267,12 +282,19 @@ pub async fn run_turn(
             return fail("请先安装官方 Antigravity CLI（agy）".into(), session_ref);
         };
         let mut cmd = crate::brains::antigravity_command(&path);
+        if let Some(p)=&account{p.apply(&mut cmd);}
         cmd.args(["acp", "--sandbox"]);
         if let Some(profile) = &profile {
             let Some(name) = profile.path().file_name() else {
                 return fail("Antigravity 托管配置目录无效".into(), session_ref);
             };
-            cmd.arg("--app-data-dir").arg(name).arg("--include-default-customizations=false");
+            if let Some(home)=account.as_ref().and_then(|p|p.home()){
+                // Isolated HOME already has a fresh default app directory. Keep its OAuth slot.
+                if std::fs::copy(profile.path().join("settings.json"), home.join(".gemini/antigravity-cli/settings.json")).is_err(){
+                    return fail("无法准备独立账号的托管权限".into(),session_ref);
+                }
+            }else{cmd.arg("--app-data-dir").arg(name);}
+            cmd.arg("--include-default-customizations=false");
         }
         cmd
     } else {
@@ -453,7 +475,10 @@ pub async fn run_turn(
         text,
         tools: s.tools.clone(),
         error,
-        session_ref: if managed { String::new() } else { s.session_ref.clone() },
+        session_ref: if managed { String::new() }
+            else if let Some(p)=account.as_ref().filter(|p|p.home().is_some()&&!s.session_ref.is_empty()){
+                format!("pilot-agy:{}:{}",p.id(),s.session_ref)
+            }else{s.session_ref.clone()},
         usage,
         limit_reset,
     }

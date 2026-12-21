@@ -470,7 +470,7 @@ pub(crate) fn antigravity_needs_verification(text: &str) -> bool {
         || text.contains("verify your account to continue")
 }
 
-fn antigravity_models(text: &str) -> Vec<(String, String)> {
+pub(crate) fn antigravity_models(text: &str) -> Vec<(String, String)> {
     let mut models = Vec::new();
     for line in text.lines() {
         let Some((id, label)) = line.trim().split_once(char::is_whitespace) else { continue };
@@ -524,7 +524,13 @@ async fn detect_antigravity() -> (BrainStatus, Vec<(String, String)>) {
     if let Some((true, version)) = run_capture(&status.path, &["--version"], Duration::from_secs(5)).await {
         status.version = version;
     }
+    let profile = match crate::agy_accounts::Profile::current(false) {
+        Ok(p) => p,
+        Err(e) => {status.detail=e;return (status,vec![])},
+    };
+    status.account = profile.account();
     let mut cmd = antigravity_command(&status.path);
+    profile.apply(&mut cmd);
     cmd.arg("models").stdin(Stdio::null());
     let mut models = Vec::new();
     match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {

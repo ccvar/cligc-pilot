@@ -10,10 +10,10 @@ use tokio::{
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Window {
-    group: String,
+    pub(crate) group: String,
     label: String,
-    used: f64,
-    reset: Option<i64>,
+    pub(crate) used: f64,
+    pub(crate) reset: Option<i64>,
     reset_text: String,
 }
 
@@ -38,6 +38,11 @@ pub struct Snapshot {
     windows: Vec<Window>,
     updated: i64,
     note: &'static str,
+    #[serde(skip)]
+    account_id: String,
+    #[serde(skip)]
+    account_key: String,
+    account: String,
 }
 
 fn claude_rows(text: &str) -> Vec<Window> {
@@ -98,7 +103,7 @@ fn claude_reset(text: &str, now: DateTime<chrono::Local>) -> Option<i64> {
     Some(at.timestamp())
 }
 
-fn gemini_rows(data: &Value) -> Vec<Window> {
+pub(crate) fn gemini_rows(data: &Value) -> Vec<Window> {
     let mut out = vec![];
     for group in data["command"]["data"]["groups"]
         .as_array()
@@ -186,12 +191,21 @@ async fn codex(cmd: &mut Command) -> Option<Vec<Window>> {
     None
 }
 
-async fn read(brain: &str) -> Option<Vec<Window>> {
+async fn read(brain: &str, account: &mut String) -> Option<Vec<Window>> {
+    let profile = if brain == "antigravity" {
+        Some(crate::agy_accounts::Profile::current(false).ok()?)
+    } else { None };
     let mut cmd = match brain {
         "antigravity" => crate::brains::antigravity_command(&crate::brains::antigravity_bin()?),
         "claude" | "codex" => Command::new(crate::brains::resolve_bin(brain)),
         _ => return None,
     };
+    if let Some(p) = profile.as_ref() {
+        let email=p.verify().await;
+        if account.is_empty(){ *account=email.unwrap_or_else(|_|"本机 agy".into()); }
+        else if email.is_err(){return None}
+        p.apply(&mut cmd);
+    }
     let dir = tempfile::tempdir().ok()?;
     cmd.current_dir(dir.path())
         .kill_on_drop(true)
@@ -237,7 +251,11 @@ async fn read(brain: &str) -> Option<Vec<Window>> {
 }
 
 async fn snapshot(brain: &'static str) -> Snapshot {
-    let windows = tokio::time::timeout(Duration::from_secs(22), read(brain))
+    let agy=brain=="antigravity";
+    let account_id=if agy {crate::agy_accounts::active_id()}else{String::new()};
+    let mut account=if agy {crate::agy_accounts::label()}else{String::new()};
+    let account_key=account.clone();
+    let windows = tokio::time::timeout(Duration::from_secs(22), read(brain, &mut account))
         .await
         .ok()
         .flatten()
@@ -248,7 +266,7 @@ async fn snapshot(brain: &'static str) -> Snapshot {
         ""
     };
     Snapshot {
-        brain,
+        brain, account_id, account_key, account,
         windows,
         updated: Utc::now().timestamp(),
         note,
@@ -271,6 +289,11 @@ pub async fn subscription_usage(force: bool) -> Vec<Snapshot> {
             snapshot("antigravity")
         );
         *cache = vec![claude, codex, gemini];
+    }
+    if let Some(row)=cache.iter_mut().find(|s|s.brain=="antigravity"){
+        if row.account_id!=crate::agy_accounts::active_id() || row.account_key!=crate::agy_accounts::label() {
+            *row=snapshot("antigravity").await;
+        }
     }
     cache.clone()
 }
@@ -296,7 +319,7 @@ pub fn reserved(data: &[Snapshot], model: &(String, String), reserve: u32) -> bo
                 shared
                     && applies
                     && w.reset.is_none_or(|t| t > now)
-                    && w.used >= 100.0 - f64::from(reserve)
+                    && w.used + 1e-7 >= 100.0 - f64::from(reserve)
             })
 }
 
@@ -311,7 +334,7 @@ mod tests {
                 "Current week (Sonnet only): 95% used\nCurrent week (all models): 20% used",
             ),
             updated: Utc::now().timestamp(),
-            note: "",
+            account_id: String::new(), account_key: String::new(), account: String::new(),note: "",
         }];
         let sonnet = ("claude".into(), "claude-sonnet-5-5".into());
         assert!(reserved(&data, &sonnet, 5));
@@ -347,7 +370,7 @@ mod tests {
             brain: "antigravity",
             windows,
             updated: Utc::now().timestamp(),
-            note: "",
+            account_id: String::new(), account_key: String::new(), account: String::new(),note: "",
         }];
         let model = ("antigravity".into(), "gemini-4-neon".into());
         assert!(!reserved(&data, &model, 10));
@@ -366,4 +389,10 @@ mod tests {
         }
         assert!(rows.iter().all(|s| s.windows.len() >= 2));
     }
+}
+
+pub fn gemini_empty(data:&[Snapshot])->bool{
+    let now=Utc::now().timestamp();
+    data.iter().filter(|s|s.brain=="antigravity"&&now-s.updated<360)
+        .flat_map(|s|&s.windows).any(|w|w.group=="gemini"&&w.reset.is_none_or(|t|t>now)&&w.used>=100.)
 }

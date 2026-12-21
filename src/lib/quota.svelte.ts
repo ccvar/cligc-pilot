@@ -1,5 +1,5 @@
 export type QuotaWindow = { group: string; label: string; used: number; reset: number | null; reset_text: string };
-export type QuotaSnapshot = { brain: string; updated: number; windows: QuotaWindow[]; note: string };
+export type QuotaSnapshot = { account?:string; brain: string; updated: number; windows: QuotaWindow[]; note: string };
 export const quotas = $state<{ data: QuotaSnapshot[]; now: number }>({data: [], now: 0});
 
 export function groupWindows(group: string) {
