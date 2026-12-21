@@ -101,7 +101,7 @@ fn denied_label(tool: &serde_json::Value) -> String {
         if path.is_empty() { name.to_string() } else { format!("{name} {path}") }
     };
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.chars().count() > 160 { format!("{}…", s.chars().take(160).collect::<String>()) } else { s }
+    if s.chars().count() > 400 { format!("{}…", s.chars().take(400).collect::<String>()) } else { s }
 }
 
 fn antigravity_managed_permission(
@@ -154,14 +154,59 @@ fn antigravity_managed_permission(
     })
 }
 
+/// 把命令按管道拆成几段，引号里的 `|`（如 grep 正则 `"a\|b"`）不算管道。
+/// 引号外出现 `;` `&` `>` `<` 反引号、换行，或 `||`，或任何地方有 `$(` / 反引号，就不认（返回 None）。
+/// 只放过单独成词的 `2>/dev/null` 和 `2>&1`（模型常顺手加，只是不看报错）
+fn pipe_segments(cmd: &str) -> Option<Vec<String>> {
+    // 单独成词的 2>/dev/null、2>&1 拿掉（在结尾或管道前都行）
+    let cmd = format!(" {} ", cmd.trim().replace('|', " | "));
+    let cmd = cmd.replace(" 2>/dev/null ", " ").replace(" 2>&1 ", " ").replace(" 2>/dev/null ", " ").replace(" 2>&1 ", " ");
+    let cmd = cmd.trim();
+    if cmd.contains("$(") || cmd.contains('`') {
+        return None;
+    }
+    let (mut segs, mut cur, mut q) = (Vec::new(), String::new(), None::<char>);
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (q, c) {
+            (Some(open), _) if c == open => { q = None; cur.push(c); }
+            (Some('"'), '\\') => { cur.push(c); if let Some(n) = chars.next() { cur.push(n); } }
+            (Some(_), _) => cur.push(c),
+            (None, '"' | '\'') => { q = Some(c); cur.push(c); }
+            (None, '\\') => { cur.push(c); if let Some(n) = chars.next() { cur.push(n); } }
+            (None, '|') => {
+                if chars.peek() == Some(&'|') { return None; }
+                segs.push(std::mem::take(&mut cur));
+            }
+            (None, ';' | '&' | '>' | '<' | '\n' | '\r') => return None,
+            (None, _) => cur.push(c),
+        }
+    }
+    if q.is_some() {
+        return None;
+    }
+    segs.push(cur);
+    let segs: Vec<String> = segs.into_iter().map(|s| s.trim().to_string()).collect();
+    (!segs.iter().any(|s| s.is_empty())).then_some(segs)
+}
+
+/// 管道后面接的只读过滤：head / tail / grep / wc / sort / uniq / jq，不带文件路径（只处理前面传来的输出）
+fn read_only_filter(seg: &str) -> bool {
+    let mut w = seg.split_whitespace();
+    ["head", "tail", "grep", "rg", "wc", "sort", "uniq", "jq", "cut"].contains(&w.next().unwrap_or(""))
+        && w.all(|t| { let t = t.trim_matches(|c| c == '"' || c == '\''); !t.starts_with('/') && !t.starts_with('~') && !t.contains("..") })
+}
+
 /// Pilot 自己的站点数据工具：`node <数据目录>/tools/site-data.cjs <数据目录>/sites/<站点>/cache …`，只读 Pilot 拉好的 JSON。
-/// 任务说明里让模型用它查查询词等数据（计划、写内容都要），路径在工作区外面，单独认；整条命令不能再接别的
+/// 任务说明里让模型用它查查询词等数据（计划、写内容都要），路径在工作区外面，单独认；后面只能用管道接只读过滤（head、jq 这类）
 pub(crate) fn pilot_site_data_call(cmd: &str) -> bool {
-    if cmd.contains([';', '|', '&', '`', '$', '>', '<', '\n']) {
+    let Some(segs) = pipe_segments(cmd) else { return false };
+    let call = segs[0].as_str();
+    if call.contains('$') || !segs[1..].iter().all(|s| read_only_filter(s)) {
         return false;
     }
     // 路径里有空格（Application Support），模型会给两段路径加双引号：按引号拆成 node / 工具 / 空白 / 缓存目录 / 其余参数
-    let quoted: Vec<&str> = cmd.split('"').collect();
+    let quoted: Vec<&str> = call.split('"').collect();
     let (Some(tool), Some(cache)) = (quoted.get(1), quoted.get(3)) else { return false };
     let Some(root) = tool.strip_suffix("/tools/site-data.cjs").map(Path::new) else { return false };
     quoted[0].trim() == "node"
@@ -171,15 +216,12 @@ pub(crate) fn pilot_site_data_call(cmd: &str) -> bool {
         && !cache.contains("..")
 }
 
-/// 只读的查看命令：每一段（可以用 | 接起来）都是 find / ls / grep / rg / cat / head / tail / wc，find 不带 -exec / -delete
+/// 只读的查看命令：每一段（可以用 | 接起来，引号里的 | 不算）都是 find / ls / grep / rg / cat / head / tail / wc / sort / uniq，find 不带 -exec / -delete
 fn read_only_command(cmd: &str) -> bool {
-    if cmd.contains([';', '&', '`', '>', '\n']) || cmd.contains("$(") {
-        return false;
-    }
-    cmd.split('|').all(|seg| {
-        let mut w = seg.split_whitespace();
-        let first = w.next().unwrap_or("");
-        ["find", "ls", "grep", "rg", "cat", "head", "tail", "wc", "sort", "uniq"].contains(&first)
+    let Some(segs) = pipe_segments(cmd) else { return false };
+    segs.iter().all(|seg| {
+        let first = seg.split_whitespace().next().unwrap_or("");
+        ["find", "ls", "grep", "rg", "cat", "head", "tail", "wc", "sort", "uniq", "jq", "cut"].contains(&first)
             && !seg.contains("-exec") && !seg.contains("-delete") && !seg.contains("-ok") && !seg.contains("-fprint")
     })
 }
@@ -1464,8 +1506,18 @@ mod tests {
         let call = format!("node \"{d}/tools/site-data.cjs\" \"{d}/sites/abc/cache\" opportunities --limit 20");
         assert!(antigravity_managed_permission(&command(&call), &work, PermMode::Plan));
         assert!(antigravity_managed_permission(&command(&call), &work, PermMode::Ask));
-        for bad in [format!("{call}; rm -rf ~"), format!("node \"{d}/tools/site-data.cjs\" \"{d}/../cache\" summary"), format!("node \"{d}/tools/x.cjs\" \"{d}/sites/abc/cache\" summary"), format!("node \"/tmp/tools/site-data.cjs\" \"/tmp/sites/abc/cache\" summary")] {
+        // 后面接只读过滤、丢掉报错：Gemini 常这么写（coingree 被拦过）
+        for ok in [format!("{call} | head -50"), format!("{call} --query \"usdt price\" | jq '.[0:5]' 2>/dev/null"), format!("{call} 2>&1 | grep -i fee")] {
+            assert!(antigravity_managed_permission(&command(&ok), &work, PermMode::Plan), "{ok}");
+        }
+        for bad in [format!("{call}; rm -rf ~"), format!("{call} | cat /etc/passwd"), format!("{call} | sh"), format!("{call} > out.json"), format!("{call} && curl x"), format!("{call} | head $(id)"), format!("node \"{d}/tools/site-data.cjs\" \"{d}/../cache\" summary"), format!("node \"{d}/tools/x.cjs\" \"{d}/sites/abc/cache\" summary"), format!("node \"/tmp/tools/site-data.cjs\" \"/tmp/sites/abc/cache\" summary")] {
             assert!(!antigravity_managed_permission(&command(&bad), &work, PermMode::Plan), "{bad}");
+        }
+        // 计划档：grep 正则里引号中的 | 不是管道（coingree 被拦过）；引号外的管道照样逐段查
+        assert!(antigravity_managed_permission(&command(r#"grep -n "tool\.\(liquidation\|fees\|pnl\)" internal/web/i18n*.go"#), &work, PermMode::Plan));
+        assert!(antigravity_managed_permission(&command("grep -rn 'a|b' . | sort | uniq -c"), &work, PermMode::Plan));
+        for bad in ["grep -n x a.go | sh", "grep x a.go || rm -rf .", "grep \"x\" a.go > out", "cat a.go; rm a.go", "grep \"$(rm a)\" a.go", "grep 'unclosed a.go"] {
+            assert!(!antigravity_managed_permission(&command(bad), &work, PermMode::Plan), "{bad}");
         }
         let cwd = |d: &str| json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": "npm run build", "Cwd": d}}});
         assert!(antigravity_managed_permission(&cwd(&work.to_string_lossy()), &work, PermMode::Ask));

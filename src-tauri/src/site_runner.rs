@@ -1955,7 +1955,16 @@ async fn run_account_turn(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, me
         crate::site_git::head_sha(dir).await
     } else { String::new() };
     if base.is_empty() {
-        return run_model_once(ctx, site, perm, work_dir, message, model).await;
+        let first = run_model_once(ctx, site, perm, work_dir, message.clone(), model).await;
+        // 计划这类只读回合：Gemini 一条命令被托管权限拦下就整轮结束，之前直接换 Claude 重跑（otcby、coinglee 的本周计划都这样）。
+        // 先告诉它哪条被拦、换个写法，原地再试一次；还不行才交给外面换备用模型
+        let denied = match &first { Err(e) if model.0 == "antigravity" && e.contains(crate::acp::MANAGED_DENIED) => e.clone(), _ => return first };
+        if ctx.state().site_jobs.is_canceled(&site.id) { return first }
+        if let Some((_, why)) = ai_wait(&ctx.state(), site, !by_hand(&site.id)) { return Err(why) }
+        if over_tokens(&budget(site, &ctx.site_dir(&site.id), &ctx.state().convos)).is_some() { return first }
+        ctx.state().site_jobs.line(&ctx.app, &site.id, &format!("{denied}，提醒它换个写法后重试一次"));
+        let retry = format!("{message}\n\n上次没完成：{denied}。换成更简单的写法再做：一条命令只做一件事，不要用 ;、&&、> 重定向、$(...)；查站点数据用上面的 site-data 工具，后面最多用 | 接 head、grep、jq 这类过滤；看文件用 find、ls、grep、cat。无法完成时请说明具体原因。");
+        return run_model_once(ctx, site, perm, work_dir, retry, model).await.map_err(|e| if e.contains(crate::acp::MANAGED_DENIED) { format!("重试后仍未完成，{e}") } else { e });
     }
     let first = run_model_once(ctx, site, perm, work_dir, message.clone(), model).await;
     if ctx.state().site_jobs.is_canceled(&site.id) { return first }
