@@ -1237,8 +1237,8 @@ async fn work_queue(ctx: &Ctx, site: &Site, job: &Job, trigger: &str) -> (usize,
                 }
                 notes.push(msg);
             }
-            Err(e) if e.starts_with(site_ops::AI_LIMIT) => {
-                // 额度用完了：AI 还没提交的放回排队；已经提交到分支上的标成等额度，恢复后自动重新检查。都不算失败、不进「需要你」
+            Err(e) if e.starts_with(site_ops::AI_LIMIT) || e.starts_with(site_ops::AI_WINDOW_FULL) => {
+                // 额度用完了、或这 5 小时托管的 AI 轮数满了：AI 还没提交的放回排队；已经提交到分支上的标成等额度，恢复后自动重新检查。都不算失败、不进「需要你」
                 job.line(&format!("「{}」：{e}", item.opp.title));
                 let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| {
                     if i.status == "working" {
@@ -1843,6 +1843,9 @@ async fn run_conversation(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, me
         Err(_) if st.site_jobs.is_canceled(&site.id) => Err("已取消".into()),
         // 你在会话里点了停止：同样不换备用模型
         Err(e) if e.starts_with(STOPPED) => Err(e),
+        // 主模型重试前碰到「这 5 小时托管的 AI 轮数满了」：这是 Pilot 自己的限速，不是主模型坏了，
+        // 换备用模型只会多花一份额度（之前 Gemini 被拦一次、重试撞上轮数上限，就改用 Claude 跑完了）。到点接着用主模型
+        Err(e) if e.starts_with(site_ops::AI_WINDOW_FULL) => Err(e),
         Err(e) => {
             if let Some(why) = persistent_failure(&e) {
                 mark_down(&primary, why);

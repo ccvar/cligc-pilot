@@ -15,6 +15,8 @@
   import { showDiff, rollbackItem, CHANGE_LABEL } from '$lib/state/ops.svelte.js';
   import { ago, full, pageUrl, dayOf, dayLabel, hhmm } from './fmt';
   import { modelName } from '$lib/state/fleet.svelte.js';
+  import { modelIcon } from '$lib/state/models';
+  import BrainIcon from '$lib/BrainIcon.svelte';
   import { kTok } from '$lib/state/managed.svelte.js';
   import { mdRender, mdClick } from '$lib/state/messages.svelte.js';
   import type { ShipItem, OpsItem, GscRow, ExternalItem, ExternalChange } from '$lib/types';
@@ -78,6 +80,8 @@
     return out;
   });
   const today = $derived(dayOf(Date.now() / 1000));
+  // 这条是哪个模型改的（model_used 是「brain · model」）：时间前面放它的图标，悬停看模型名
+  const usedIcon = (v: string) => { const b = v.split(' · ')[0].trim(); return b ? modelIcon(b) : ''; };
   const when = (ts: number) => (byDay && dayOf(ts) !== today ? hhmm(ts) : ago(ts));
   // 「AI 怎么改的」是 Markdown（加粗、列表、代码）：渲染出来看；长的先收成几行，点「展开全文」看完整的
   let fullSum = $state<Set<string>>(new Set());
@@ -267,7 +271,7 @@ ${ext.map((c) => `${full(c.at)} ${c.author}：${c.message}`).join('\n')}` : '';
             <span class="eff {ef.c}" data-tip={ef.tip || null}>{#if ef.c === 'ok' || ef.c === 'err' || ef.c === 'warn' || (ef.c === 'line' && i.review)}<span class="pill {ef.c}">{ef.t}</span>{:else}{ef.t}{/if}</span>
             <span class="how faint" data-tip={!i.deployed_at ? null : i.auto ? '检查都通过后自动上线' : '人工确认后才上线的'}>{!i.deployed_at ? '' : i.auto ? '自动上线' : '人工确认'}</span>
             <span class="pill {st.c}">{st.l}</span>
-            <span class="t faint" data-tip={full(at(x))}>{when(at(x))}</span>
+            <span class="t faint" data-tip={`${i.model_used ? `${modelName(i.model_used) || i.model_used} 改的 · ` : ''}${full(at(x))}`}>{#if i.model_used && usedIcon(i.model_used)}<span class="bi-t"><BrainIcon brain={usedIcon(i.model_used)} size={12} /></span>{/if}{when(at(x))}</span>
           </div>
           {#if isOpen}
             {@const sum = i.ai_summary_zh || i.ai_summary}
@@ -357,7 +361,8 @@ ${ext.map((c) => `${full(c.at)} ${c.author}：${c.message}`).join('\n')}` : '';
   .err-t { color: var(--err) !important; }
   .how { flex: none; width: 52px; text-align: right; font-size: 11px; white-space: nowrap; }
   .row > .pill { flex: none; min-width: 74px; justify-content: center; }
-  .t { flex: none; width: 64px; text-align: right; font-size: 11.5px; white-space: nowrap; }
+  .t { flex: none; width: 84px; display: inline-flex; align-items: center; justify-content: flex-end; gap: 5px; font-size: 11.5px; white-space: nowrap; }
+  .bi-t { display: inline-flex; flex: none; }
   .more { padding: 2px 18px 14px; display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
   .more p { margin: 0; font-size: 12.5px; line-height: 1.65; color: var(--dim); }
   .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 11.5px; color: var(--faint); }

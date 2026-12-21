@@ -42,6 +42,8 @@ const HANDSHAKE_TIMEOUT_SECS: u64 = 120;
 /// 本轮收集的状态（与 agent.rs Collect 同型，但 ACP 专用字段更少）。
 struct State {
     managed_denied: bool,
+    /// 托管权限拦下的第一个工具请求（命令或工具名 + 路径），写进失败原因，方便看是哪一步被拦
+    denied_what: String,
     text: String,
     tools: Vec<ToolCall>,
     session_ref: String,
@@ -84,6 +86,22 @@ pub(crate) const MANAGED_DENIED: &str = "Antigravity 托管权限拒绝了工具
 fn antigravity_quota_notice(text: &str) -> bool {
     let t = text.trim();
     t.chars().count() < 400 && agent::detect_usage_limit(t).is_some() && (t.starts_with('⚠') || t.to_ascii_lowercase().contains("quota"))
+}
+
+/// 被拦的工具请求说成一句：命令就写命令，其它写工具名和路径（截短）
+fn denied_label(tool: &serde_json::Value) -> String {
+    let raw = &tool["rawInput"];
+    let cmd = raw.get("CommandLine").or_else(|| raw.get("command")).and_then(|s| s.as_str()).unwrap_or("");
+    let s = if !cmd.is_empty() {
+        format!("命令 {cmd}")
+    } else {
+        let name = tool["name"].as_str().or_else(|| tool["title"].as_str()).unwrap_or("未知工具");
+        let path = ["Path", "TargetFile", "DirectoryPath", "SearchPath", "AbsolutePath", "path", "file_path", "Url", "url"]
+            .iter().find_map(|k| raw[*k].as_str()).unwrap_or("");
+        if path.is_empty() { name.to_string() } else { format!("{name} {path}") }
+    };
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > 160 { format!("{}…", s.chars().take(160).collect::<String>()) } else { s }
 }
 
 fn antigravity_managed_permission(
@@ -362,6 +380,7 @@ pub async fn run_turn(
         session_ref: session_ref.clone(),
         raw_tail: String::new(),
         managed_denied: false,
+        denied_what: String::new(),
     }));
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_task = stderr.map(|s| collect_stderr(s, err_buf.clone()));
@@ -418,7 +437,7 @@ pub async fn run_turn(
             // 当成功的话托管会记成「AI 没有做出任何改动」、接着拿它开新回合，一条条失败下去
             "end_turn" if antigravity && s.tools.is_empty() && antigravity_quota_notice(&s.text) => (false, s.text.clone(), s.text.trim().to_string()),
             "end_turn" | "cancelled" if s.managed_denied && s.text.trim().is_empty() && (done.stop_reason == "end_turn" || done.cancel_category == "PermissionRejected") =>
-                (false, String::new(), MANAGED_DENIED.into()),
+                (false, String::new(), if s.denied_what.is_empty() { MANAGED_DENIED.into() } else { format!("{MANAGED_DENIED}：{}", s.denied_what) }),
             "end_turn" => (true, s.text.clone(), String::new()),
             // 用户在批准卡上点了拒绝：grok 会取消整轮——这是用户主动决定，不算错误。
             "cancelled" if done.cancel_category == "PermissionRejected" => {
@@ -717,7 +736,11 @@ async fn pump(
                     };
                     let mut options = msg["params"]["options"].clone();
                     if managed_root.is_some() {
-                        if !allow { st.lock().unwrap().managed_denied = true; }
+                        if !allow {
+                            let mut g = st.lock().unwrap();
+                            g.managed_denied = true;
+                            if g.denied_what.is_empty() { g.denied_what = denied_label(&msg["params"]["toolCall"]); }
+                        }
                         if let Some(list) = options.as_array_mut() {
                             list.retain(|option| matches!(option["kind"].as_str(), Some("allow_once" | "reject_once")));
                         }
