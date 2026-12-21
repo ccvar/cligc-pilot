@@ -60,7 +60,6 @@ export function permTipFor(brain: string, perm: string, ssh = false): string {
   return '';
 }
 export function permOptsFor(brain: string, ssh = false) {
-  if (brain === 'antigravity') return permOpts.filter((o) => o.value === 'plan' || o.value === 'ask');
   if (ssh) {
     // 远程连接下「询问/自动」对三家**都有意义**：远程命令的闸在 Pilot 的 AI 桥里（bridge.rs），
     // 与厂商无关 —— 所以这里不像下面那样把 codex 的这两档灰掉。

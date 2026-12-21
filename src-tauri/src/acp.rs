@@ -251,7 +251,9 @@ pub async fn run_turn(
 
     let antigravity = brain == "antigravity";
     let managed = antigravity && crate::site_runner::is_unattended(&turn_id);
-    let mode = if antigravity && mode != PermMode::Plan { PermMode::Ask } else { mode };
+    // 托管（无人值守）的放行范围由 antigravity_managed_permission 自己定，只分计划档和其它档；
+    // 你自己开的对话和 Grok 一样，按你选的询问 / 自动 / 全自动档走 decide
+    let mode = if managed && mode != PermMode::Plan { PermMode::Ask } else { mode };
     let profile = if managed {
         match antigravity_managed_profile() {
             Ok(profile) => Some(profile),
