@@ -5,15 +5,16 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { apiEffortValue, apiReasoningLevels, normalizeApiEffort } from './apiReasoning.ts';
 import { appSource, asScript, read } from './testing/appSource.mjs';
+import bundled from './models.json' with { type: 'json' };
 
 const page=appSource();
 const models=read('lib/state/models.ts');
 const fx=fs.readFileSync(new URL('./ModelFx.svelte',import.meta.url),'utf8');
 // 档位表在 effortStops.ts（对话框的模型面板和站点运营的模型菜单共用）
 const es=read('lib/effortStops.ts');
-const stopsOf=(value,protocol)=>{ const [brain,...m]=value.split('::');
+const stopsOf=(value,protocol,codex=[])=>{ const [brain,...m]=value.split('::');
   return JSON.parse(evaluate(es,'export type Stop','/** 档位存的值','stopsFor(brain,model,protocol).map(s=>({v:s.v,l:s.l}))',
-    {brain,model:m.join('::'),protocol,apiReasoningLevels})); };
+    {brain,model:m.join('::'),protocol,apiReasoningLevels,catalog:{codex}})); };
 function evaluate(source,start,end,expression,context={}) {
   const from=source.indexOf(start),to=source.indexOf(end,from);
   assert.ok(from>=0&&to>from);
@@ -21,8 +22,8 @@ function evaluate(source,start,end,expression,context={}) {
     {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText,context);
 }
 test('new presets use exact model IDs and preserve legacy choices',()=>{
-  const lists=JSON.parse(evaluate(models,'const CLAUDE_MODELS =','// Grok（订阅通道）',
-    '({claude:CLAUDE_MODELS,codex:CODEX_MODELS})'));
+  const lists={claude:bundled.claude.map(m=>({value:m.id,label:m.label})),
+    codex:JSON.parse(evaluate(models,'const CODEX_MODELS =','// Grok（订阅通道）','CODEX_MODELS'))};
   for(const [family,id,label] of [['claude','claude-opus-5-6','Opus 5.6'],['claude','claude-sonnet-5-6','Sonnet 5.6'],
     ['claude','claude-opus-5-5','Opus 5.5'],['claude','claude-sonnet-5','Sonnet 5'],
     ['codex','gpt-6-sol','GPT-6 Sol'],['codex','gpt-6-luna','GPT-6 Luna']]) {
@@ -47,15 +48,17 @@ test('GPT-6 Codex effort levels follow subscription capabilities, Luna excludes 
     assert.deepEqual(stops,expected);
   }
 });
-test('Opus 5.5 fast mode is offered consistently by picker and launcher',()=>{
-  for(const [source,name] of [[page,'FAST_MODELS'],[fx,'FAST_OK']]) {
-    const match=source.match(new RegExp(`const ${name} = (\\[[^;]+\\]);`));
-    assert.ok(match);
-    const fast=vm.runInNewContext(match[1]);
-    assert.ok(fast.includes('claude-opus-5-5'));
-    // 官方不支持 / 已下线的不能给开关
-    for(const id of ['claude-opus-5-6','claude-opus-4-8']) assert.ok(!fast.includes(id),id);
-  }
+test('fast mode is offered only for models the catalog marks',()=>{
+  const fast=bundled.claude.filter(m=>m.fast).map(m=>m.id);
+  // Opus 5.6 官方还没开放，Opus 4.8 已下线
+  assert.deepEqual(fast.sort(),['claude-opus-5','claude-opus-5-5']);
+  assert.match(models,/fastable = \(m: string\) => catalog\.claude\.some/);
+  assert.match(fx,/fastable = \$derived\(.*catalog\.claude\.some/);
+});
+test('Codex effort levels follow the local model list when it has the model',()=>{
+  const codex=[{id:'gpt-7',efforts:['low','medium','high','max','persistent']}];
+  assert.deepEqual(stopsOf('codex::gpt-7',undefined,codex).map(s=>s.v),['','low','medium','high','max']);
+  assert.deepEqual(stopsOf('codex::gpt-7').map(s=>s.v),['','low','medium','high']);
 });
 test('Luna displays max for a retained Sol ultra setting instead of falsely showing automatic',()=>{
   const state=JSON.parse(evaluate(fx,'  const effectiveEffort =','  /** 拖动中的',

@@ -107,8 +107,14 @@ pub fn backfill_site(site_dir: &Path, convs: &[&crate::convo::Conversation]) {
 /// 官方价（美元 / 百万 token）：输入、输出、缓存读取、缓存写入（5 分钟）。只认 Claude 的型号，认不出的不估金额。
 fn price(model: &str) -> Option<(f64, f64, f64, f64)> {
     let m = model.to_ascii_lowercase();
+    // 清单里有的以清单为准；下面是清单没列、或名字带服务商前缀的
+    if let Some([i, o, r, w]) = crate::model_catalog::claude(&m).and_then(|c| c.price) {
+        return Some((i, o, r, w));
+    }
     let has = |k: &str| m.contains(k);
-    Some(if has("fable-5-1") || has("mythos-5-1") {
+    Some(if has("fable-5-2") || has("mythos-5-2") {
+        (8.0, 40.0, 0.2, 10.0)
+    } else if has("fable-5-1") || has("mythos-5-1") {
         (10.0, 50.0, 0.25, 12.5)
     } else if has("fable") || has("mythos") {
         (10.0, 50.0, 1.0, 12.5)
@@ -250,6 +256,8 @@ mod tests {
         assert_eq!(price("claude-opus-5-6"), Some((4.0, 20.0, 0.2, 5.0)));
         assert_eq!(price("claude-sonnet-5-6"), Some((2.0, 10.0, 0.1, 2.5)));
         assert_eq!(price("claude-sonnet-5"), Some((2.0, 10.0, 0.2, 2.5)));
+        assert_eq!(price("claude-fable-5-2"), Some((8.0, 40.0, 0.2, 10.0)));
+        assert_eq!(price("vendor/claude-opus-5-6"), price("claude-opus-5-6-20261220"));
     }
 
     #[test]

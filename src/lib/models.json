@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "rev": 2026122201,
+  "claude": [
+    { "id": "claude-opus-5-6", "label": "Opus 5.6", "sub": "最新 Opus · 1M 上下文", "ctx": 1000000, "price": [4, 20, 0.2, 5], "api_efforts": ["low", "medium", "high", "xhigh", "max"] },
+    { "id": "claude-sonnet-5-6", "label": "Sonnet 5.6", "sub": "最新 Sonnet · 性价比 · 1M 上下文", "ctx": 1000000, "price": [2, 10, 0.1, 2.5], "api_efforts": ["low", "medium", "high", "xhigh", "max"] },
+    { "id": "claude-opus-5-5", "label": "Opus 5.5", "sub": "上一代 Opus · 1M 上下文", "ctx": 1000000, "fast": true, "price": [4, 20, 0.2, 5] },
+    { "id": "claude-sonnet-5", "label": "Sonnet 5", "sub": "较早的 Sonnet · 1M 上下文", "ctx": 1000000, "price": [2, 10, 0.2, 2.5] },
+    { "id": "claude-opus-5", "label": "Opus 5", "sub": "较早的 Opus · 1M 上下文", "ctx": 1000000, "fast": true, "price": [5, 25, 0.5, 6.25] },
+    { "id": "claude-opus-4-8", "label": "Opus 4.8", "sub": "更早的 Opus · 1M 上下文", "ctx": 1000000, "price": [5, 25, 0.5, 6.25] },
+    { "id": "claude-fable-5-2", "label": "Fable 5.2", "sub": "旗舰 · 最新 Fable · 1M 上下文", "ctx": 1000000, "price": [8, 40, 0.2, 10], "api_efforts": ["low", "medium", "high", "xhigh", "max"] },
+    { "id": "claude-fable-5-1", "label": "Fable 5.1", "sub": "上一代 Fable · 1M 上下文", "ctx": 1000000, "price": [10, 50, 0.25, 12.5] },
+    { "id": "claude-fable-5", "label": "Fable 5", "sub": "更早的 Fable · 1M 上下文", "ctx": 1000000, "price": [10, 50, 1, 12.5] },
+    { "id": "haiku", "label": "Haiku", "sub": "最快 · 当前 Haiku 4.5 · 200k 上下文", "ctx": 200000 }
+  ]
+}

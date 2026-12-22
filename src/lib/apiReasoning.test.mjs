@@ -4,7 +4,7 @@ import capabilities from './apiReasoningCapabilities.json' with { type: 'json' }
 import { apiEffortValue, apiReasoningLevels, apiReasoningModelMatches, normalizeApiEffort } from './apiReasoning.ts';
 
 test('screenshot Claude models share the verified five API effort levels', () => {
-  for (const model of ['claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5']) {
+  for (const model of ['claude-opus-5-6', 'claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5']) {
     assert.deepEqual(apiReasoningLevels('anthropic_messages', model), ['low', 'medium', 'high', 'xhigh', 'max']);
   }
   assert.deepEqual(apiReasoningLevels('anthropic_messages', 'claude-sonnet-4-6'), ['low', 'medium', 'high', 'max']);

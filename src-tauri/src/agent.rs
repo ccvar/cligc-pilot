@@ -430,6 +430,8 @@ struct CodexAppServer {
     loaded_threads: Mutex<HashSet<String>>,
     next_id: AtomicU64,
     dead: Arc<AtomicBool>,
+    /// 启动时用的是哪一份 codex；升级后会变，空闲时据此换成新版（不用重启 Pilot）
+    binary: Option<BinaryStamp>,
     // 持有 Child 才能保证 Pilot 生命周期内复用同一个 app-server；Drop 会终止它。
     _child: Arc<tokio::sync::Mutex<Child>>,
 }
@@ -446,7 +448,26 @@ enum CodexAppServerAttempt {
     ThreadBusy(String),
 }
 
+/// 可执行文件的身份：npm 升级会改写文件，Homebrew / 官方安装器会让链接指到新目录，都能看出来。
+type BinaryStamp = (PathBuf, u64, std::time::SystemTime);
+
+fn binary_stamp(path: &Path) -> Option<BinaryStamp> {
+    let real = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&real).ok()?;
+    Some((real, meta.len(), meta.modified().ok()?))
+}
+
+/// 认不出现在的文件（升级到一半、被移走）时不动，继续用已经在跑的
+fn binary_replaced(started: &Option<BinaryStamp>, now: &Option<BinaryStamp>) -> bool {
+    now.is_some() && started != now
+}
+
 impl CodexAppServer {
+    /// 没有正在执行的对话，也没有等着回复的请求
+    fn is_idle(&self) -> bool {
+        self.sinks.lock().unwrap().is_empty() && self.pending.lock().unwrap().is_empty()
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -569,8 +590,10 @@ async fn codex_app_server(
     let transition = CODEX_APP_SERVER_TRANSITION.get_or_init(|| tokio::sync::Mutex::new(()));
     let _transition_guard = transition.lock().await;
     let servers = CODEX_APP_SERVERS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let bin = crate::brains::resolve_bin("codex");
+    let binary = binary_stamp(Path::new(&bin));
 
-    // 环境（如 SSH 桥租约）变化时，先把同连接、同工作目录下已经空闲的
+    // 环境（如 SSH 桥租约）变化、或 Codex 升级过时，先把同连接、同工作目录下已经空闲的
     // 旧服务完整关停并 wait，再启动新服务。仅从 HashMap 移除会让 kill_on_drop 与
     // 新 thread/resume 竞速，在 Windows 上尤其容易留下短暂的 active writer。
     let stale_servers = {
@@ -578,9 +601,9 @@ async fn codex_app_server(
         let stale_keys = guard
             .iter()
             .filter_map(|(existing_key, server)| {
-                (existing_key != &key
+                ((existing_key != &key || binary_replaced(&server.binary, &binary))
                     && existing_key.starts_with(&scope)
-                    && server.sinks.lock().unwrap().is_empty())
+                    && server.is_idle())
                 .then_some(existing_key.clone())
             })
             .collect::<Vec<_>>();
@@ -601,7 +624,7 @@ async fn codex_app_server(
         }
     }
 
-    let mut cmd = Command::new(crate::brains::resolve_bin("codex"));
+    let mut cmd = Command::new(&bin);
     cmd.args(["app-server", "--stdio"]);
     apply_env_cwd(&mut cmd, conn, work_dir, api_key, lease);
     cmd.stdin(Stdio::piped())
@@ -723,6 +746,7 @@ async fn codex_app_server(
         loaded_threads: Mutex::new(HashSet::new()),
         next_id: AtomicU64::new(1),
         dead,
+        binary,
         _child: child,
     });
     server
@@ -1092,7 +1116,7 @@ fn validate_codex_model(model: &str) -> Result<Option<String>, String> {
 fn codex_effort<'a>(model: &str, effort: &'a str) -> &'a str {
     // A conversation can retain Sol/Astra's effort when the user switches to Luna.
     // Luna's highest subscription-channel tier is max, not ultra.
-    if model.trim() == "gpt-6-luna" && effort == "ultra" {
+    if model.trim().ends_with("-luna") && effort == "ultra" {
         "max"
     } else {
         effort
@@ -1604,7 +1628,7 @@ pub async fn run_turn(
     model: String,
     perm_mode: String,
     effort: String,
-    // fast 模式：只有 FAST_MODELS 支持（CLI 2.1.205+ 才认 headless 的 fastMode 键）。
+    // fast 模式：只有 models.json 里标了 fast 的型号支持（CLI 2.1.205+ 才认 headless 的 fastMode 键）。
     fast: bool,
     data_dir: PathBuf,
     ssh: crate::ssh::SshSessions,
@@ -2254,9 +2278,6 @@ pub(crate) fn apply_env_cwd(
     }
 }
 
-/// 支持 fast 模式的 Claude 型号，和前端 models.ts 的 FAST_MODELS 一致：https://code.claude.com/docs/en/fast-mode
-const FAST_MODELS: &[&str] = &["claude-opus-5-5", "claude-opus-5"];
-
 #[allow(clippy::too_many_arguments)]
 fn build_claude(
     conn: &Connection,
@@ -2292,7 +2313,7 @@ fn build_claude(
         &perm.pending_dir,
         &perm.ssh_js,
         // 会话存着的 fast 可能是换模型前开的：不支持的型号就不下发（Opus 4.8 带着它会被接口直接拒绝）
-        perm.fast && FAST_MODELS.contains(&model),
+        perm.fast && crate::model_catalog::claude(model).is_some_and(|m| m.fast),
     )?;
     let prompt_file = if is_first {
         system
@@ -3292,6 +3313,61 @@ mod tests {
             assert_eq!(cmd.as_std().get_args().any(|a| a == "--settings"), on, "{model}");
         }
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// 真 Codex：PILOT_CODEX_OLD / PILOT_CODEX_NEW 指两个版本，运行中把 PATH 上的 codex 换掉，看常驻进程是否跟着换。
+    /// 只做 initialize，不发消息、不花额度。
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore]
+    async fn live_codex_upgrade_replaces_idle_server() {
+        let (Ok(old), Ok(new)) = (std::env::var("PILOT_CODEX_OLD"), std::env::var("PILOT_CODEX_NEW")) else { return };
+        let dir = std::env::temp_dir().join(format!("pilot-swap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("codex");
+        let point = |to: &str| { let _ = fs::remove_file(&link); std::os::unix::fs::symlink(to, &link).unwrap(); };
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()));
+        let conn: Connection = serde_json::from_value(serde_json::json!({"id": "swap", "name": "", "kind": "workspace", "skill_dir": "", "key_prefix": "", "key_kind": "", "created_at": ""})).unwrap();
+        let wd = dir.to_string_lossy().into_owned();
+        point(&old);
+        let a = codex_app_server(&conn, &wd, "", None).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &codex_app_server(&conn, &wd, "", None).await.unwrap()), "没升级就一直复用");
+        // 有对话正在执行：升级了也不打断
+        let (tx, _rx) = oneshot::channel();
+        a.pending.lock().unwrap().insert(9999, tx);
+        point(&new);
+        assert!(Arc::ptr_eq(&a, &codex_app_server(&conn, &wd, "", None).await.unwrap()));
+        assert!(!a.dead.load(Ordering::SeqCst));
+        // 空闲后换新
+        a.pending.lock().unwrap().remove(&9999);
+        let b = codex_app_server(&conn, &wd, "", None).await.unwrap();
+        assert!(!Arc::ptr_eq(&a, &b) && a.dead.load(Ordering::SeqCst));
+        assert_eq!(b.binary.as_ref().unwrap().0, fs::canonicalize(&new).unwrap());
+        b.shutdown().await;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notices_when_codex_was_upgraded() {
+        let dir = std::env::temp_dir().join(format!("pilot-stamp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (v1, v2, link) = (dir.join("v1"), dir.join("v2"), dir.join("codex"));
+        fs::write(&v1, "old").unwrap();
+        fs::write(&v2, "old").unwrap();
+        std::os::unix::fs::symlink(&v1, &link).unwrap();
+        let started = binary_stamp(&link);
+        assert!(started.is_some() && !binary_replaced(&started, &binary_stamp(&link)));
+        // 原地改写（npm）
+        fs::write(&v1, "newer").unwrap();
+        assert!(binary_replaced(&started, &binary_stamp(&link)));
+        // 链接指到新目录（Homebrew / 官方安装器）
+        let started = binary_stamp(&link);
+        fs::remove_file(&link).unwrap();
+        assert!(!binary_replaced(&started, &binary_stamp(&link)), "升级到一半时不动");
+        std::os::unix::fs::symlink(&v2, &link).unwrap();
+        assert!(binary_replaced(&started, &binary_stamp(&link)));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -36,6 +36,7 @@ mod data_cmds;
 mod keychain;
 mod launch_cmds;
 mod managed;
+mod model_catalog;
 mod managed_cmds;
 mod node_boot;
 mod ops_cmds;
@@ -3762,7 +3763,7 @@ async fn create_conversation(
     model: String,
     perm_mode: String,
     effort: String,
-    // fast 模式（支持的型号见 agent.rs 的 FAST_MODELS）。tauri 命令参数不吃 serde 属性，前端必须显式传。
+    // fast 模式（支持的型号见 src/lib/models.json 的 fast）。tauri 命令参数不吃 serde 属性，前端必须显式传。
     fast: bool,
     workspace_dir: String,
     message: String,
@@ -4956,6 +4957,7 @@ pub fn run() {
             setup_tray(app.handle())?;
             #[cfg(target_os = "macos")]
             setup_app_menu(app.handle())?;
+            model_catalog::start(app.handle().clone(), &data_dir);
             site_runner::start_scheduler(app.handle().clone());
             push::start(app.handle().clone());
             // 邮箱验证码的本机端口（phone.cjs 的 mail-* 命令从这里取）
@@ -5010,6 +5012,7 @@ pub fn run() {
             open_conn_window,
             show_edit_menu,
             detect_brains,
+            model_catalog::model_lists,
             list_api_profiles,
             save_api_profile,
             delete_api_profile,

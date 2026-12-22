@@ -1,6 +1,7 @@
 // 推理强度的档位：不同执行器、不同模型支持的档位不一样，对话框的模型面板（ModelFx）和站点运营的模型菜单（ModelMenu）共用这一份。
 import { apiReasoningLevels } from './apiReasoning';
 import type { ApiProtocol } from './apiProfiles';
+import { catalog } from './state/catalog.svelte.js';
 
 export type Stop = { v: string; l: string; d: string };
 export const BASE_STOPS: Stop[] = [
@@ -59,6 +60,9 @@ export function stopsFor(brain: string, model: string, protocol?: ApiProtocol): 
   if (brain === 'antigravity' && /^gemini-4-(neon|hydrogen)$/.test(model)) {
     return [...BASE_STOPS, { v: 'xhigh', l: '极高', d: '扩展推理' }];
   }
+  // Codex 本机清单写了支持哪些档就照它的（认不出的档不显示）
+  const listed = brain === 'codex' ? catalog.codex.find((m) => m.id === model)?.efforts : undefined;
+  if (listed?.length) return CODEX_ASTRA_STOPS.filter((s) => !s.v || listed.includes(s.v));
   if (brain === 'codex' && /^gpt-6(\.\d+)?-(astra|sol|terra)$/.test(model)) return CODEX_ASTRA_STOPS;
   if (brain === 'codex' && /^gpt-6(\.\d+)?-luna$/.test(model)) return CODEX_LUNA_STOPS;
   return BASE_STOPS;

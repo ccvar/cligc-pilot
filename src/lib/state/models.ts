@@ -2,6 +2,7 @@ import type { ApiProfile } from '$lib/apiProfiles';
 import type { Brain, LocalBrain } from '$lib/types';
 import { app } from './app.svelte.js';
 import { launcher } from './launcher.svelte.js';
+import { catalog } from './catalog.svelte.js';
 
 export function apiProfile(brain: string): ApiProfile | undefined {
   return brain.startsWith('api:') ? app.apiProfiles.find((p) => p.id === brain.slice(4)) : undefined;
@@ -13,9 +14,8 @@ export function modelIcon(brain: string): string {
 /** 第一个可用（已装已登录）的厂商；全不可用时回退 claude（保持旧行为）。 */
 export function antigravityChatAvailable(): boolean { return app.isWorkspaceChat || app.isSiteConn || app.isSitesHub; }
 export function firstUsableBrain(): Brain { return app.ALL_BRAINS.find((b) => (b !== 'antigravity' || antigravityChatAvailable()) && brainUsable(b)) ?? 'claude'; }
-// Opus 5.6 官方还没开放 fast；Opus 4.8 的 fast 已于 2026-11-30 下线，开着会直接报错
-const FAST_MODELS = ['claude-opus-5-5', 'claude-opus-5'];
-export const fastable = (m: string) => FAST_MODELS.includes(m);
+/** 哪些型号支持 Fast 写在 models.json：Opus 5.6 官方还没开放；Opus 4.8 的已于 2026-11-30 下线，开着会直接报错 */
+export const fastable = (m: string) => catalog.claude.some((c) => c.fast && c.id === m);
 const permOpts = [
   { value: 'plan', label: '计划', sub: '只读 · 只给方案' },
   { value: 'ask', label: '询问', sub: '每步都要你批准' },
@@ -84,11 +84,12 @@ export function customsOf(b: string): string[] { return b.startsWith('api:') || 
 //（ACP initialize 的 totalContextTokens 实测值）。Claude 当前 Sonnet / Opus / Fable 是 1M；
 // Haiku 4.5 仍是 200k。旧版或无法识别的自定义 Claude ID 保守按 200k。
 //
-// ★ 加新模型时**必须同时改这里**，否则它会掉进最后那个 200k 兜底 —— 用量百分比、
-//   「快满了」提示、自动压缩时机全部按错误的窗口算，而且不报错、只是数字悄悄不对。
+// 清单里写了窗口大小的以清单为准（models.json 的 ctx、Codex 本机清单）；下面的规则管清单没有的。
 //   `-5` 这一支（sonnet-5 / opus-5 / fable-5）没有第三段版本号，别套 `-4-[6-9]` 那种写法。
 function ctxLimit(brain: string, model = ''): number {
   if (brain.startsWith('api:') || brain === 'antigravity') return 0; // Capability is not inferable from a custom model ID.
+  const listed = (brain === 'claude' ? catalog.claude : brain === 'codex' ? catalog.codex : []).find((m) => m.id === model.trim())?.ctx;
+  if (listed) return listed;
   // codex 缓存里 GPT-6.2 Sol、6.1 Sol / Terra 的默认窗口是 500k，其余 272k
   if (brain === 'codex') return /^gpt-6\.[12]-(sol|terra)$/.test(model.trim()) ? 500000 : 272000;
   if (brain === 'grok') return 500000;
@@ -129,47 +130,32 @@ export function brainTitle(b?: string): string {
 export function brainLabel(b: string): string { return b.startsWith('api:') ? `${apiProfile(b)?.name || '已移除的连接'} · API` : brainTitle(b); }
 
 // 下拉选项
-// Sonnet / Haiku 用别名（--model sonnet/haiku），永远指向该档「当前最新」，厂商发新版自动
-// 跟随、无需更新客户端；sub 里的版本号只是提示，可能滞后。
-// Fable 各版本与 Opus 两档例外，走全 ID（原因见下），出新版需回来改这里。
+// Claude 的型号在 src/lib/models.json：随包自带，也从 GitHub 在线更新，加新型号改那个文件（记得加大 rev）就行。
 //
-// ★ Opus 两档都**钉全 ID**，不用 opus 别名：
-//   - 别名不会指到 Opus 5（那是它必须写全 ID 的原因）；
-//   - 且别名此刻也不指 4.8 —— 让它自报模型返回的是 claude-opus-4-6。自报版本本来就不可靠，
-//     不足以断定别名真指 4.6；但既然拿不准，就别用一个标着「4.8」的选项去赌别名解析到哪。
-//   钉住 claude-opus-4-8 后，标签写的就是实际发出去的，用户点 4.8 一定得到 4.8。
-//   代价与 Fable 相同：厂商出新版不会自动跟随，得回来改这里。
-//
+// ★ 一律钉全 ID，不用 opus / sonnet 别名：别名由 CLI 解析且会落后（2.1.96 把 sonnet 解析成 4.6，用户实测抓到），
+//   标签写的必须就是实际发出去的。
+// ★ 有的型号要求 Claude Code 够新：fable-5-2 要 ≥ 2.1.290，否则直接报 400；5.6 两档旧版（如 2.1.283）也能用，
+//   但会按 200k 上下文算、长对话提早压缩。升级 CLI 即可。
 // ★ 测「某个 --model ID 存不存在」的前提：**CLI 凭据必须是有效的**。
-//   凭据过期时，claude CLI 对**任何** --model 值都静默返回空 + exit 0 —— 连凭空编的
-//   claude-definitely-not-real-9 也一样，此时「没报错」完全不等于「ID 有效」。
-//   凭据有效后才有判别力：真 ID 返回内容，假 ID 明确回
-//   「There's an issue with the selected model (…). It may not exist or you may not have access to it.」
-//   claude-opus-5 与 claude-opus-4-8 都是这么验的（真回话 + 同轮假 ID 被拒）。
-const CLAUDE_MODELS = [
-  // ★ 必须用显式 ID，不能用别名 'sonnet'：别名由 CLI 解析，2.1.96 把它解析成
-  //   claude-sonnet-4-6 —— 标签写着 Sonnet 5、实际跑的是 4.6（用户实测抓到）。
-  // 5.6 两档：Claude Code 太旧（如 2.1.283）也能用，但会按 200k 上下文算、长对话提早压缩；升级 CLI 即可
-  { value: 'claude-opus-5-6', label: 'Opus 5.6', sub: '最新 Opus · 1M 上下文' },
-  { value: 'claude-sonnet-5-6', label: 'Sonnet 5.6', sub: '最新 Sonnet · 性价比 · 1M 上下文' },
-  { value: 'claude-opus-5-5', label: 'Opus 5.5', sub: '上一代 Opus · 1M 上下文' },
-  { value: 'claude-sonnet-5', label: 'Sonnet 5', sub: '较早的 Sonnet · 1M 上下文' },
-  { value: 'claude-opus-5', label: 'Opus 5', sub: '较早的 Opus · 1M 上下文' },
-  { value: 'claude-opus-4-8', label: 'Opus 4.8', sub: '更早的 Opus · 1M 上下文' },
-  // claude-fable-5-2 要 Claude Code ≥ 2.1.290，旧版 CLI 直接报 400「does not support this model」，升级 CLI 即可
-  { value: 'claude-fable-5-2', label: 'Fable 5.2', sub: '旗舰 · 最新 Fable · 1M 上下文' },
-  { value: 'claude-fable-5-1', label: 'Fable 5.1', sub: '上一代 Fable · 1M 上下文' },
-  { value: 'claude-fable-5', label: 'Fable 5', sub: '更早的 Fable · 1M 上下文' },
-  { value: 'haiku', label: 'Haiku', sub: '最快 · 当前 Haiku 4.5 · 200k 上下文' },
-];
+//   凭据过期时，claude CLI 对**任何** --model 值都静默返回空 + exit 0，此时「没报错」不等于「ID 有效」。
+//   所以每次都要同时跑一个假 ID 对照：真 ID 有回话，假 ID 被拒。
+type ModelEntry = { value: string; label: string; sub: string };
+function claudeModels(): ModelEntry[] { return catalog.claude.map((m) => ({ value: m.id, label: m.label, sub: m.sub })); }
+/** 本机清单 + 自带的：顺序照厂商清单，认识的用自带的中文说明；清单里没有的老型号留在后面，旧对话还认得出 */
+function withLocal(known: ModelEntry[], local: { id: string; label: string; sub: string }[], vendor: string): ModelEntry[] {
+  const [auto, ...rest] = known;
+  const listed = local.map((m) => rest.find((k) => k.value === m.id)
+    ?? { value: m.id, label: m.label.replace(/^(GPT-[\d.]+)-/, '$1 '), sub: m.sub || `${vendor} 提供` });
+  return [auto, ...listed, ...rest.filter((k) => !listed.includes(k))];
+}
 // Codex 档位 = 具体模型 ID（-c model=）。首项「跟随 Codex 默认」= 不覆盖本地 codex 配置。
-// 型号取自本机 codex 模型清单，会随厂商更新；要用别的新模型走下方「自定义模型 ID」。
+// 这里是自带的中文说明；新型号从本机 codex 模型清单自动出现（见 withLocal），不用回来加。
 const CODEX_MODELS = [
   { value: '', label: '跟随 Codex 默认', sub: '用本地 codex 配置' },
   // 菜单展示官方模型容量；不要把 Codex 缓存默认窗口当成模型上限。
   // GPT-6.2 / 6.1 取自本机 codex 模型清单（codex 0.166，2026-12）
-  { value: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', sub: '最新旗舰 · 复杂编程与专业任务' },
-  { value: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', sub: '最新 · 编程与日常主力' },
+  { value: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', sub: '复杂编程与专业任务' },
+  { value: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', sub: '编程与日常主力' },
   { value: 'gpt-6.1-terra', label: 'GPT-6.1 Terra', sub: '高效 · 擅长看图' },
   { value: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', sub: '上一代 · 编程与日常' },
   // https://developers.openai.com/api/docs/models/gpt-6-astra
@@ -189,15 +175,15 @@ const CODEX_MODELS = [
 // 不传 --model，厂商换默认时自动跟随。显式档位方便会话固定模型与回退上一代。
 const GROK_MODELS = [
   { value: '', label: '跟随 Grok 默认', sub: '使用 CLI 当前默认模型' },
-  { value: 'grok-4.7', label: 'Grok 4.7', sub: '最新 · 500k 上下文' },
+  { value: 'grok-4.7', label: 'Grok 4.7', sub: '500k 上下文' },
   { value: 'grok-4.6', label: 'Grok 4.6', sub: '上一代 · 500k 上下文' },
   { value: 'grok-4.5', label: 'Grok 4.5', sub: '上一代 · 500k 上下文' },
 ];
 /** API 连接里的模型 ID 换成好认的名字：认识的用各家列表里的名字（claude-opus-5-5 →「Opus 5.5」），不认识的照原样 */
 function apiModelName(id: string): string {
-  return [...CLAUDE_MODELS, ...CODEX_MODELS, ...GROK_MODELS].find((m) => m.value && m.value === id)?.label ?? id;
+  return [...claudeModels(), ...modelOptsFor('codex'), ...modelOptsFor('grok')].find((m) => m.value && m.value === id)?.label ?? id;
 }
-function modelOptsFor(b: string) {
+function modelOptsFor(b: string): ModelEntry[] {
   // API 的模型名前加「API」，和本机客户端的同名模型分得开（如「API Opus 5.5」和「Opus 5.5」）；小字里是「API · 连接名」
   if (b.startsWith('api:')) {
     return (apiProfile(b)?.models ?? []).map((id) => ({ value: id, label: `API ${apiModelName(id)}`, sub: brainAvailability(b) }));
@@ -211,13 +197,23 @@ function modelOptsFor(b: string) {
     ];
     return entries.map(([value, label]) => ({ value, label, sub: 'Antigravity' }));
   }
-  return b === 'codex' ? CODEX_MODELS : b === 'grok' ? GROK_MODELS : CLAUDE_MODELS;
+  return b === 'codex' ? withLocal(CODEX_MODELS, catalog.codex, 'Codex') : b === 'grok' ? withLocal(GROK_MODELS, catalog.grok, 'Grok') : claudeModels();
 }
 // launcher / 会话里可选：预设档位 + 该厂商的全局自定义模型 ID（定时任务表单仍只用预设 + 自己的 modelCustom）。
-export function launcherModelOpts(b: string) { return [...modelOptsFor(b), ...customsOf(b).map((id) => ({ value: id, label: id, sub: '自定义' }))]; }
+export function launcherModelOpts(b: string): ModelEntry[] {
+  const preset = modelOptsFor(b);
+  // 自己加过的 ID 后来进了清单：只留清单里那一条
+  return [...preset, ...customsOf(b).filter((id) => !preset.some((m) => m.value === id)).map((id) => ({ value: id, label: id, sub: '自定义' }))];
+}
 export function defaultModelFor(b: string): string {
   if (b.startsWith('api:')) return apiProfile(b)?.default_model ?? '';
   if (b === 'antigravity') return modelOptsFor(b)[0]?.value ?? 'gemini-4-neon';
   return b === 'claude' ? 'claude-sonnet-5' : '';
 }
-export function isLauncherModel(b: string, m: string): boolean { return b.startsWith('api:') && !app.apiProfilesLoaded || launcherModelOpts(b).some((o) => o.value === m); }
+/** 清单还没读到（刚启动，或 Codex / Grok 正在重建自己的清单）时，存着的新型号先当有效，别把用户选的重置掉 */
+function awaitingCatalog(b: string, m: string): boolean {
+  return b === 'claude' ? !catalog.loaded && m.startsWith('claude-')
+    : b === 'codex' ? !catalog.codex.length && m.startsWith('gpt-')
+      : b === 'grok' && !catalog.grok.length && m.startsWith('grok-');
+}
+export function isLauncherModel(b: string, m: string): boolean { return b.startsWith('api:') && !app.apiProfilesLoaded || awaitingCatalog(b, m) || launcherModelOpts(b).some((o) => o.value === m); }

@@ -80,7 +80,7 @@ pub struct Conversation {
     /// 思考等级（推理强度）：'' 默认 | low | medium | high。每轮下发，运行中可改。
     #[serde(default)]
     pub effort: String,
-    /// fast 模式：只有 agent.rs 的 FAST_MODELS 支持。旧会话反序列化缺这个键 → default false。
+    /// fast 模式：只有 src/lib/models.json 里标了 fast 的型号支持。旧会话反序列化缺这个键 → default false。
     #[serde(default)]
     pub fast: bool,
     /// 自由对话显式选择的本地工作目录。空串表示使用 Pilot 为该会话创建的隔离目录。

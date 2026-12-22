@@ -6,6 +6,7 @@ import { savePrefs } from '$lib/defaults';
 import type { Brain, CliUpdateInfo } from '$lib/types';
 import { say, app, refreshBrains, confirmDialog } from './app.svelte.js';
 import { customsOf, defaultModelFor } from './models';
+import { refreshCatalog } from './catalog.svelte.js';
 import { connections } from './connections.svelte.js';
 import { launcher } from './launcher.svelte.js';
 
@@ -120,6 +121,7 @@ export async function refreshBrainsManual() {
   catch (e) { say(String(e), 'err'); }
   finally { settings.brainsBusy = false; }
   settings.codexUpdateRefresh += 1;
+  void refreshCatalog();
   void verifyClaude(true);
 }
 function stopAuthWait() { settings.authWaiting = ''; if (settings.authTimer) { clearInterval(settings.authTimer); settings.authTimer = undefined; } }
@@ -214,7 +216,7 @@ export async function upgradeCodex() {
   settings.codexUpgradePhase = 'confirming';
   try {
     const yes = await confirmDialog(
-      `升级 Pilot 正在使用的 Codex CLI？\n\n当前：${current.version}\n最新稳定版：${latest}\n路径：${current.path}\n\n安装完成后，请完全退出并重新打开 Pilot，让已有的 Codex 会话使用新版。`,
+      `升级 Pilot 正在使用的 Codex CLI？\n\n当前：${current.version}\n最新稳定版：${latest}\n路径：${current.path}\n\n不用重启 Pilot：正在回复的对话会先用旧版答完，之后的消息自动用新版。`,
       { title: '升级 Codex CLI', kind: 'warning', confirmText: '下载并安装' },
     );
     if (!yes) return;
@@ -222,10 +224,11 @@ export async function upgradeCodex() {
     settings.codexUpgradePhase = 'running';
     const output = await invoke<string>('upgrade_codex_cli', { target: current.path });
     await refreshBrains();
+    void refreshCatalog();
     settings.codexUpdateRefresh += 1;
     const installed = app.brains?.codex.version;
     if (installed && installed !== current.version) {
-      settings.codexUpgradeResult = { text: `已更新到 ${installed}。请重新打开 Pilot。`, error: false };
+      settings.codexUpgradeResult = { text: `已更新到 ${installed}，下一条消息起生效，不用重启 Pilot。`, error: false };
     } else {
       const detail = output.trim().split('\n').filter(Boolean).slice(-2).join(' · ');
       settings.codexUpgradeResult = { text: `未检测到 Codex 版本变化。${detail ? ` ${detail}` : '请刷新后再检查。'}`, error: true };

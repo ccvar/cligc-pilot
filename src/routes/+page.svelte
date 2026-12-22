@@ -61,6 +61,7 @@
   import { initConnections, distroOf, connectionDisplayName } from '$lib/state/connections.svelte.js';
   import DistroMark from '$lib/components/icons/DistroMark.svelte';
   import { initSettings } from '$lib/state/settings.svelte.js';
+  import { initCatalog } from '$lib/state/catalog.svelte.js';
   import { initLauncher } from '$lib/state/launcher.svelte.js';
   import { initPermits } from '$lib/state/permits.svelte.js';
   import { initComposer } from '$lib/state/composer.svelte.js';
@@ -74,6 +75,7 @@
   initConnections();
   initSettings();
   initPanes();
+  initCatalog();
   initLauncher();
   initPermits();
   initComposer();

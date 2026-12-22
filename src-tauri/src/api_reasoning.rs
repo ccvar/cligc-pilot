@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Capability {
     protocol: String,
     models: Vec<String>,
@@ -22,7 +22,7 @@ fn capabilities() -> &'static [Capability] {
     })
 }
 
-fn model_matches(model: &str, base: &str) -> bool {
+pub(crate) fn model_matches(model: &str, base: &str) -> bool {
     if model == base {
         return true;
     }
@@ -44,9 +44,13 @@ fn model_matches(model: &str, base: &str) -> bool {
     }
 }
 
-fn capability(protocol: &str, model: &str) -> Option<&'static Capability> {
+fn capability(protocol: &str, model: &str) -> Option<Capability> {
     capabilities().iter().find(|entry| {
         entry.protocol == protocol && entry.models.iter().any(|base| model_matches(model, base))
+    }).cloned().or_else(|| {
+        // 新 Claude 型号只登记在 models.json（可在线更新）；4.6 起都是自适应思考
+        let m = crate::model_catalog::claude(model).filter(|m| protocol == "anthropic_messages" && !m.api_efforts.is_empty())?;
+        Some(Capability { protocol: protocol.into(), models: vec![m.id], levels: m.api_efforts, thinking: Some("adaptive".into()) })
     })
 }
 
@@ -105,7 +109,7 @@ pub(crate) fn apply(
         "openai_responses" => body["reasoning"] = json!({ "effort": effort }),
         "anthropic_messages" => {
             body["output_config"] = json!({ "effort": effort });
-            if let Some(thinking) = capability(protocol, model).and_then(|c| c.thinking.as_deref())
+            if let Some(thinking) = capability(protocol, model).and_then(|c| c.thinking)
             {
                 body["thinking"] = json!({ "type": thinking });
             }
@@ -155,6 +159,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn models_listed_only_in_the_catalog_get_their_efforts() {
+        assert!(!capabilities().iter().any(|c| c.models.iter().any(|m| m == "claude-opus-5-6")));
+        let mut body = json!({});
+        apply("anthropic_messages", "claude-opus-5-6", "api:max", &mut body).unwrap();
+        assert_eq!(body, json!({ "output_config": { "effort": "max" }, "thinking": { "type": "adaptive" } }));
+        assert!(validate("openai_chat", "claude-opus-5-6", "api:max").is_err());
     }
 
     #[test]

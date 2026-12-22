@@ -42,6 +42,17 @@ git push origin v0.1.0
 CI 跑完后，Releases 里会出一个 `v0.1.0`，带 `.dmg` / `.app.tar.gz` / `-setup.exe` / `latest.json`。
 老用户点「检查更新」即可升级。
 
+## 加新的 Claude 型号（不用发版）
+
+改 `src/lib/models.json` 推到 `main` 就行：应用启动时和之后每天读一次这个文件，读不到就用随包自带的。
+
+- 每次改都把 `rev` 加大（写成日期 + 序号，如 `2026122201`），自带的和在线的谁大用谁。
+- 每项：`id`、`label`、`sub`；可选 `ctx`（上下文）、`fast`（官方支持 Fast 才写）、`price`（美元 / 百万 token：
+  输入、输出、缓存读、缓存写）、`api_efforts`（API 连接能选的思考等级）。
+- 整份校验不过就不会被采用，推之前先跑 `cargo test --lib model_catalog`。
+- 旧型号留着别删，旧对话和托管方案还要用它显示名字。
+- Codex、Grok 的新型号从它们本机的清单自动出现，不用管。
+
 ## 用户侧（首次安装：绕过「已损坏」）
 
 未公证的 app 从网上下载后会被打上 `com.apple.quarantine` 隔离属性，Apple Silicon 上 Gatekeeper 会误报

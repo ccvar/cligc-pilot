@@ -6,7 +6,7 @@ import ts from 'typescript';
 import { appSource, stateFunctions, withStores } from './testing/appSource.mjs';
 
 const page = appSource();
-const functions = ['apiProfile', 'antigravityChatAvailable', 'modelIcon', 'brainAvailability', 'brainUsable', 'apiModelName', 'modelOptsFor',
+const functions = ['apiProfile', 'antigravityChatAvailable', 'modelIcon', 'brainAvailability', 'brainUsable', 'apiModelName', 'claudeModels', 'withLocal', 'awaitingCatalog', 'modelOptsFor',
   'launcherModelOpts', 'defaultModelFor', 'isLauncherModel', 'customsOf', 'ctxLimit', 'ctxLimitAdaptive', 'newChat', 'maybeAutoRetry', 'brainSetupHint'];
 const source = stateFunctions(functions);
 const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -14,7 +14,9 @@ const ready = { found: true, logged_in: true };
 function context(profiles = []) {
   const ctx = { apiProfiles: profiles, apiProfilesLoaded: true, brains: { claude: ready, codex: ready, grok: ready },
     prefs: { customClaudeIds: ['local-only'], customCodexIds: [], customGrokIds: [] },
-    CLAUDE_MODELS: [{ value: 'claude-sonnet-5', label: 'Sonnet' }], CODEX_MODELS: [], GROK_MODELS: [] };
+    claude: [{ id: 'claude-sonnet-5', label: 'Sonnet 5', sub: '', ctx: 1000000 }], codex: [], grok: [], loaded: true,
+    CODEX_MODELS: [{ value: '', label: '跟随 Codex 默认', sub: '' }, { value: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', sub: '旗舰' }, { value: 'gpt-5.6-sol', label: 'GPT-5.6 Sol', sub: '' }],
+    GROK_MODELS: [{ value: '', label: '跟随 Grok 默认', sub: '' }] };
   vm.createContext(withStores(ctx)); vm.runInContext(compiled, ctx); return ctx;
 }
 function profile(id, overrides = {}) {
@@ -32,6 +34,32 @@ test('Antigravity discovers account Gemini models without inheriting another cli
   assert.deepEqual(Array.from(ctx.launcherModelOpts('antigravity'), (option) => option.value), ['gemini-4-hydrogen']);
   ctx.brains.antigravity.logged_in = false;
   assert.equal(ctx.brainUsable('antigravity'), false);
+});
+
+test('models found in the local Codex list appear in its order; old ones stay and saved picks survive loading', () => {
+  const ctx = context();
+  const ids = () => Array.from(ctx.launcherModelOpts('codex'), (o) => o.value);
+  // 清单还没读到：存着的新型号不能被当成不存在
+  assert.equal(ctx.isLauncherModel('codex', 'gpt-7-astra'), true);
+  assert.equal(ctx.isLauncherModel('codex', 'claude-sonnet-5'), false);
+  ctx.codex = [{ id: 'gpt-7-astra', label: 'GPT-7-Astra', sub: 'New', efforts: [], ctx: 600000 },
+    { id: 'gpt-6.2-astra', label: 'GPT-6.2-Astra', sub: 'x', efforts: [], ctx: 0 }];
+  assert.deepEqual(ids(), ['', 'gpt-7-astra', 'gpt-6.2-astra', 'gpt-5.6-sol']);
+  assert.equal(ctx.launcherModelOpts('codex')[1].label, 'GPT-7 Astra');
+  assert.equal(ctx.launcherModelOpts('codex')[2].sub, '旗舰');
+  assert.equal(ctx.isLauncherModel('codex', 'gpt-gone'), false);
+  assert.equal(ctx.ctxLimitAdaptive('codex', 'gpt-7-astra', 0), 600000);
+  // 自己加过的同一个 ID 不重复出现
+  ctx.prefs.customCodexIds = ['gpt-7-astra', 'my-model'];
+  assert.deepEqual(ids(), ['', 'gpt-7-astra', 'gpt-6.2-astra', 'gpt-5.6-sol', 'my-model']);
+  // Claude：在线清单里的新型号，读到之前先当有效；默认模型不变
+  ctx.loaded = false;
+  assert.equal(ctx.isLauncherModel('claude', 'claude-next-6'), true);
+  ctx.loaded = true;
+  assert.equal(ctx.isLauncherModel('claude', 'claude-next-6'), false);
+  ctx.claude = [{ id: 'claude-next-6', label: 'Next 6', sub: '' }, ...ctx.claude];
+  assert.equal(ctx.isLauncherModel('claude', 'claude-next-6'), true);
+  assert.equal(ctx.defaultModelFor('claude'), 'claude-sonnet-5');
 });
 
 test('Antigravity is enabled for local and site conversations', () => {

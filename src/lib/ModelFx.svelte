@@ -6,6 +6,7 @@
   import { apiEffortValue, apiReasoningLevels, normalizeApiEffort } from './apiReasoning';
   import type { ModelOption } from './modelSelection';
   import { apiStops, stopsFor } from './effortStops';
+  import { catalog } from './state/catalog.svelte.js';
 
   type Opt = ModelOption;
   let {
@@ -27,9 +28,8 @@
     onfast = (_v: boolean) => {},
   } = $props();
 
-  /** Supported Opus models: https://code.claude.com/docs/en/fast-mode */
-  const FAST_OK = ['claude-opus-5-5', 'claude-opus-5'];
-  const fastable = $derived(!value.startsWith('api:') && FAST_OK.some((m) => value.endsWith('::' + m) || value === m));
+  /** 支持 Fast 的型号写在 models.json：https://code.claude.com/docs/en/fast-mode */
+  const fastable = $derived(!value.startsWith('api:') && catalog.claude.some((m) => m.fast && (value === `claude::${m.id}` || value === m.id)));
 
   const brain = $derived(value.includes('::') ? value.slice(0, value.indexOf('::')) : '');
   const apiModel = $derived(brain.startsWith('api:'));
@@ -50,9 +50,9 @@
   let dragging = $state(false);
   let menuStyle = $state('');
 
-  // Match the backend's cap when a Sol/Astra conversation switches to Luna.
+  // Match the backend's cap (agent.rs codex_effort) when a Sol/Astra conversation switches to Luna.
   const effectiveEffort = $derived(apiModel ? apiEffortValue(normalizeApiEffort(apiProtocol, model, effort))
-    : brain === 'codex' && model === 'gpt-6-luna' && effort === 'ultra' ? 'max' : effort);
+    : brain === 'codex' && model.endsWith('-luna') && effort === 'ultra' ? 'max' : effort);
   const unsupportedApiEffort = $derived(apiModel && effort.startsWith('api:') && !effectiveEffort);
   const idx = $derived(Math.max(0, stops.findIndex((s) => s.v === effectiveEffort)));
   /** 拖动中的原始位置（0-100）；null＝未在拖，显示已选档位 */
