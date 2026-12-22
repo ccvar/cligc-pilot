@@ -28,7 +28,7 @@
   } = $props();
 
   /** Supported Opus models: https://code.claude.com/docs/en/fast-mode */
-  const FAST_OK = ['claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8'];
+  const FAST_OK = ['claude-opus-5-5', 'claude-opus-5'];
   const fastable = $derived(!value.startsWith('api:') && FAST_OK.some((m) => value.endsWith('::' + m) || value === m));
 
   const brain = $derived(value.includes('::') ? value.slice(0, value.indexOf('::')) : '');

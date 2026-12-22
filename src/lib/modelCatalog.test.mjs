@@ -23,7 +23,8 @@ function evaluate(source,start,end,expression,context={}) {
 test('new presets use exact model IDs and preserve legacy choices',()=>{
   const lists=JSON.parse(evaluate(models,'const CLAUDE_MODELS =','// Grok（订阅通道）',
     '({claude:CLAUDE_MODELS,codex:CODEX_MODELS})'));
-  for(const [family,id,label] of [['claude','claude-opus-5-5','Opus 5.5'],
+  for(const [family,id,label] of [['claude','claude-opus-5-6','Opus 5.6'],['claude','claude-sonnet-5-6','Sonnet 5.6'],
+    ['claude','claude-opus-5-5','Opus 5.5'],['claude','claude-sonnet-5','Sonnet 5'],
     ['codex','gpt-6-sol','GPT-6 Sol'],['codex','gpt-6-luna','GPT-6 Luna']]) {
     assert.equal(lists[family].find(m=>m.value===id)?.label,label);
     assert.equal(lists[family].filter(m=>m.value===id).length,1);
@@ -50,7 +51,10 @@ test('Opus 5.5 fast mode is offered consistently by picker and launcher',()=>{
   for(const [source,name] of [[page,'FAST_MODELS'],[fx,'FAST_OK']]) {
     const match=source.match(new RegExp(`const ${name} = (\\[[^;]+\\]);`));
     assert.ok(match);
-    assert.ok(vm.runInNewContext(match[1]).includes('claude-opus-5-5'));
+    const fast=vm.runInNewContext(match[1]);
+    assert.ok(fast.includes('claude-opus-5-5'));
+    // 官方不支持 / 已下线的不能给开关
+    for(const id of ['claude-opus-5-6','claude-opus-4-8']) assert.ok(!fast.includes(id),id);
   }
 });
 test('Luna displays max for a retained Sol ultra setting instead of falsely showing automatic',()=>{
@@ -60,7 +64,7 @@ test('Luna displays max for a retained Sol ultra setting instead of falsely show
   assert.deepEqual(state,{effectiveEffort:'max',idx:1});
 });
 test('API controls use protocol metadata rather than copying CLI effort tiers',()=>{
-  for(const model of ['claude-opus-5-5','claude-fable-5-1','claude-sonnet-5-5']) {
+  for(const model of ['claude-opus-5-6','claude-sonnet-5-6','claude-opus-5-5','claude-fable-5-1','claude-sonnet-5-5']) {
     const value='api:claude-test::'+model;
     const stops=stopsOf(value,'anthropic_messages');
     assert.deepEqual(stops.map(s=>s.v),['','low','medium','high','xhigh','max']);

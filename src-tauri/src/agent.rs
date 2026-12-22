@@ -1604,7 +1604,7 @@ pub async fn run_turn(
     model: String,
     perm_mode: String,
     effort: String,
-    // fast 模式：只有 Opus 5 / Opus 4.8 支持（CLI 2.1.205+ 才认 headless 的 fastMode 键）。
+    // fast 模式：只有 FAST_MODELS 支持（CLI 2.1.205+ 才认 headless 的 fastMode 键）。
     fast: bool,
     data_dir: PathBuf,
     ssh: crate::ssh::SshSessions,
@@ -2254,6 +2254,9 @@ pub(crate) fn apply_env_cwd(
     }
 }
 
+/// 支持 fast 模式的 Claude 型号，和前端 models.ts 的 FAST_MODELS 一致：https://code.claude.com/docs/en/fast-mode
+const FAST_MODELS: &[&str] = &["claude-opus-5-5", "claude-opus-5"];
+
 #[allow(clippy::too_many_arguments)]
 fn build_claude(
     conn: &Connection,
@@ -2288,7 +2291,8 @@ fn build_claude(
         &perm.gen_dir,
         &perm.pending_dir,
         &perm.ssh_js,
-        perm.fast,
+        // 会话存着的 fast 可能是换模型前开的：不支持的型号就不下发（Opus 4.8 带着它会被接口直接拒绝）
+        perm.fast && FAST_MODELS.contains(&model),
     )?;
     let prompt_file = if is_first {
         system
@@ -3280,6 +3284,13 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert!(args.windows(2).any(|pair| pair == ["--model", "claude-opus-5-5"]));
         drop(prompt_file);
+        // 会话里留着 fast：只给支持的型号下发
+        let fast = PermSpec { fast: true, ..perm };
+        for (model, on) in [("claude-opus-5-5", true), ("claude-opus-5", true), ("claude-opus-5-6", false), ("claude-opus-4-8", false), ("claude-sonnet-5-6", false)] {
+            let (cmd, _, _file) = build_claude(&conn, model, "medium",
+                "75739ec2-daa6-44c0-930c-30309ca88e45", true, None, "test", "", ".", &fast, None, None).unwrap();
+            assert_eq!(cmd.as_std().get_args().any(|a| a == "--settings"), on, "{model}");
+        }
         let _ = fs::remove_dir_all(root);
     }
 

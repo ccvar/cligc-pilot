@@ -3762,7 +3762,7 @@ async fn create_conversation(
     model: String,
     perm_mode: String,
     effort: String,
-    // fast 模式（Opus 5 / Opus 4.8）。tauri 命令参数不吃 serde 属性，前端必须显式传。
+    // fast 模式（支持的型号见 agent.rs 的 FAST_MODELS）。tauri 命令参数不吃 serde 属性，前端必须显式传。
     fast: bool,
     workspace_dir: String,
     message: String,

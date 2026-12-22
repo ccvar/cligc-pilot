@@ -14,7 +14,7 @@ class LauncherState {
   // 默认全自动（本地对话、站点、GitHub、Cloudflare）；只有 SSH 远程机器在 selectConn 里把「全自动」降为「自动」。已有会话继续读取各自保存的 perm_mode。
   lPerm = $state<string>(this.prefs.perm ?? 'full');
   lEffort = $state<string>(this.prefs.effort ?? '');
-  /** fast 模式。只有 Opus 5.5 / Opus 5 / Opus 4.8 支持 —— 换到别的模型必须自动落下，
+  /** fast 模式。只有 FAST_MODELS（Opus 5.5 / Opus 5）支持 —— 换到别的模型必须自动落下，
    *  否则会留下一个「显示开着、对该模型其实无效」的状态，比关着更误导。 */
   lFast = $state<boolean>(this.prefs.fast ?? false);
   workspaceDir = $state('');

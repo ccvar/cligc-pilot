@@ -112,10 +112,12 @@ fn price(model: &str) -> Option<(f64, f64, f64, f64)> {
         (10.0, 50.0, 0.25, 12.5)
     } else if has("fable") || has("mythos") {
         (10.0, 50.0, 1.0, 12.5)
-    } else if has("opus-5-5") {
+    } else if has("opus-5-6") || has("opus-5-5") {
         (4.0, 20.0, 0.2, 5.0)
     } else if has("opus-5") || has("opus-4-8") || has("opus-4-7") || has("opus-4-6") || has("opus-4-5") {
         (5.0, 25.0, 0.5, 6.25)
+    } else if has("sonnet-5-6") || has("sonnet-5-5") {
+        (2.0, 10.0, 0.1, 2.5)
     } else if has("sonnet-5") {
         (2.0, 10.0, 0.2, 2.5)
     } else if has("sonnet-4") {
@@ -242,6 +244,13 @@ pub fn stats(data_dir: &Path, since_a: i64, since_b: i64) -> UsageStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prices_of_the_5_6_models() {
+        assert_eq!(price("claude-opus-5-6"), Some((4.0, 20.0, 0.2, 5.0)));
+        assert_eq!(price("claude-sonnet-5-6"), Some((2.0, 10.0, 0.1, 2.5)));
+        assert_eq!(price("claude-sonnet-5"), Some((2.0, 10.0, 0.2, 2.5)));
+    }
 
     #[test]
     fn append_and_stats_windows() {

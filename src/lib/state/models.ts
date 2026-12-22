@@ -13,7 +13,8 @@ export function modelIcon(brain: string): string {
 /** 第一个可用（已装已登录）的厂商；全不可用时回退 claude（保持旧行为）。 */
 export function antigravityChatAvailable(): boolean { return app.isWorkspaceChat || app.isSiteConn || app.isSitesHub; }
 export function firstUsableBrain(): Brain { return app.ALL_BRAINS.find((b) => (b !== 'antigravity' || antigravityChatAvailable()) && brainUsable(b)) ?? 'claude'; }
-const FAST_MODELS = ['claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8'];
+// Opus 5.6 官方还没开放 fast；Opus 4.8 的 fast 已于 2026-11-30 下线，开着会直接报错
+const FAST_MODELS = ['claude-opus-5-5', 'claude-opus-5'];
 export const fastable = (m: string) => FAST_MODELS.includes(m);
 const permOpts = [
   { value: 'plan', label: '计划', sub: '只读 · 只给方案' },
@@ -148,10 +149,13 @@ export function brainLabel(b: string): string { return b.startsWith('api:') ? `$
 const CLAUDE_MODELS = [
   // ★ 必须用显式 ID，不能用别名 'sonnet'：别名由 CLI 解析，2.1.96 把它解析成
   //   claude-sonnet-4-6 —— 标签写着 Sonnet 5、实际跑的是 4.6（用户实测抓到）。
-  { value: 'claude-sonnet-5', label: 'Sonnet', sub: '性价比 · Sonnet 5 · 1M 上下文' },
-  { value: 'claude-opus-5-5', label: 'Opus 5.5', sub: '最新 Opus · 1M 上下文' },
-  { value: 'claude-opus-5', label: 'Opus 5', sub: '主力 · Opus 5 · 1M 上下文' },
-  { value: 'claude-opus-4-8', label: 'Opus 4.8', sub: '上一代 Opus · 1M 上下文' },
+  // 5.6 两档：Claude Code 太旧（如 2.1.283）也能用，但会按 200k 上下文算、长对话提早压缩；升级 CLI 即可
+  { value: 'claude-opus-5-6', label: 'Opus 5.6', sub: '最新 Opus · 1M 上下文' },
+  { value: 'claude-sonnet-5-6', label: 'Sonnet 5.6', sub: '最新 Sonnet · 性价比 · 1M 上下文' },
+  { value: 'claude-opus-5-5', label: 'Opus 5.5', sub: '上一代 Opus · 1M 上下文' },
+  { value: 'claude-sonnet-5', label: 'Sonnet 5', sub: '较早的 Sonnet · 1M 上下文' },
+  { value: 'claude-opus-5', label: 'Opus 5', sub: '较早的 Opus · 1M 上下文' },
+  { value: 'claude-opus-4-8', label: 'Opus 4.8', sub: '更早的 Opus · 1M 上下文' },
   // claude-fable-5-2 要 Claude Code ≥ 2.1.290，旧版 CLI 直接报 400「does not support this model」，升级 CLI 即可
   { value: 'claude-fable-5-2', label: 'Fable 5.2', sub: '旗舰 · 最新 Fable · 1M 上下文' },
   { value: 'claude-fable-5-1', label: 'Fable 5.1', sub: '上一代 Fable · 1M 上下文' },
@@ -191,7 +195,6 @@ const GROK_MODELS = [
 ];
 /** API 连接里的模型 ID 换成好认的名字：认识的用各家列表里的名字（claude-opus-5-5 →「Opus 5.5」），不认识的照原样 */
 function apiModelName(id: string): string {
-  if (id === 'claude-sonnet-5') return 'Sonnet 5';
   return [...CLAUDE_MODELS, ...CODEX_MODELS, ...GROK_MODELS].find((m) => m.value && m.value === id)?.label ?? id;
 }
 function modelOptsFor(b: string) {
