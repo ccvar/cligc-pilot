@@ -89,6 +89,19 @@ fn antigravity_quota_notice(text: &str) -> bool {
     t.chars().count() < 400 && agent::detect_usage_limit(t).is_some() && (t.starts_with('⚠') || t.to_ascii_lowercase().contains("quota"))
 }
 
+/// 干到一半额度用完：提示接在前面说过的话后面。从最后一个 ⚠ 到结尾正好是那条提示才算，返回提示本身
+/// （ukneo：跑了 38 步后额度用完，被当成正常做完的一轮）
+fn antigravity_quota_stop(text: &str) -> Option<&str> {
+    let tail = text[text.rfind('⚠')?..].trim();
+    let low = tail.to_ascii_lowercase();
+    (antigravity_quota_notice(tail) && low.contains("quota reached") && low.contains("resets in")).then_some(tail)
+}
+
+/// 前半段说过话的，接着做之前空一行：Pilot 按行首认「新页面：」「不用改：」，粘在上一句后面就认不出来了
+fn continue_gap(text: &str) -> &'static str {
+    if text.trim().is_empty() || text.ends_with("\n\n") { "" } else { "\n\n" }
+}
+
 /// 被拦的工具请求说成一句：命令就写命令，其它写工具名和路径（截短）
 fn denied_label(tool: &serde_json::Value) -> String {
     let raw = &tool["rawInput"];
@@ -655,6 +668,8 @@ pub async fn run_turn(
             // 额度用完时 Antigravity 不报错，把「⚠ Individual quota reached… Resets in 27h…」当成一条正常回复结束这一轮：
             // 当成功的话托管会记成「AI 没有做出任何改动」、接着拿它开新回合，一条条失败下去
             "end_turn" if antigravity && s.tools.is_empty() && antigravity_quota_notice(&s.text) => (false, s.text.clone(), s.text.trim().to_string()),
+            "end_turn" if antigravity && antigravity_quota_stop(&s.text).is_some() =>
+                (false, s.text.clone(), antigravity_quota_stop(&s.text).unwrap_or_default().to_string()),
             _ if s.managed_denied && stopped_on_denial(done) =>
                 (false, String::new(), if s.denied_what.is_empty() { MANAGED_DENIED.into() } else { format!("{MANAGED_DENIED}：{}", s.denied_what) }),
             "end_turn" => (true, s.text.clone(), String::new()),
@@ -889,12 +904,15 @@ async fn drive(
     // agy 有一个工具请求被拒绝，就把整轮结束掉，前面读过、改过的全白费（chainvar：查了 37 步，最后想看一眼 .git 被拦）。
     // 在同一段会话里告诉它哪一步不行，让它换个做法接着做；放行范围不变，连着几次都停在被拦的地方才算失败
     for n in 0..MANAGED_CONTINUES {
-        let denied = {
+        let (denied, gap) = {
             let mut g = st.lock().unwrap();
             if !managed || !g.managed_denied || !stopped_on_denial(&done) { break }
             g.managed_denied = false;
-            std::mem::take(&mut g.denied_what)
+            let gap = continue_gap(&g.text);
+            g.text.push_str(gap);
+            (std::mem::take(&mut g.denied_what), gap)
         };
+        if !gap.is_empty() { let _ = ch.send(TurnEvent::Delta { text: gap.into() }); }
         let id = 10 + n;
         send(stdin, &serde_json::json!({
             "jsonrpc": "2.0", "id": id, "method": "session/prompt",
@@ -1506,6 +1524,26 @@ pub(crate) fn permission_response(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quota_running_out_midway_is_not_a_finished_turn() {
+        let notice = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h3m14s.";
+        for t in [notice.to_string(), format!("接下来改标题。\n\n{notice}"), format!("⚠ 注意图片。接下来改标题。{notice}\n")] {
+            assert_eq!(antigravity_quota_stop(&t), Some(notice), "{t}");
+        }
+        assert!(crate::agent::detect_usage_limit(notice).is_some_and(|t| t > 0), "能读出恢复时间");
+        // 正文里讲额度、或提示后面又说完了的，不算
+        for t in ["改好了。\n新页面：无", "⚠ 页面里写了 API quota reached 时怎么办，已补一节。", &format!("{notice}\n\n{}", "已经恢复，改完了。".repeat(60))] {
+            assert_eq!(antigravity_quota_stop(t), None, "{t}");
+        }
+    }
+    #[test]
+    fn a_continued_reply_starts_on_its_own_line() {
+        for before in ["", "先看模板。", "先看模板。\n\n"] {
+            let reply = format!("{before}{}不用改：站点有意这样", continue_gap(before));
+            assert!(reply.lines().any(|l| l.starts_with("不用改：")), "{reply}");
+        }
+        assert_eq!(continue_gap(""), "");
+    }
     #[test]
     fn antigravity_quota_reply_is_a_limit() {
         assert!(super::antigravity_quota_notice("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27h34m52s."));
