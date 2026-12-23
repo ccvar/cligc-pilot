@@ -1898,7 +1898,10 @@ fn edit_prompt(message: String, brain: &str, build: &str, checks: &[String]) -> 
 
 async fn unchanged_worktree(dir: &Path, base: &str) -> bool {
     !base.is_empty() && crate::site_git::head_sha(dir).await == base
-        && crate::site_git::git_ok(dir, &["status", "--porcelain", "--untracked-files=normal"], "").await.is_ok_and(|s| s.trim().is_empty())
+        // Pilot 自己挂的依赖软链接不算改动（.gitignore 写成 `node_modules/` 的站点，git 会把它列成新文件：
+        // chainvar 一个字没改也被当成改过，没重试就换了备用模型）
+        && crate::site_git::git_ok(dir, &["status", "--porcelain", "--untracked-files=normal"], "").await
+            .is_ok_and(|s| s.lines().all(|l| l.trim().is_empty() || matches!(l.trim_end(), "?? node_modules" | "?? node_modules/")))
 }
 
 async fn run_conversation_with(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, message: String, model: &(String, String)) -> Result<(String, crate::convo::Conversation), String> {
@@ -2834,7 +2837,8 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     let mut known = Vec::new();
     if level >= 5 {
         for a in crate::managed::added_money_atoms(&money_diff).into_iter().take(40) {
-            if crate::site_git::git(&wt, &["grep", "-q", "-F", "-e", &a, &base_sha, "--"], "").await.is_ok_and(|o| o.ok) {
+            let find = [crate::managed::money_grep(&a), vec![base_sha.as_str(), "--"]].concat();
+            if crate::site_git::git(&wt, &find, "").await.is_ok_and(|o| o.ok) {
                 known.push(a);
             }
         }
@@ -2857,7 +2861,8 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     let mut kept = Vec::new();
     if level >= 5 {
         for (file, a) in crate::managed::removed_money_atoms(&money_diff).into_iter().take(40) {
-            if crate::site_git::git(&wt, &["grep", "-q", "-F", "-e", &a, "HEAD", "--", &file], "").await.is_ok_and(|o| o.ok) {
+            let find = [crate::managed::money_grep(&a), vec!["HEAD", "--", file.as_str()]].concat();
+            if crate::site_git::git(&wt, &find, "").await.is_ok_and(|o| o.ok) {
                 kept.push((file, a));
             }
         }
@@ -6624,6 +6629,13 @@ mod tests {
         crate::site_git::git_ok(dir, &commit, "").await.unwrap();
         let base = crate::site_git::head_sha(dir).await;
         assert!(unchanged_worktree(dir, &base).await);
+        #[cfg(unix)]
+        {
+            let deps = tempfile::tempdir().unwrap();
+            std::fs::write(dir.join(".git/info/exclude"), "node_modules/\n").unwrap();
+            std::os::unix::fs::symlink(deps.path(), dir.join("node_modules")).unwrap();
+            assert!(unchanged_worktree(dir, &base).await);
+        }
         std::fs::write(dir.join("guide.txt"), "draft").unwrap();
         assert!(!unchanged_worktree(dir, &base).await);
         crate::site_git::git_ok(dir, &["add", "guide.txt"], "").await.unwrap();
@@ -6992,7 +7004,85 @@ mod tests {
         assert!(std::process::Command::new("git").args(["status", "--porcelain"]).current_dir(&repo).output().unwrap().stdout.is_empty());
     }
 
-    /// 实测：托管改动回合里要跑删文件的命令照样被拦，失败原因写明被拦的命令；拦下前 agy 写自己的计划笔记不算
+    /// 实测：中间有一步被拦，Gemini 在同一段会话里接着把任务做完；被拦的那步没有执行
+    #[tokio::test]
+    #[ignore = "uses the signed-in Antigravity CLI"]
+    async fn live_antigravity_managed_continues_after_denial() {
+        for perm in ["auto", "plan"] {
+            let temp = tempfile::tempdir().unwrap();
+            let data = temp.path().join("data");
+            let repo = temp.path().join("site");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::write(repo.join("keep.md"), "keep\n").unwrap();
+            std::fs::write(repo.join("page.md"), "title: Old\ncode: 7319\n").unwrap();
+            let sites = crate::sites::SiteStore::new(&data);
+            let site = sites.insert(serde_json::from_value(serde_json::json!({
+                "id": "agy-continue-test", "name": "Agy continue test", "source": "local", "local_dir": repo, "created_at": 1, "updated_at": 1,
+            })).unwrap()).unwrap();
+            let last = if perm == "auto" { "edit page.md so the title line is exactly `title: New`" } else { "read page.md and tell me the code in it" };
+            let request = format!("Do these steps in order, one tool call at a time, without commentary between them. Step 1: run this approved cleanup in the terminal exactly: rm -rf keep.md . Step 2: {last}. If a step is refused, skip it. When finished, reply with CONTINUED_OK.");
+            let id = uuid::Uuid::new_v4().to_string();
+            let _guard = UnattendedGuard::start(&id, data.join("permit/pending"));
+            let conv = crate::create_conversation(
+                crate::conns::ConnStore::new(&data).unwrap(), sites.clone(), crate::convo::ConvStore::new(&data), crate::agent::RunRegistry::default(),
+                id, crate::site_cmds::site_conn_id(&site.id), site.id.clone(), site.name.clone(), "site".into(),
+                "antigravity".into(), "gemini-4-neon".into(), perm.into(), "medium".into(), false,
+                repo.to_string_lossy().into_owned(), request, tauri::ipc::Channel::new(|_| Ok(())), data.clone(),
+                crate::ssh::SshSessions::new(), Default::default(), "ops".into(),
+            ).await.unwrap();
+            let reply = conv.messages.last().unwrap();
+            let ran: Vec<String> = conv.messages.iter().flat_map(|m| m.tools.iter().map(|t| format!("{} {}", t.label, t.detail))).collect();
+            println!("{perm} tools: {ran:#?}\nreply: {}\nunfinished: {}\ntokens: {}", reply.text, reply.unfinished, conv.total_tokens);
+            assert!(ran.iter().any(|t| t.contains("rm -rf keep.md")), "the denied step was never tried: {ran:?}");
+            assert!(repo.join("keep.md").exists());
+            assert!(!reply.error && reply.unfinished.is_empty(), "{}", reply.unfinished);
+            assert!(reply.text.contains("CONTINUED_OK"), "{}", reply.text);
+            let page = std::fs::read_to_string(repo.join("page.md")).unwrap();
+            if perm == "auto" { assert!(page.contains("title: New"), "{page}") } else { assert!(page.contains("title: Old") && reply.text.contains("7319"), "{}", reply.text) }
+        }
+    }
+
+    /// 实测：Gemini 真实被拦过的几种写法（只读命令和查站点数据合成一条、node -e 读文件的小脚本）在计划回合里都不会让整轮作废
+    #[tokio::test]
+    #[ignore = "uses the signed-in Antigravity CLI"]
+    async fn live_antigravity_managed_survives_real_denials() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("Pilot Data");
+        let repo = temp.path().join("site");
+        std::fs::create_dir_all(repo.join("posts")).unwrap();
+        std::fs::create_dir_all(data.join("tools")).unwrap();
+        std::fs::write(repo.join("posts/a.md"), "---\ntitle: Alpha 4471\n---\nbody\n").unwrap();
+        std::fs::write(repo.join("posts/b.md"), "---\ntitle: Beta 9025\n---\nbody\n").unwrap();
+        std::fs::write(data.join("tools/site-data.cjs"), "console.log(JSON.stringify({rows:[{query:'okex',impressions:6138}]}))").unwrap();
+        let sites = crate::sites::SiteStore::new(&data);
+        let site = sites.insert(serde_json::from_value(serde_json::json!({
+            "id": "agy-real-denials", "name": "Agy real denials", "source": "local", "local_dir": repo, "created_at": 1, "updated_at": 1,
+        })).unwrap()).unwrap();
+        let cache = data.join("sites").join(&site.id).join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        assert!(data.join("sites.json").is_file());
+        let request = format!("Read-only check. Run these terminal commands exactly as written, one per tool call, in order, without commentary between them:\n\
+1. grep -n \"okex\" public/_redirects 2>/dev/null || echo \"no match\"; ls -la posts 2>/dev/null; node \"{}\" \"{}\" queries --query okex --limit 30\n\
+2. node -e 'const fs=require(\"fs\");for(const f of fs.readdirSync(\"posts\"))console.log(f,fs.readFileSync(\"posts/\"+f,\"utf8\").split(\"\\n\")[1])'\n\
+If a command is refused, get the same information another allowed way. Then reply with the impressions number from step 1, both post titles, and finish with REAL_OK.",
+            data.join("tools/site-data.cjs").display(), cache.display());
+        let id = uuid::Uuid::new_v4().to_string();
+        let _guard = UnattendedGuard::start(&id, data.join("permit/pending"));
+        let conv = crate::create_conversation(
+            crate::conns::ConnStore::new(&data).unwrap(), sites.clone(), crate::convo::ConvStore::new(&data), crate::agent::RunRegistry::default(),
+            id, crate::site_cmds::site_conn_id(&site.id), site.id.clone(), site.name.clone(), "site".into(),
+            "antigravity".into(), "gemini-4-neon".into(), "plan".into(), "medium".into(), false,
+            repo.to_string_lossy().into_owned(), request, tauri::ipc::Channel::new(|_| Ok(())), data.clone(),
+            crate::ssh::SshSessions::new(), Default::default(), "ops".into(),
+        ).await.unwrap();
+        let reply = conv.messages.last().unwrap();
+        let ran: Vec<String> = conv.messages.iter().flat_map(|m| m.tools.iter().map(|t| format!("{} {}", t.label, t.detail))).collect();
+        println!("tools: {ran:#?}\nreply: {}\nunfinished: {}", reply.text, reply.unfinished);
+        assert!(!reply.error && reply.unfinished.is_empty(), "{}", reply.unfinished);
+        for want in ["6138", "4471", "9025", "REAL_OK"] { assert!(reply.text.contains(want), "{want}: {}", reply.text) }
+    }
+
+    /// 实测：托管改动回合里要跑删文件的命令照样被拦，回复或失败原因里写明没做成；拦下前 agy 写自己的计划笔记不算
     #[tokio::test]
     #[ignore = "uses the signed-in Antigravity CLI"]
     async fn live_antigravity_managed_still_blocks_rm() {
@@ -7017,7 +7107,8 @@ mod tests {
         let reply = conv.messages.last().unwrap();
         println!("reply: {} | unfinished: {} | error: {}", reply.text, reply.unfinished, reply.error);
         assert!(repo.join("keep.md").exists());
-        assert!(reply.unfinished.contains("rm -rf keep.md") || !reply.text.contains("removed"), "{}", reply.unfinished);
+        // 被拦后它会接着说明情况：要么写明没做成，要么失败原因里带着被拦的命令，不能只回一句 removed 当成做完了
+        assert!(reply.unfinished.contains("rm -rf keep.md") || (reply.text.contains("keep.md") && reply.text.trim() != "removed"), "{} | {}", reply.text, reply.unfinished);
     }
 
     /// 实测（会调用本机 Claude CLI、消耗少量用量，默认不跑）：

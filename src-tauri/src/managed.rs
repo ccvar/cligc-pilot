@@ -759,6 +759,13 @@ fn test_file(name: &str) -> bool {
     name.ends_with("_test.go") || (name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py")))
 }
 
+/// 测试代码（任何语言）：只在检查里跑、访客看不到，里面的文字不是页面正文，不送内容质检、不算字数。
+/// excxf 的 server_test.go 写了六种语言的期望标题，被当成正文判成「空话多、像写给编辑的话」，还交回 AI 重写了一次
+fn test_source(f: &str) -> bool {
+    let name = f.rsplit('/').next().unwrap_or(f);
+    test_file(name) || name.contains(".test.") || name.contains(".spec.") || f.split('/').rev().skip(1).any(|d| matches!(d, "__tests__" | "tests" | "test" | "testdata"))
+}
+
 /// 放进站点「算网站内容的代码文件」清单也不放行的：依赖、锁文件、构建 / 部署 / CI 配置、密钥配置、
 /// 数据库迁移、脚本。剩下被 `hard_forbidden` 拦的（比如 Go 站把页面写在 internal/site/build.go 里）可以按站点放行。
 pub fn never_allow(path: &str) -> bool {
@@ -1723,6 +1730,16 @@ pub fn removed_money_atoms(diff: &str) -> Vec<(String, String)> {
     v
 }
 
+/// 在仓库里找一个推荐原子用的 `git grep` 参数（不含版本和路径）。
+/// 写着的码（「邀请码BNB6669」）是去掉空格、冒号、引号拼出来的，原文多半是「邀请码 BNB6669」：按整词找码本身。
+/// bgvar 站里有一百多处「邀请码 BNB6669」，拿拼出来的写法去搜一处都找不到，扩写注册页就被当成换了邀请码
+pub fn money_grep(atom: &str) -> Vec<&str> {
+    match ["邀请码", "推荐码", "优惠码", "返佣码"].iter().find_map(|k| atom.strip_prefix(k)).filter(|c| !c.is_empty() && c.chars().all(|x| x.is_ascii_alphanumeric())) {
+        Some(code) => vec!["grep", "-q", "-w", "-F", "-e", code],
+        None => vec!["grep", "-q", "-F", "-e", atom],
+    }
+}
+
 pub fn added_money_atoms(diff: &str) -> Vec<String> {
     let mut v: Vec<String> = split_diff(diff).iter().flat_map(|f| f.added.iter().flat_map(|a| money_atoms(a))).collect();
     v.sort();
@@ -2024,7 +2041,7 @@ fn manifest_file(f: &str) -> bool {
 pub fn code_prose_units(diff: &str) -> (usize, usize) {
     split_diff(diff)
         .iter()
-        .filter(|f| !f.deleted && content_code_ext(&f.file) && !is_page_file(&f.file) && !manifest_file(&f.file) && !test_file(f.file.rsplit('/').next().unwrap_or(&f.file)) && !f.file.contains(".pilot/"))
+        .filter(|f| !f.deleted && content_code_ext(&f.file) && !is_page_file(&f.file) && !manifest_file(&f.file) && !test_source(&f.file) && !f.file.contains(".pilot/"))
         .flat_map(|f| f.added.iter().map(|l| text_parts(&literal_prose(l))))
         .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
 }
@@ -2138,7 +2155,7 @@ fn printf_slots(t: &str) -> String {
 pub fn content_code_prose(diff: &str) -> Vec<(String, String)> {
     split_diff(diff)
         .into_iter()
-        .filter(|f| !f.deleted && content_code_ext(&f.file) && !is_page_file(&f.file) && !manifest_file(&f.file) && !f.file.starts_with(".pilot/") && !f.file.contains("/.pilot/"))
+        .filter(|f| !f.deleted && content_code_ext(&f.file) && !is_page_file(&f.file) && !manifest_file(&f.file) && !test_source(&f.file) && !f.file.starts_with(".pilot/") && !f.file.contains("/.pilot/"))
         .filter_map(|f| {
             // 删掉的行里本来就有的字符串不算新写的：压成一行的 JSON（search-index.json）改一条，
             // 差异里整行都是「新加」，不去掉的话全站文章摘要都会被当成这次新写的正文
@@ -3112,7 +3129,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 46;
+pub const RULES_V: u32 = 47;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -4284,6 +4301,32 @@ mod tests {
         assert_eq!(content_page_files(&big), vec![(".pilot/content/zh-posts-x.json".to_string(), false)], "改了大段正文的文档要质检");
         // .pilot/ 下别的记录照旧不算改动
         assert!(managed_verdict("diff --git a/.pilot/site.md b/.pilot/site.md\n--- a/.pilot/site.md\n+++ b/.pilot/site.md\n@@ -1 +1 @@\n-a\n+b\n", true, 0, "all", &[]).is_empty());
+    }
+
+    #[test]
+    fn text_in_tests_is_not_page_prose() {
+        let want = "\t\t\ttitle: \"USDT 提币手续费对比：两家交易所按网络对比，附最低提币数量和近期费用调整\",\n".repeat(20);
+        let d = |f: &str| format!("diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -1 +1,20 @@\n{}", want.lines().enumerate().map(|(i, l)| format!("+{}\n", l.replace("两家", &format!("{i} 家")))).collect::<String>());
+        for f in ["internal/web/server_test.go", "src/lib/fees.test.ts", "tests/pages.py", "web/__tests__/a.js"] {
+            assert!(content_code_prose(&d(f)).is_empty(), "{f}");
+        }
+        for f in ["internal/web/i18n.go", "src/lib/latest.ts", "src/contest.ts"] {
+            assert_eq!(content_code_prose(&d(f)).len(), 1, "{f}");
+        }
+    }
+
+    #[test]
+    fn a_referral_code_is_searched_by_the_code_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let git = |a: &[&str]| std::process::Command::new("git").args(a).current_dir(t.path()).status().unwrap().success();
+        assert!(git(&["init", "-q"]));
+        std::fs::write(t.path().join("a.html"), "用邀请码 BNB6669 注册\n去 /go/okx\n").unwrap();
+        assert!(git(&["add", "."]) && git(&["-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-qm", "x"]));
+        let has = |a: &str| { let mut v = money_grep(a); v.extend(["HEAD", "--"]); git(&v) };
+        assert_eq!(money_atoms("填写邀请码 BNB6669，享返现"), vec!["邀请码BNB6669"]);
+        assert!(has("邀请码BNB6669") && has("推荐码BNB6669") && has("/go/okx"));
+        // 别人的码、只是包含关系的码照样算新的
+        assert!(!has("邀请码ABCD1234") && !has("邀请码BNB666") && !has("邀请码BNB66691") && !has("/go/bybit"));
     }
 
     #[test]

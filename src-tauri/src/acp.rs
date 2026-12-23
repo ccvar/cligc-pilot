@@ -41,8 +41,9 @@ const HANDSHAKE_TIMEOUT_SECS: u64 = 120;
 
 /// 本轮收集的状态（与 agent.rs Collect 同型，但 ACP 专用字段更少）。
 struct State {
+    /// 托管权限拦下了工具请求，而且之后模型没再说话：这一轮是停在被拦的地方，不是做完了
     managed_denied: bool,
-    /// 托管权限拦下的第一个工具请求（命令或工具名 + 路径），写进失败原因，方便看是哪一步被拦
+    /// 这一次停下前拦下的第一个工具请求（命令或工具名 + 路径），写进失败原因，方便看是哪一步被拦
     denied_what: String,
     text: String,
     tools: Vec<ToolCall>,
@@ -140,8 +141,16 @@ fn antigravity_managed_permission(
     if matches!(tool["name"].as_str(), Some("run_command" | "run_terminal_command")) {
         let raw = &tool["rawInput"];
         let cmd = raw.get("CommandLine").or_else(|| raw.get("command")).and_then(|s| s.as_str()).unwrap_or("");
-        return pilot_site_data_call(cmd)
-            || (managed_command_ok(raw, work_dir) && (mode != PermMode::Plan || read_only_command(cmd)));
+        let allowed = |raw: &serde_json::Value, cmd: &str| managed_command_ok(raw, work_dir) && (mode != PermMode::Plan || read_only_command(cmd));
+        if pilot_site_data_call(cmd) || allowed(raw, cmd) {
+            return true;
+        }
+        // 查站点数据和别的命令写在同一条里（`grep …; ls …; node …/site-data.cjs …`）：分开写各自都放行，合起来也放行。
+        // 把查站点数据的那几步拿掉，剩下的整条照原来的规则判（okexc：三步都是只读的，合成一条就被拦）
+        let Some(rest) = without_site_data(cmd) else { return false };
+        let mut raw = raw.clone();
+        raw["CommandLine"] = rest.clone().into();
+        return allowed(&raw, &rest);
     }
     // agy 自己的笔记（计划档也会先写 implementation_plan.md 这类到它的 brain 目录）：在 Pilot 给它开的临时配置目录里，
     // 不碰站点，放行。之前拦它会让整轮直接结束，计划任务就换成了 Claude
@@ -167,9 +176,16 @@ fn antigravity_managed_permission(
     }
     let Ok(root) = work_dir.canonicalize() else { return false };
     !targets.is_empty() && targets.into_iter().all(|target| {
+        if !write && site_skill_doc(&root, target) {
+            return true;
+        }
         let Ok(path) = crate::api_agent::scoped_path(&root, std::slice::from_ref(&root), target, write)
         else { return false };
         let relative = path.strip_prefix(&root).unwrap_or(&path);
+        // 工作树里的 .git 是一行字的文件（写着仓库在哪），看它无妨；.git 目录里的东西照旧不给
+        if !write && relative == Path::new(".git") && path.is_file() {
+            return true;
+        }
         // Keep repository metadata and agent settings out of the unattended tool scope.
         if relative.components().any(|part| {
             [".git", ".gemini", ".agent", ".agents"].iter()
@@ -178,9 +194,19 @@ fn antigravity_managed_permission(
             return false;
         }
         !write || (path != root
-            && (!relative.starts_with(".pilot") || relative.starts_with(".pilot/content"))
+            && (!relative.starts_with(".pilot") || relative.starts_with(".pilot/content")
+                // Pilot 自己的提示就让 AI 记这两个：待办和站点说明。之前拦着，写待办那一步整轮就停了（ieneo、excxh、oksur…）
+                || relative == Path::new(".pilot/todo.json") || relative == Path::new(".pilot/site.md"))
             && !crate::api_agent::executes_code(relative))
     })
+}
+
+/// 站点仓库自带的技能文档（.claude/skills、.agents/skills 里的 .md）：是给 AI 看的说明，在工作区里就能读（cexask 被拦过）。
+/// 同目录的设置文件不算；链接到工作区外的也不算
+fn site_skill_doc(root: &Path, target: &str) -> bool {
+    let Ok(path) = root.join(target).canonicalize() else { return false };
+    path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        && path.strip_prefix(root).is_ok_and(|p| p.starts_with(".claude/skills") || p.starts_with(".agents/skills"))
 }
 
 /// 把命令按管道拆成几段，引号里的 `|`（如 grep 正则 `"a\|b"`）不算管道。
@@ -263,6 +289,39 @@ pub(crate) fn pilot_site_data_call(cmd: &str) -> bool {
     parts.iter().any(|p| !plain_echo(p)) && parts.iter().all(|p| plain_echo(p) || site_data_pipeline(p))
 }
 
+/// 去掉命令里查站点数据的步骤，返回剩下的（用 ; 接起来）；一步都没有、或命令拆不开就返回 None
+fn without_site_data(cmd: &str) -> Option<String> {
+    let parts = chain_parts(cmd)?;
+    // `for p in a b; do node … --page "$p"; done` 里的循环变量可以当查询参数
+    let vars: Vec<&str> = parts.iter().filter_map(|p| p.strip_prefix("for ")?.split_whitespace().next()).collect();
+    let is_data = |p: &str| {
+        let p = p.strip_prefix("do ").unwrap_or(p);
+        let mut plain = p.to_string();
+        for v in &vars {
+            // 只替换查询参数里的，工具和缓存目录的路径里带变量照样不认（那两段原样比对）
+            plain = plain.replace(&format!("${{{v}}}"), "x");
+            let pat = format!("${v}");
+            let mut from = 0;
+            while let Some(i) = plain[from..].find(&pat).map(|i| from + i) {
+                let end = i + pat.len();
+                // $p2 不是循环变量 p
+                if plain[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') { from = end; continue }
+                plain.replace_range(i..end, "x");
+                from = i + 1;
+            }
+        }
+        let paths = |s: &str| s.split('"').take(4).map(String::from).collect::<Vec<_>>();
+        paths(&plain) == paths(p) && site_data_pipeline(&plain)
+    };
+    let mut found = false;
+    let rest: Vec<String> = parts.iter().filter_map(|p| {
+        if !is_data(p) { return Some(p.clone()) }
+        found = true;
+        p.starts_with("do ").then(|| "do echo".to_string())
+    }).collect();
+    found.then(|| if rest.is_empty() { "echo".into() } else { rest.join("; ") })
+}
+
 fn site_data_pipeline(cmd: &str) -> bool {
     let Some(segs) = pipe_segments(cmd) else { return false };
     let call = segs[0].as_str();
@@ -343,6 +402,7 @@ fn managed_command_ok(raw: &serde_json::Value, work_dir: &Path) -> bool {
             }
         }
     }
+    let back = cd_returns_inside(cmd, &root);
     const SYSTEM: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "/tmp", "/private/tmp", "/usr/", "/bin/", "/opt/homebrew/"];
     let seps = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '=' | '`');
     cmd.split(seps).filter(|t| !t.is_empty()).all(|t| {
@@ -350,7 +410,7 @@ fn managed_command_ok(raw: &serde_json::Value, work_dir: &Path) -> bool {
             return false;
         }
         if t.starts_with("..") {
-            return inside(&root.join(t));
+            return back || inside(&root.join(t));
         }
         if !t.starts_with('/') || SYSTEM.iter().any(|s| t == s.trim_end_matches('/') || t.starts_with(s)) {
             return true;
@@ -358,6 +418,29 @@ fn managed_command_ok(raw: &serde_json::Value, work_dir: &Path) -> bool {
         // 正则、sed 表达式这类以 / 开头但不是路径的（/^title/）：第一段在磁盘上不存在就不当路径
         let first = t.trim_start_matches('/').split('/').next().unwrap_or("");
         first.is_empty() || !Path::new("/").join(first).exists() || inside(Path::new(t))
+    })
+}
+
+/// `cd site && node x.mjs && cd .. && git status`：先进子目录再退回来，没出工作区（cexgc 被拦过）。
+/// 只认全用 && 接、不带引号的：前一步没成，后面的就不会跑，所以能照着算当前在哪；别的写法照旧按工作区根目录算
+fn cd_returns_inside(cmd: &str, root: &Path) -> bool {
+    let plain = cmd.replace("2>&1", " ").replace("2>/dev/null", " ");
+    let steps: Vec<&str> = plain.split("&&").map(str::trim).collect();
+    if steps.iter().any(|s| s.contains([';', '|', '&', '<', '>', '(', ')', '`', '$', '"', '\'', '\\', '\n', '\r', '{', '}'])) {
+        return false;
+    }
+    let mut at = root.to_path_buf();
+    steps.iter().all(|step| {
+        let words: Vec<&str> = step.split_whitespace().collect();
+        if let ["cd", dir] = words[..] {
+            let Ok(next) = at.join(dir).canonicalize() else { return false };
+            at = next;
+            return at.starts_with(root);
+        }
+        // 夹着别的 cd（带参数、pushd 这类）算不准；其它步骤里的 .. 按当时所在的目录算
+        !words.iter().any(|w| matches!(*w, "cd" | "pushd" | "popd"))
+            && words.iter().flat_map(|w| w.split('=')).filter(|w| w.starts_with(".."))
+                .all(|w| at.join(w).canonicalize().is_ok_and(|p| p.starts_with(root)))
     })
 }
 
@@ -572,7 +655,7 @@ pub async fn run_turn(
             // 额度用完时 Antigravity 不报错，把「⚠ Individual quota reached… Resets in 27h…」当成一条正常回复结束这一轮：
             // 当成功的话托管会记成「AI 没有做出任何改动」、接着拿它开新回合，一条条失败下去
             "end_turn" if antigravity && s.tools.is_empty() && antigravity_quota_notice(&s.text) => (false, s.text.clone(), s.text.trim().to_string()),
-            "end_turn" | "cancelled" if s.managed_denied && s.text.trim().is_empty() && (done.stop_reason == "end_turn" || done.cancel_category == "PermissionRejected") =>
+            _ if s.managed_denied && stopped_on_denial(done) =>
                 (false, String::new(), if s.denied_what.is_empty() { MANAGED_DENIED.into() } else { format!("{MANAGED_DENIED}：{}", s.denied_what) }),
             "end_turn" => (true, s.text.clone(), String::new()),
             // 用户在批准卡上点了拒绝：grok 会取消整轮——这是用户主动决定，不算错误。
@@ -773,7 +856,7 @@ async fn drive(
     if managed {
         // 和 antigravity_managed_permission 放行的范围一致，别让模型以为不能跑命令（dzpto：被告知只能用文件工具，构建要的生成命令没人跑）
         prompt.push_str(if mode == PermMode::Plan {
-            "\n\n托管计划回合是只读的：不要修改文件；可以运行 Pilot 的站点数据工具（node …/tools/site-data.cjs）和 find、ls、grep 这类只读命令。"
+            "\n\n托管计划回合是只读的：不要修改文件；可以运行 Pilot 的站点数据工具（node …/tools/site-data.cjs）和 find、ls、grep、cat 这类只读命令；node -e、python3 -c 这类脚本和构建会被拒绝。路径写当前工作目录下的相对路径，不要写站点原来文件夹的绝对路径。"
         } else {
             "\n\n托管回合：可以在当前工作树里运行构建、检查、站点自己的脚本和 git add / git commit；推送、部署、删除文件、联网和工作树以外的路径会被拒绝。上线由 Pilot 执行。请报告改动。"
         });
@@ -801,6 +884,57 @@ async fn drive(
         managed_root,
     )
     .await?;
+    let mut done = prompt_done(&res, antigravity.is_some());
+
+    // agy 有一个工具请求被拒绝，就把整轮结束掉，前面读过、改过的全白费（chainvar：查了 37 步，最后想看一眼 .git 被拦）。
+    // 在同一段会话里告诉它哪一步不行，让它换个做法接着做；放行范围不变，连着几次都停在被拦的地方才算失败
+    for n in 0..MANAGED_CONTINUES {
+        let denied = {
+            let mut g = st.lock().unwrap();
+            if !managed || !g.managed_denied || !stopped_on_denial(&done) { break }
+            g.managed_denied = false;
+            std::mem::take(&mut g.denied_what)
+        };
+        let id = 10 + n;
+        send(stdin, &serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+            "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": continue_prompt(&denied, mode, work_dir) }] }
+        })).await?;
+        let res = pump(stdin, &mut reader, st, ch, id, true, mode, pending_dir, ssh_js, conv_id, managed_root).await?;
+        let next = prompt_done(&res, antigravity.is_some());
+        done = Done { usage: add_usage(done.usage, next.usage), ..next };
+    }
+    Ok(done)
+}
+
+/// 托管回合停在被拦的工具请求上时，同一段会话里最多接着做几次
+const MANAGED_CONTINUES: u64 = 4;
+
+fn stopped_on_denial(done: &Done) -> bool {
+    done.stop_reason == "end_turn" || (done.stop_reason == "cancelled" && done.cancel_category == "PermissionRejected")
+}
+
+/// 被拦后接着做的提示：说清哪一步不行；只是查看就换写法，不许做的事不要换法子绕
+fn continue_prompt(denied: &str, mode: PermMode, work_dir: &str) -> String {
+    let scope = if mode == PermMode::Plan {
+        "这一轮是只读的：查看用文件工具，或 find、ls、grep、cat 这类命令，一条命令只做一件事；查站点数据用 site-data 工具。"
+    } else {
+        "推送、部署、删除文件、联网和工作树以外的路径都不能用；编辑用文件工具，构建和提交照常在工作树里跑，一条命令只做一件事。"
+    };
+    format!("刚才这一步被 Pilot 的托管权限拒绝了，没有执行：{denied}\n{scope}\n当前工作目录是 {work_dir}，路径写相对这里的（长路径容易抄错，抄错了也会被当成工作区外拒绝）。\n如果只是想查看信息，换成允许的写法；如果是不允许的操作，不要换别的办法去做它，跳过。前面做的都还在，不用重来，请接着完成原来的任务，并按原来的要求给出最后的回复；没有它就做不完的，说明原因。")
+}
+
+fn add_usage(a: Option<TurnUsage>, b: Option<TurnUsage>) -> Option<TurnUsage> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(TurnUsage {
+            input: a.input + b.input, output: a.output + b.output,
+            cache_read: a.cache_read + b.cache_read, cache_create: a.cache_create + b.cache_create,
+        }),
+        (a, b) => a.or(b),
+    }
+}
+
+fn prompt_done(res: &serde_json::Value, antigravity: bool) -> Done {
 
     let stop_reason = res
         .get("stopReason")
@@ -808,19 +942,19 @@ async fn drive(
         .unwrap_or("")
         .to_string();
     let meta = &res["_meta"];
-    Ok(Done {
+    Done {
         stop_reason,
         cancel_category: meta
             .get("cancellationCategory")
             .and_then(|s| s.as_str())
             .unwrap_or("")
             .to_string(),
-        usage: if antigravity.is_some() {
+        usage: if antigravity {
             antigravity_usage(&res["usage"])
         } else {
             usage_from_meta(meta)
         },
-    })
+    }
 }
 
 /// 读流直到等到 `want_id` 的响应：期间处理 agent 的请求（权限）与通知（流式渲染）。
@@ -936,7 +1070,12 @@ async fn pump(
                 }
                 if let Some((label, detail, delta)) = parse_update(update) {
                     if let Some(text) = delta {
-                        st.lock().unwrap().text.push_str(&text);
+                        {
+                            let mut g = st.lock().unwrap();
+                            // 被拦之后又说话了：它自己接着往下做了，不算停在被拦的地方
+                            if !text.trim().is_empty() { g.managed_denied = false; g.denied_what.clear(); }
+                            g.text.push_str(&text);
+                        }
                         let _ = ch.send(TurnEvent::Delta { text });
                     } else {
                         {
@@ -1568,7 +1707,7 @@ mod tests {
             assert!(antigravity_managed_permission(&edit(path), &work, PermMode::Ask));
             assert!(!antigravity_managed_permission(&edit(path), &work, PermMode::Plan));
         }
-        for path in ["../outside.html", ".pilot/site.md", ".git/config", ".env", "package.json"] {
+        for path in ["../outside.html", ".pilot/profile.json", ".git/config", ".env", "package.json"] {
             assert!(!antigravity_managed_permission(&edit(path), &work, PermMode::Ask), "{path}");
         }
         let read = |path: &str| json!({
@@ -1576,7 +1715,47 @@ mod tests {
         });
         assert!(antigravity_managed_permission(&read("index.html"), &work, PermMode::Plan));
         assert!(!antigravity_managed_permission(&read("../outside.html"), &work, PermMode::Ask));
+        // 工作树的 .git 是一行字的文件：能看不能改；.git 目录和里面的东西不给
+        std::fs::write(work.join(".git"), "gitdir: /x\n").unwrap();
+        assert!(antigravity_managed_permission(&read(".git"), &work, PermMode::Ask));
+        assert!(antigravity_managed_permission(&read(&work.join(".git").to_string_lossy()), &work, PermMode::Plan));
+        assert!(!antigravity_managed_permission(&edit(".git"), &work, PermMode::Ask));
+        std::fs::remove_file(work.join(".git")).unwrap();
+        std::fs::create_dir(work.join(".git")).unwrap();
+        std::fs::write(work.join(".git/config"), "x").unwrap();
+        assert!(!antigravity_managed_permission(&read(".git"), &work, PermMode::Ask));
+        assert!(!antigravity_managed_permission(&read(".git/config"), &work, PermMode::Ask));
+        // Pilot 让 AI 写的待办和站点说明能写，.pilot 里别的照旧不行
+        for ok in [".pilot/todo.json", ".pilot/site.md"] {
+            assert!(antigravity_managed_permission(&edit(ok), &work, PermMode::Ask), "{ok}");
+            assert!(!antigravity_managed_permission(&edit(ok), &work, PermMode::Plan), "{ok}");
+        }
+        assert!(!antigravity_managed_permission(&edit(".pilot/profile.json"), &work, PermMode::Ask));
+        // 站点自带的技能文档能读不能改，设置文件和指到外面的链接不行
+        std::fs::create_dir_all(work.join(".claude/skills/ops")).unwrap();
+        std::fs::write(work.join(".claude/skills/ops/SKILL.md"), "x").unwrap();
+        std::fs::write(work.join(".claude/settings.json"), "{}").unwrap();
+        assert!(antigravity_managed_permission(&read(".claude/skills/ops/SKILL.md"), &work, PermMode::Plan));
+        assert!(!antigravity_managed_permission(&edit(".claude/skills/ops/SKILL.md"), &work, PermMode::Ask));
+        for bad in [".claude/settings.json", ".claude/skills/../settings.json", ".claude/skills/ops/none.md"] {
+            assert!(!antigravity_managed_permission(&read(bad), &work, PermMode::Ask), "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            let secret = work.parent().unwrap().join("secret.md");
+            std::fs::write(&secret, "x").unwrap();
+            std::os::unix::fs::symlink(&secret, work.join(".claude/skills/ops/link.md")).unwrap();
+            assert!(!antigravity_managed_permission(&read(".claude/skills/ops/link.md"), &work, PermMode::Ask));
+        }
         let command = |c: &str| json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": c}}});
+        // 进子目录再退回来没出工作区；退过头、写法算不准的照旧拦
+        std::fs::create_dir_all(work.join("site/scripts")).unwrap();
+        for ok in ["cd site && node scripts/check-content.mjs && cd .. && git status -s && git diff --stat", "cd site/scripts && ls ../ && cd ../.. && git status 2>&1"] {
+            assert!(antigravity_managed_permission(&command(ok), &work, PermMode::Ask), "{ok}");
+        }
+        for bad in ["cd site && cd ../..", "cd site && cd .. && ls ..", "cd site; cd ..; ls ..", "cd nope && cd ..", "false || cd site && cd ..", "echo 'x && cd site' && cd ..", "cd site && cd .. && rm -rf src", "cd site && cat ../../x"] {
+            assert!(!antigravity_managed_permission(&command(bad), &work, PermMode::Ask), "{bad}");
+        }
         // 工作区里的构建、生成脚本、提交放行；计划档不跑命令
         for c in ["git status", "npm run content:dates -- --reword && npm run build", "node scripts/page-dates.mjs --check 2>/dev/null", "git add -A && git commit -m 'ops: x'", "grep -n '/^title/' src/a.md", "ls /tmp"] {
             assert!(antigravity_managed_permission(&command(c), &work, PermMode::Ask), "{c}");
@@ -1607,6 +1786,24 @@ mod tests {
         for bad in [format!("{call}; rm -rf ~"), format!("{call} | cat /etc/passwd"), format!("{call} | sh"), format!("{call} > out.json"), format!("{call} && curl x"), format!("{call} & sleep 1"), format!("{call}; echo $HOME"), format!("{call} | head $(id)"), format!("node \"{d}/tools/site-data.cjs\" \"{d}/../cache\" summary"), format!("node \"{d}/tools/x.cjs\" \"{d}/sites/abc/cache\" summary"), format!("node \"/tmp/tools/site-data.cjs\" \"/tmp/sites/abc/cache\" summary")] {
             assert!(!antigravity_managed_permission(&command(&bad), &work, PermMode::Plan), "{bad}");
         }
+        // 查站点数据和别的只读命令合成一条（okexc、cligm 被拦过）：各自放行的，合起来也放行；夹带别的照样拦
+        for ok in [format!("grep -n \"okex\" public/_redirects 2>/dev/null || echo \"no match in _redirects\"; ls -la tests/ public/a.webp 2>/dev/null; {call}"),
+            format!("for p in a-b c-d; do echo \"=== $p ===\"; {call} --page \"/guides/$p/\" | head -20; done"), format!("for p in a b; do {call} --page ${{p}}; done")] {
+            for mode in [PermMode::Plan, PermMode::Ask] {
+                assert!(antigravity_managed_permission(&command(&ok), &work, mode), "{ok}");
+            }
+        }
+        let built = format!("npm run build && {call}");
+        assert!(antigravity_managed_permission(&command(&built), &work, PermMode::Ask) && !antigravity_managed_permission(&command(&built), &work, PermMode::Plan));
+        for bad in [format!("ls; {call}; rm -rf src"), format!("{call}; git push origin main"), format!("cat ~/.zshrc; {call}"), format!("{call}; cat /etc/passwd"), format!("{call} --page \"$HOME\"; ls"),
+            format!("for p in a; do rm -rf $p; {call}; done"), format!("for p in x; do node \"{d}/tools/$p.cjs\" \"{d}/sites/abc/cache\" summary; done"), format!("for d in x; do node \"{d}/tools/site-data.cjs\" \"$d/sites/abc/cache\" summary; done"),
+            format!("ls; {call} > out.json"), format!("ls; {call} --q \"$(id)\""), format!("ls & {call}")] {
+            for mode in [PermMode::Plan, PermMode::Ask] {
+                assert!(!antigravity_managed_permission(&command(&bad), &work, mode), "{bad}");
+            }
+        }
+        let away = json!({"toolCall": {"kind": "execute", "name": "run_command", "rawInput": {"CommandLine": format!("ls; {call}"), "Cwd": outside}}});
+        assert!(!antigravity_managed_permission(&away, &work, PermMode::Ask));
         // 计划档：grep 正则里引号中的 | 不是管道（coingree 被拦过）；引号外的管道照样逐段查
         assert!(antigravity_managed_permission(&command(r#"grep -n "tool\.\(liquidation\|fees\|pnl\)" internal/web/i18n*.go"#), &work, PermMode::Plan));
         assert!(antigravity_managed_permission(&command("grep -rn 'a|b' . | sort | uniq -c"), &work, PermMode::Plan));

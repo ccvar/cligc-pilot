@@ -30,6 +30,8 @@ const FILES: [&str; 3] = [
 const BUSY: &str = "Antigravity 正在运行，请在本轮结束后再切换或移除账号";
 /// 另加的账号每个对话共用一个登录文件夹，同一时间只能有一个对话在跑
 const CHAT_BUSY: &str = "这个 Google 账号已经有一个 Gemini 对话在跑：另加的账号同一时间只能开一个对话。等那个对话这一轮结束再发，或者在设置里切回本机账号";
+const READ_FAILED: &str = "无法读取账号，请检查登录或网络";
+const READ_TIMEOUT: &str = "读取账号超时";
 type Res<T> = Result<T, String>;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Account {
@@ -373,10 +375,10 @@ impl Profile {
             cmd.current_dir(dir.path()).args(args).output(),
         )
         .await
-        .map_err(|_| "读取账号超时")?
+        .map_err(|_| READ_TIMEOUT)?
         .map_err(|_| "无法启动 agy")?;
         if !out.status.success() {
-            return Err("无法读取账号，请检查登录或网络".into());
+            return Err(READ_FAILED.into());
         }
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         if args == ["login", "--status"] {
@@ -392,10 +394,17 @@ impl Profile {
         Ok(email)
     }
     pub async fn verify_bound(&self) -> Res<()> {
-        if !self.account.email.is_empty() {
-            self.verify().await?;
+        if self.account.email.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // 每轮开始前都要联网核对一次；网络偶尔断一下不该让整轮失败、换成备用模型（gaterar）。身份变了这类不重试
+        for wait in [2, 5] {
+            match self.verify().await {
+                Err(e) if e == READ_FAILED || e == READ_TIMEOUT => tokio::time::sleep(Duration::from_secs(wait)).await,
+                r => return r.map(|_| ()),
+            }
+        }
+        self.verify().await.map(|_| ())
     }
     async fn probe(&self) -> Res<Vec<Window>> {
         let raw = self.output(&["usage", "--json"]).await?;
