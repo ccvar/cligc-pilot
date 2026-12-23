@@ -306,7 +306,7 @@ impl Drop for Profile {
                     && keychain::get_named_secret_fresh(&self.account.secret())
                         .is_ok_and(|s| s == *self.original)
                 {
-                    let _ = keychain::set_named_secret(&self.account.secret(), &next);
+                    let _ = keychain::set_vault_secret(&self.account.secret(), &next);
                 }
             }
             clear_files(home);
@@ -691,7 +691,7 @@ async fn add(terminal: bool) -> Res<()> {
         return Err("该 Google 账号已绑定，请选择其他账号".into());
     }
     let key = account.secret();
-    if let Err(e) = keychain::set_named_secret(&key, &read_login(probe.home().unwrap())?) {
+    if let Err(e) = keychain::set_vault_secret(&key, &read_login(probe.home().unwrap())?) {
         let _ = keychain::delete_named_secret(&key);
         return Err(e);
     }

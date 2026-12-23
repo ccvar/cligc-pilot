@@ -202,6 +202,19 @@ pub fn get_named_secret(account: &str) -> Result<String, String> {
     read_secret(account)?.ok_or_else(|| "credential read: NoEntry".to_string())
 }
 
+/// 只写保险库，不碰单独的备份条目。给 Pilot 自己在后台刷新的登录用：钥匙串按条目授权，
+/// 更新版本后第一次改备份条目会再弹一次授权框，而且是在用户没在操作的时候。
+/// 读的一方要用 `get_named_secret_fresh`（只认保险库），不然会读到旧备份。
+pub fn set_vault_secret(account: &str, value: &str) -> Result<(), String> {
+    if account == VAULT_ACCOUNT {
+        return Err("凭据 account 与内部保险库冲突".into());
+    }
+    let mut cache = vault_cache().lock().unwrap();
+    merge_secret_into_vault(&mut cache, account, value)?;
+    cache.legacy_missing.remove(account);
+    Ok(())
+}
+
 /// New high-privilege credentials must observe changes from other Pilot
 /// processes. Read only the authoritative vault: neither a process-local cache
 /// nor a legacy recovery copy may resurrect a removed billing credential.
@@ -317,6 +330,27 @@ mod tests {
         delete_key(&account).unwrap();
         assert!(get_key(&account).is_err());
         assert_eq!(claude_oauth_token().unwrap(), None);
+    }
+
+    /// 后台刷新登录只动保险库：有旧备份的不改它，没有的也不新建；删除时两边都清掉。
+    #[test]
+    fn a_background_refresh_never_touches_the_backup_item() {
+        let old = format!("self-test-{}", uuid::Uuid::new_v4());
+        set_named_secret(&old, "first").unwrap();
+        set_vault_secret(&old, "second").unwrap();
+        assert_eq!(get_named_secret_fresh(&old).unwrap(), "second");
+        assert_eq!(get_named_secret(&old).unwrap(), "second");
+        assert_eq!(entry(&old).unwrap().get_password().unwrap(), "first");
+        delete_named_secret(&old).unwrap();
+        assert!(get_named_secret(&old).is_err());
+        assert!(entry(&old).unwrap().get_password().is_err());
+
+        let new = format!("self-test-{}", uuid::Uuid::new_v4());
+        set_vault_secret(&new, "only").unwrap();
+        assert_eq!(get_named_secret_fresh(&new).unwrap(), "only");
+        assert!(entry(&new).unwrap().get_password().is_err());
+        delete_named_secret(&new).unwrap();
+        assert!(get_named_secret_fresh(&new).is_err());
     }
 
     /// 真实 Keychain 往返（写→读→删）。默认 ignore，本机手动跑：
