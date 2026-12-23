@@ -3666,7 +3666,8 @@ fn assistant_msg(res: &agent::TurnResult, now: u64, brain: &str) -> Message {
         // API 的部分输出不代表成功，失败必须保留错误状态。CLI 沿用原有规则：
         // 只有「失败且没产出内容」才标红（展示错误信息）；有正常回答就不标红——
         // CLI 有时退出码非 0 但回答是好的（如跑了 open 打开浏览器），不该把整段染红。
-        error: !res.ok && (res.text.trim().is_empty() || brain.starts_with("api:")),
+        // 没人点批准卡停下的不是出错：不标红，界面上给「继续」
+        error: !res.ok && !res.error.starts_with(acp::CARD_EXPIRED) && (res.text.trim().is_empty() || brain.starts_with("api:")),
         limit_reset: res.limit_reset,
         partial: false,
         unfinished: if res.ok { String::new() } else if res.error.is_empty() { "没有正常结束".into() } else { res.error.clone() },
@@ -5369,6 +5370,12 @@ mod assistant_msg_tests {
         let m = assistant_msg(&res(false, "我先看看代码，再改……", "已停止"), 1, "codex");
         assert!(!m.error, "有半截回答的 CLI 失败不标红");
         assert_eq!(m.unfinished, "已停止");
+        // 没人点批准卡停下的：不标红，原因留着给「继续」卡用
+        for text in ["", "先改中文。"] {
+            let why = format!("{}，停在：修改 en.html（这一步没有执行）", acp::CARD_EXPIRED);
+            let m = assistant_msg(&res(false, text, &why), 1, "antigravity");
+            assert!(!m.error && m.unfinished == why);
+        }
         let ok = assistant_msg(&res(true, "改好了", ""), 1, "claude");
         assert!(ok.unfinished.is_empty());
     }

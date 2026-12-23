@@ -14,7 +14,7 @@
   import { splitAttachments, isImgPath, media, thumbKey, fmtClock, fmtRemain, splitGenImages, mdClick, mdRender, revealWorkdir, segs, compactToolRows, humanTool, toolSummary, interleave, mentionedImages, mdRenderCached, mdRenderLive, opsTask, splitPlanJson, convTitle, executionProgress, activityLabel, activityDetail, activityFailureReason, activityStatusLabel, elapsedLabel, hostOf, faviconGuess } from '$lib/state/messages.svelte.js';
   import { ui, startDrag } from '$lib/state/ui.svelte.js';
   import { brainTitle, brainLabel, modelIcon, permOptsFor, permTone, permTipFor, ctxLimitAdaptive, CODEX_GITHUB_NOTE } from '$lib/state/models';
-  import { turns, disarmLimitAuto, armLimitAuto, retry, retryTurn, send, stop } from '$lib/state/turns.svelte.js';
+  import { turns, disarmLimitAuto, armLimitAuto, retry, retryTurn, continueTurn, waitedTooLong, send, stop } from '$lib/state/turns.svelte.js';
   import { turnErrorHint } from '$lib/friendlyError';
   import { permits, permitDesc, togglePermitCmd, respondPermit } from '$lib/state/permits.svelte.js';
   import { thread, onThreadScroll, persistThreadPerm, pickThreadCombo, persistThreadEffort, persistThreadFast } from '$lib/state/thread.svelte.js';
@@ -151,12 +151,23 @@
         {:else}
           {@const ga = splitGenImages(m.text)}
           {@const pj = context?.origin === 'ops' ? splitPlanJson(ga.body) : { body: ga.body, plan: null }}
+          {@const waited = waitedTooLong(m.unfinished) ? (m.unfinished ?? '') : ''}
           <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-          {#each interleave(pj.body, m.tools) as part, pi (pi)}
+          {#each interleave(waited && m.text === waited ? '' : pj.body, m.tools) as part, pi (pi)}
             {#if part.kind === 'steps'}{@render steps(part.tools)}
             {:else}<div class="text md" onclick={(e)=>mdClick(e,context)} onauxclick={(e)=>mdClick(e,context)}>{@html mdRenderCached(part.text)}</div>{/if}
           {/each}
           {#if pj.plan}{@render planCard(pj.plan)}{/if}
+          {#if waited}
+            <div class="limit-card waited-card">
+              <div class="limit-head">没做完：等你确认时没人点</div>
+              {#each waited.split('\n') as line, li (li)}<div class="limit-sub">{line}</div>{/each}
+              {#if isLast && !bubbleBusy}
+                <div class="limit-actions"><button class="retry-btn" onclick={() => continueTurn(bubbleId, waited)}>继续</button></div>
+                <div class="limit-hint">从停下的这一步接着做，前面改好的不会重来。</div>
+              {/if}
+            </div>
+          {/if}
           {@const shown = mentionedImages(pj.body).filter((p) => !ga.atts.includes(p) && media.thumbs[thumbKey(p,context)])}
           {#if shown.length}
             <!-- 回复里提到的图片：读得到的才显示（像 Claude 客户端），点开放大 -->
@@ -647,6 +658,10 @@
   .limit-actions { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 4px 8px; }
   .limit-actions .retry-btn { margin-left: 0; }
   .limit-actions .retry-btn.is-armed { color: #3e7a4e; }
+  /* 等你确认时没人点：正文下面单独一张卡，「继续」是唯一要点的，做成实心按钮 */
+  .waited-card { margin-top: 10px; overflow-wrap: anywhere; }
+  .waited-card .retry-btn { padding: 5px 16px; border-radius: 8px; background: var(--accent); color: #fff; }
+  .waited-card .retry-btn:hover { text-decoration: none; opacity: .88; }
   .limit-hint { margin-top: 6px; font-size: 11.5px; color: var(--faint, #9b968c); }
   /* 运行中活动：只展示协议里真实收到的工具生命周期，不把轮询次数冒充业务完成度。 */
   .codex-thinking {

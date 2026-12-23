@@ -103,6 +103,8 @@ export interface Message {
   error: boolean;
   /** 本轮因订阅额度/限流失败：恢复时间戳秒（0=拿不到时间）。null/undefined=非限额错误。 */
   limit_reset?: number | null;
+  /** 没正常结束的原因（有半截回答时正文照常显示，原因在这里）；空＝正常结束 */
+  unfinished?: string;
 }
 
 export interface Conversation {

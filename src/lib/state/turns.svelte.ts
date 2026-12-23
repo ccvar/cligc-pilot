@@ -378,8 +378,12 @@ async function followDetached(c: Conversation) {
 
 // ---------- 重试 / 自动重连 ----------
 // 错误文本像不像"瞬时问题"（网络/限流/过载/5xx）——只对这类做自动重试，避免对密钥错误/取消等硬错误反复重跑。
+/** 这一轮停在没人点的批准卡上（开头和后端 acp::CARD_EXPIRED 一致）：不是出错，等你点「继续」 */
+export function waitedTooLong(reason?: string): boolean {
+  return !!reason?.startsWith('等你确认超过 15 分钟没人点');
+}
 function isTransient(err: string): boolean {
-  if (!err || /已停止/.test(err)) return false;
+  if (!err || /已停止/.test(err) || waitedTooLong(err)) return false;
   return /(网络|连接|超时|无法访问|timed?\s*out|timeout|overload|rate.?limit|too many requests|\b429\b|\b5\d\d\b|ECONN| ENET|EAI_AGAIN|socket hang|connection (reset|refused|closed|error)|temporar|try again|network error|fetch failed)/i.test(err);
 }
 export function armLimitAuto(convId: string, resetSec: number) {
@@ -474,6 +478,24 @@ export async function send() {
     endTurn(conv, id);
     maybeAutoRetry(id, failed, errText);
   } catch (e) { await failTurn(e, id); }
+}
+
+/** 停在没人点的批准卡上：接着同一段会话往下做，不重发原来的要求 */
+export async function continueTurn(convId: string, reason: string) {
+  const base = app.activeConvId === convId ? app.activeConv : app.convos.find((c) => c.id === convId);
+  if (!base || app.running[convId]) return;
+  const at = /停在：(.+?)（这一步没有执行）/.exec(reason)?.[1] ?? '';
+  const text = `继续：刚才${at ? `停在「${at}」，` : ''}等我确认时我不在，不是拒绝。从这一步接着做，前面改好的不用重来。`;
+  delete turns.autoRetried[convId];
+  delete turns.retryExhausted[convId];
+  beginTurn(convId, { ...base, messages: [...base.messages, optimisticUser(text)], status: 'running' });
+  try {
+    const conv = await invoke<Conversation>('send_message', { convId, message: text, onEvent: makeChannel(convId) });
+    await refreshConvos();
+    const failed = app.lives[convId]?.failed ?? false; const errText = app.lives[convId]?.error ?? '';
+    endTurn(conv, convId);
+    maybeAutoRetry(convId, failed, errText);
+  } catch (e) { await failTurn(e, convId); }
 }
 
 export async function stop() { if (app.running[app.activeConvId]) { try { await invoke('cancel_turn', { convId: app.activeConvId }); } catch { /* */ } } }

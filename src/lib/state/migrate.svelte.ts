@@ -11,7 +11,7 @@ import { app, say, confirmDialog } from './app.svelte.js';
 import { connections } from './connections.svelte.js';
 import { sites, refreshSites, openSite, deploySite } from './sites.svelte.js';
 import { startSiteChat, MAKING_PERM, openMaking } from './siteCreate.svelte.js';
-import { startBackgroundChat, continueInBackground } from './turns.svelte.js';
+import { startBackgroundChat, continueInBackground, waitedTooLong } from './turns.svelte.js';
 import { makingConv, siteMake, migrateTodos } from './siteMake.svelte.js';
 import { brainUsable } from './models';
 import { launcher } from './launcher.svelte.js';
@@ -399,7 +399,7 @@ export interface MNext {
 function aiStopped(siteId: string): boolean {
   const conv = makingConv(siteId);
   const last = conv?.messages?.[conv.messages.length - 1];
-  return !!last && last.role !== 'user' && !!last.error;
+  return !!last && last.role !== 'user' && (!!last.error || waitedTooLong(last.unfinished));
 }
 
 /** AI 留下的待办（站点概览的迁移卡片里处理） */

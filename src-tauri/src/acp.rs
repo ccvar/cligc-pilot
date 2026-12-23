@@ -36,6 +36,16 @@ use crate::permit::{self, PermMode};
 
 /// 批准卡超时：与 claude 钩子中枢一致，15 分钟没人点＝拒绝。
 const CARD_TIMEOUT_SECS: u64 = 15 * 60;
+/// 批准卡没人点、这一轮因此停下时的说明开头。前端按它显示「继续」卡，别改成带「超时」的说法（会被当成网络问题自动重试）
+pub(crate) const CARD_EXPIRED: &str = "等你确认超过 15 分钟没人点";
+
+fn card_timeout() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(s) = std::env::var("PILOT_TEST_CARD_SECS").ok().and_then(|s| s.parse().ok()) {
+        return std::time::Duration::from_secs(s);
+    }
+    std::time::Duration::from_secs(CARD_TIMEOUT_SECS)
+}
 /// initialize / session-new / session-load 的握手超时（不含 prompt——长任务合法，靠停止按钮）。
 const HANDSHAKE_TIMEOUT_SECS: u64 = 120;
 
@@ -45,6 +55,8 @@ struct State {
     managed_denied: bool,
     /// 这一次停下前拦下的第一个工具请求（命令或工具名 + 路径），写进失败原因，方便看是哪一步被拦
     denied_what: String,
+    /// 批准卡没人点就过期的那一步，而且之后模型没再说话：这一轮停在这里，不是做完了
+    expired: Option<ExpiredStep>,
     text: String,
     tools: Vec<ToolCall>,
     session_ref: String,
@@ -670,6 +682,7 @@ pub async fn run_turn(
         raw_tail: String::new(),
         managed_denied: false,
         denied_what: String::new(),
+        expired: None,
     }));
     let err_buf = Arc::new(Mutex::new(String::new()));
     let err_task = stderr.map(|s| collect_stderr(s, err_buf.clone()));
@@ -713,6 +726,15 @@ pub async fn run_turn(
     // 清掉本会话遗留的批准卡（取消/超时路径 req 文件不会自删）。
     permit::sweep_conv(&pending_dir, &turn_id);
 
+    // 停在没人点的批准卡上（前面有用户主动停止的不算）
+    let expired = match &drive_res {
+        Ok(done) if !canceled && stopped_on_denial(done) => {
+            let (step, tools) = { let g = st.lock().unwrap(); (g.expired.clone(), g.tools.clone()) };
+            match step { Some(step) => Some(expired_note(&work_dir, &step, &tools).await), None => None }
+        }
+        _ => None,
+    };
+
     let s = st.lock().unwrap();
     let err_text = err_buf.lock().unwrap().clone();
 
@@ -729,6 +751,7 @@ pub async fn run_turn(
                 (false, s.text.clone(), antigravity_quota_stop(&s.text).unwrap_or_default().to_string()),
             _ if s.managed_denied && stopped_on_denial(done) =>
                 (false, String::new(), if s.denied_what.is_empty() { MANAGED_DENIED.into() } else { format!("{MANAGED_DENIED}：{}", s.denied_what) }),
+            _ if expired.is_some() => (false, s.text.clone(), expired.clone().unwrap_or_default()),
             "end_turn" => (true, s.text.clone(), String::new()),
             // 用户在批准卡上点了拒绝：grok 会取消整轮——这是用户主动决定，不算错误。
             "cancelled" if done.cancel_category == "PermissionRejected" => {
@@ -767,7 +790,7 @@ pub async fn run_turn(
     };
 
     let usage = drive_res.as_ref().ok().and_then(|d| d.usage.clone());
-    let limit_reset = if ok {
+    let limit_reset = if ok || expired.is_some() {
         None
     } else {
         agent::detect_usage_limit(&format!("{error}\n{err_text}\n{}", s.raw_tail))
@@ -792,6 +815,67 @@ pub async fn run_turn(
         usage,
         limit_reset,
     }
+}
+
+/// 没人点批准卡而没执行的那一步：做什么，和要改的文件（命令没有）
+#[derive(Clone, PartialEq, Debug)]
+struct ExpiredStep {
+    what: String,
+    path: String,
+}
+
+/// 路径写成相对工作目录的，看着短
+fn relative_to(work_dir: &str, path: &str) -> String {
+    let root = Path::new(work_dir);
+    let p = Path::new(path);
+    let real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    p.strip_prefix(root).or_else(|_| p.strip_prefix(&real)).unwrap_or(p).to_string_lossy().into_owned()
+}
+
+fn expired_step(params: &serde_json::Value) -> ExpiredStep {
+    let (kind, _, cmd, _, arg, _, _) = permission_facts(params);
+    let short = |s: &str| if s.chars().count() > 160 { format!("{}…", s.chars().take(160).collect::<String>()) } else { s.to_string() };
+    if !cmd.is_empty() {
+        return ExpiredStep { what: format!("运行命令 {}", short(cmd.lines().next().unwrap_or(""))), path: String::new() };
+    }
+    if matches!(kind.as_str(), "edit" | "move" | "delete") {
+        return ExpiredStep { what: if kind == "delete" { "删除" } else { "修改" }.into(), path: arg };
+    }
+    ExpiredStep { what: short(&arg), path: String::new() }
+}
+
+/// 停在没人点的批准卡上：写清停在哪一步、这一轮前面改了哪些文件还没提交
+async fn expired_note(work_dir: &str, step: &ExpiredStep, tools: &[ToolCall]) -> String {
+    let stopped = relative_to(work_dir, &step.path);
+    let mut note = format!("{CARD_EXPIRED}，停在：{}（这一步没有执行）", format!("{} {stopped}", step.what).trim());
+    let mut edited: Vec<&str> = tools.iter().filter(|t| t.label == "edit").map(|t| t.detail.as_str()).collect();
+    // 没执行的那一步也在工具清单里：去掉最后一次
+    if let Some(i) = edited.iter().rposition(|p| !stopped.is_empty() && relative_to(work_dir, p) == stopped) {
+        edited.remove(i);
+    }
+    let mut seen = std::collections::HashSet::new();
+    edited.retain(|p| seen.insert(*p));
+    // 按文件自己所在的仓库查：接着托管任务聊的时候，改的常常是站点主目录，不是对话的工作目录
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (mut left, mut all_known) = (Vec::new(), true);
+    for path in edited {
+        let full = Path::new(work_dir).join(path);
+        let (Some(dir), Some(name)) = (full.parent(), full.file_name().and_then(|n| n.to_str())) else { continue };
+        let spec = format!(":(literal){name}");
+        let args = ["status", "--porcelain", "--untracked-files=all", "--", spec.as_str()];
+        match tokio::time::timeout_at(deadline, crate::site_git::git_ok(dir, &args, "")).await {
+            Ok(Ok(out)) if out.is_empty() => continue, // 已经提交了
+            Ok(Ok(_)) => {}
+            _ => all_known = false, // 不是 git 文件夹 / 查不出来：只说改过
+        }
+        left.push(relative_to(work_dir, path));
+    }
+    if !left.is_empty() {
+        let head = if all_known { "前面已经改了、还没提交" } else { "前面已经改了" };
+        let more = if left.len() > 8 { format!(" 等 {} 个文件", left.len()) } else { String::new() };
+        note.push_str(&format!("\n{head}：{}{more}", left.iter().take(8).cloned().collect::<Vec<_>>().join("、")));
+    }
+    note
 }
 
 /// 协议主驱动：握手 → 建/载会话 → 发 prompt → 消费流直到 prompt 响应。
@@ -1077,7 +1161,10 @@ async fn pump(
                     let allow = if let Some(root) = managed_root {
                         antigravity_managed_permission(&msg["params"], root, mode)
                     } else {
-                        decide_and_wait(&msg["params"], mode, pending_dir, ssh_js, conv_id).await
+                        let answer = decide_and_wait(&msg["params"], mode, pending_dir, ssh_js, conv_id).await;
+                        // 过期和你点了拒绝不一样：记下停在哪，好让你回来接着做
+                        st.lock().unwrap().expired = answer.is_none().then(|| expired_step(&msg["params"]));
+                        answer.unwrap_or(false)
                     };
                     let mut options = msg["params"]["options"].clone();
                     if managed_root.is_some() {
@@ -1148,7 +1235,7 @@ async fn pump(
                         {
                             let mut g = st.lock().unwrap();
                             // 被拦之后又说话了：它自己接着往下做了，不算停在被拦的地方
-                            if !text.trim().is_empty() { g.managed_denied = false; g.denied_what.clear(); }
+                            if !text.trim().is_empty() { g.managed_denied = false; g.denied_what.clear(); g.expired = None; }
                             g.text.push_str(&text);
                         }
                         let _ = ch.send(TurnEvent::Delta { text });
@@ -1459,18 +1546,18 @@ pub(crate) fn permission_facts(
     (kind, read_only, cmd, desc, arg, tool, call_id)
 }
 
-/// 裁决 + 需要时弹卡等待。任何异常（写卡失败/超时/文件损坏）→ false（fail-closed）。
+/// 裁决 + 需要时弹卡等待。写卡失败、文件损坏 → 拒绝（fail-closed）；没人点到过期 → None（也不执行，但和你点了拒绝分开）。
 async fn decide_and_wait(
     params: &serde_json::Value,
     mode: PermMode,
     pending_dir: &Path,
     ssh_js: &Path,
     conv_id: &str,
-) -> bool {
+) -> Option<bool> {
     let (kind, read_only, cmd, desc, arg, tool, call_id) = permission_facts(params);
     match decide(mode, &kind, read_only, &cmd, &ssh_js.to_string_lossy()) {
-        Decision::Allow => true,
-        Decision::Deny => false,
+        Decision::Allow => Some(true),
+        Decision::Deny => Some(false),
         Decision::Card { dangerous } => {
             let id = card_id(&call_id);
             let payload = serde_json::json!({
@@ -1500,27 +1587,27 @@ fn card_id(call_id: &str) -> String {
     }
 }
 
-/// 写批准卡请求文件并轮询应答；超时/任何 IO 失败 → 拒绝（fail-closed）。
-async fn wait_card(pending_dir: &Path, id: &str, payload: &serde_json::Value) -> bool {
+/// 写批准卡请求文件并轮询应答；任何 IO 失败 → 拒绝（fail-closed）；没人点到过期 → None。
+async fn wait_card(pending_dir: &Path, id: &str, payload: &serde_json::Value) -> Option<bool> {
     if std::fs::create_dir_all(pending_dir).is_err() {
-        return false;
+        return Some(false);
     }
     let req = pending_dir.join(format!("{id}.req.json"));
     let resp = pending_dir.join(format!("{id}.resp.json"));
     let Ok(body) = serde_json::to_vec(payload) else {
-        return false;
+        return Some(false);
     };
     if std::fs::write(&req, body).is_err() {
-        return false;
+        return Some(false);
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(CARD_TIMEOUT_SECS);
+    let deadline = std::time::Instant::now() + card_timeout();
     loop {
         if let Some(allow) = poll_card_once(&req, &resp) {
-            return allow;
+            return Some(allow);
         }
         if std::time::Instant::now() > deadline {
             let _ = std::fs::remove_file(&req);
-            return false;
+            return None;
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
@@ -1581,6 +1668,101 @@ pub(crate) fn permission_response(
 
 #[cfg(test)]
 mod tests {
+    /// 没人点批准卡：不执行、也不算你拒绝；写清停在哪、前面改了哪些还没提交（excxf 改完中文停在英文，没人知道）
+    #[tokio::test]
+    async fn an_unanswered_card_says_where_it_stopped() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("站点 a");
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        for f in ["web/zh.html", "web/en.html", "web/done.html"] { std::fs::write(repo.join(f), "x").unwrap(); }
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "x"]);
+        std::fs::write(repo.join("web/zh.html"), "y").unwrap();
+        std::fs::write(repo.join("web/新页.html"), "y").unwrap();
+        let abs = |f: &str| repo.join(f).to_string_lossy().into_owned();
+        let tool = |label: &str, detail: String| ToolCall { label: label.into(), detail, at: 0 };
+        let tools = [tool("read", abs("web/zh.html")), tool("edit", abs("web/done.html")), tool("edit", abs("web/zh.html")), tool("edit", abs("web/新页.html")), tool("edit", abs("web/en.html"))];
+        let dir = repo.to_string_lossy().into_owned();
+        let step = expired_step(&json!({"toolCall": {"kind": "edit", "name": "write_file", "rawInput": {"TargetFile": abs("web/en.html")}}}));
+        let note = expired_note(&dir, &step, &tools).await;
+        assert_eq!(note, format!("{CARD_EXPIRED}，停在：修改 web/en.html（这一步没有执行）\n前面已经改了、还没提交：web/zh.html、web/新页.html"));
+        // 同一个文件前面改过一次、第二次停住：前面那次照样列出来
+        let step = ExpiredStep { what: "修改".into(), path: abs("web/zh.html") };
+        assert!(expired_note(&dir, &step, &[tools[2].clone(), tools[2].clone()]).await.contains("还没提交：web/zh.html"));
+        let step = expired_step(&json!({"toolCall": {"kind": "execute", "rawInput": {"CommandLine": "npm run build"}}}));
+        assert_eq!(expired_note(&dir, &step, &[]).await, format!("{CARD_EXPIRED}，停在：运行命令 npm run build（这一步没有执行）"));
+        // 改的文件不在对话的工作目录里（excxf：工作目录是托管的工作区，改的是站点主目录）：照样查得到
+        let away = t.path().join("work");
+        std::fs::create_dir(&away).unwrap();
+        let note = expired_note(&away.to_string_lossy(), &step, &tools).await;
+        assert!(note.contains(&format!("还没提交：{}、{}", abs("web/zh.html"), abs("web/新页.html"))) && !note.contains("done.html"), "{note}");
+        // 不是 git 文件夹：只说改了哪些
+        let plain = t.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert!(expired_note(&plain.to_string_lossy(), &step, &[tool("edit", plain.join("a.txt").to_string_lossy().into_owned())]).await.ends_with("前面已经改了：a.txt"));
+    }
+    /// 实测（本机已登录的 agy）：改两个文件，第一张卡点允许，第二张没人点 → 写明停在哪；发「继续」后同一段会话把第二个做完
+    #[tokio::test]
+    #[ignore = "makes live Antigravity requests using the local Google account"]
+    async fn live_antigravity_unanswered_card_can_be_continued() {
+        std::env::set_var("PILOT_TEST_CARD_SECS", "20");
+        // 系统临时目录里的文件 agy 改起来不问，要放在用户目录下
+        let temp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let data = temp.path().join("data");
+        let repo = temp.path().join("site");
+        std::fs::create_dir_all(&repo).unwrap();
+        for f in ["zh.txt", "en.txt"] { std::fs::write(repo.join(f), "old-link\n").unwrap(); }
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "x"]);
+        let pending = data.join("permit/pending");
+        // 和 excxf 那次一样：对话的工作目录是别处，改的是站点主目录（agy 改工作目录外的文件才要确认）
+        let work = temp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let (zh, en) = (repo.join("zh.txt").to_string_lossy().into_owned(), repo.join("en.txt").to_string_lossy().into_owned());
+        let turn = |sref: String, first: bool, msg: &str| run_turn(
+            "antigravity", RunRegistry::default(), crate::workspace_connection(&work.to_string_lossy()),
+            work.to_string_lossy().into_owned(), "gemini-4-neon".into(), PermMode::Ask, "medium".into(), pending.clone(), PathBuf::new(), None,
+            sref, first, None, msg.to_string(), uuid::Uuid::new_v4().to_string(), Channel::new(|_| Ok(())), String::new(), None);
+        // 点允许：limit 张之后就不点了
+        let clicker = |limit: usize| {
+            let dir = pending.clone();
+            tokio::spawn(async move {
+                let mut n = 0;
+                loop {
+                    for p in crate::permit::list_pending(&dir) {
+                        println!("card {} {}", p.tool, p.id);
+                        if n < limit { n += 1; let _ = crate::permit::respond(&dir, &p.id, true); }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            })
+        };
+        let c = clicker(1);
+        let r = turn(String::new(), true, &format!("Using the file editing tool only (no terminal), replace old-link with new-link in {zh} first, then in {en}, one edit per file. Finish with DONE_OK.")).await;
+        c.abort();
+        println!("ok={} error={} text={} tools={:?}", r.ok, r.error, r.text, r.tools.iter().map(|t| format!("{} {}", t.label, t.detail)).collect::<Vec<_>>());
+        assert!(!r.ok && r.error.starts_with(CARD_EXPIRED) && r.limit_reset.is_none(), "{}", r.error);
+        assert!(r.error.contains("en.txt（这一步没有执行）") && r.error.contains("还没提交：") && r.error.ends_with("zh.txt"), "{}", r.error);
+        assert_eq!(std::fs::read_to_string(repo.join("en.txt")).unwrap(), "old-link\n");
+        let c = clicker(9);
+        let r2 = turn(r.session_ref, false, &format!("继续：刚才停在「修改 {en}」，等我确认时我不在，不是拒绝。从这一步接着做，前面改好的不用重来。")).await;
+        c.abort();
+        println!("ok={} error={} text={}", r2.ok, r2.error, r2.text);
+        assert!(r2.ok, "{}", r2.error);
+        for f in ["zh.txt", "en.txt"] { assert_eq!(std::fs::read_to_string(repo.join(f)).unwrap().trim(), "new-link", "{f}") }
+        // 主动点拒绝：照旧停下，不出「继续」
+        let dir = pending.clone();
+        let deny = tokio::spawn(async move { loop { for p in crate::permit::list_pending(&dir) { let _ = crate::permit::respond(&dir, &p.id, false); } tokio::time::sleep(std::time::Duration::from_millis(200)).await; } });
+        let r3 = turn(String::new(), true, &format!("Using the file editing tool, replace new-link with third in {zh}.")).await;
+        deny.abort();
+        println!("ok={} error={} text={}", r3.ok, r3.error, r3.text);
+        assert!(!r3.error.starts_with(CARD_EXPIRED));
+        assert_eq!(std::fs::read_to_string(repo.join("zh.txt")).unwrap().trim(), "new-link");
+    }
     #[test]
     fn quota_running_out_midway_is_not_a_finished_turn() {
         let notice = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h3m14s.";
