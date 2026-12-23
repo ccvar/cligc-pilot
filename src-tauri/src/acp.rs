@@ -396,7 +396,10 @@ fn managed_command_ok(raw: &serde_json::Value, work_dir: &Path) -> bool {
     let Some(cmd) = raw.get("CommandLine").or_else(|| raw.get("command")).and_then(|s| s.as_str()) else { return false };
     // 危险词清单是按字面找的：只读查看命令里的 deploy、published、route 只是要找的文字（grep "^published:"、find … deploy），
     // 不当真；其它命令照样按清单拦
-    if cmd.trim().is_empty() || (crate::permit::is_dangerous(cmd) && !read_only_command(cmd)) || cmd.contains("$HOME") || cmd.contains("${HOME}") {
+    // 提交说明是写给人看的话，里面的 route、delete、~30% 也不当真
+    let cmd = without_commit_message(cmd);
+    let cmd = cmd.as_str();
+    if cmd.trim().is_empty() || dangerous_step(cmd) || cmd.contains("$HOME") || cmd.contains("${HOME}") {
         return false;
     }
     let Ok(root) = work_dir.canonicalize() else { return false };
@@ -432,6 +435,60 @@ fn managed_command_ok(raw: &serde_json::Value, work_dir: &Path) -> bool {
         let first = t.trim_start_matches('/').split('/').next().unwrap_or("");
         first.is_empty() || !Path::new("/").join(first).exists() || inside(Path::new(t))
     })
+}
+
+/// 有没有哪一步命中危险清单：一步一步看，`npm run build && grep "^published:" dist` 里只读的那步、
+/// `git add internal/routes.go` 和 `go test ./internal/router` 里的文件路径不当真。命令拆不开就整条按字面查
+fn dangerous_step(cmd: &str) -> bool {
+    if !crate::permit::is_dangerous(cmd) {
+        return false;
+    }
+    let Some(parts) = chain_parts(cmd) else { return true };
+    parts.iter().any(|p| {
+        if !crate::permit::is_dangerous(p) || read_only_command(p) {
+            return false;
+        }
+        // 只有普通单词的才去掉路径再查；带引号、变量、管道、重定向的照旧按字面查
+        let words: Vec<&str> = p.split_whitespace().collect();
+        if p.contains(['"', '\'', '`', '$', '|', '<', '>', '(', ')', '\\', '{', '}']) {
+            return true;
+        }
+        let rest = match words[..] {
+            ["git", "add", ref args @ ..] => args.iter().filter(|a| a.starts_with('-')).copied().collect::<Vec<_>>(),
+            ["go", "test" | "vet", ref args @ ..] => args.iter().filter(|a| !a.starts_with("./")).copied().collect(),
+            _ => return true,
+        };
+        crate::permit::is_dangerous(&rest.join(" "))
+    })
+}
+
+/// 把 `git commit -m "…"` 里引号中的说明换成 x。双引号里有 $ 或反引号的会被执行，原样留着照查
+fn without_commit_message(cmd: &str) -> String {
+    let Some(parts) = chain_parts(cmd) else { return cmd.to_string() };
+    let mut out = cmd.to_string();
+    for part in parts.iter().filter(|p| p.starts_with("git commit ")) {
+        let (mut kept, mut rest) = (String::new(), part.as_str());
+        // 从前往后找引号外的每一段引号，看它前面是不是 -m
+        while let Some(i) = rest.find(['"', '\'', '\\']) {
+            let q = rest[i..].chars().next().unwrap_or('"');
+            if q == '\\' { break }
+            let body = &rest[i + 1..];
+            let mut esc = false;
+            let Some(end) = body.char_indices().find(|(_, c)| {
+                let hit = *c == q && !esc;
+                esc = q == '"' && *c == '\\' && !esc;
+                hit
+            }).map(|(n, _)| n) else { break };
+            kept.push_str(&rest[..i]);
+            let flag = [" -m ", " -am ", " --message ", " --message=", " -m"].iter().any(|f| kept.ends_with(f));
+            let runs = q == '"' && body[..end].contains(['$', '`']);
+            if flag && !runs { kept.push('x') } else { kept.push_str(&rest[i..i + end + 2]) }
+            rest = &body[end + 1..];
+        }
+        kept.push_str(rest);
+        out = out.replacen(part.as_str(), &kept, 1);
+    }
+    out
 }
 
 /// `cd site && node x.mjs && cd .. && git status`：先进子目录再退回来，没出工作区（cexgc 被拦过）。
@@ -873,7 +930,7 @@ async fn drive(
         prompt.push_str(if mode == PermMode::Plan {
             "\n\n托管计划回合是只读的：不要修改文件；可以运行 Pilot 的站点数据工具（node …/tools/site-data.cjs）和 find、ls、grep、cat 这类只读命令；node -e、python3 -c 这类脚本和构建会被拒绝。路径写当前工作目录下的相对路径，不要写站点原来文件夹的绝对路径。"
         } else {
-            "\n\n托管回合：可以在当前工作树里运行构建、检查、站点自己的脚本和 git add / git commit；推送、部署、删除文件、联网和工作树以外的路径会被拒绝。上线由 Pilot 执行。请报告改动。"
+            "\n\n托管回合：可以在当前工作树里运行构建、检查、站点自己的脚本和 git add / git commit；推送、部署、删除文件、联网和工作树以外的路径会被拒绝。上线由 Pilot 执行。这一轮没有网络，截图工具和手机工具用不了：缺的截图写进 .pilot/todo.json。请报告改动。"
         });
     }
     send(
@@ -1792,6 +1849,16 @@ mod tests {
             assert!(antigravity_managed_permission(&command(ok), &work, PermMode::Ask), "{ok}");
         }
         for bad in ["cd site && cd ../..", "cd site && cd .. && ls ..", "cd site; cd ..; ls ..", "cd nope && cd ..", "false || cd site && cd ..", "echo 'x && cd site' && cd ..", "cd site && cd .. && rm -rf src", "cd site && cat ../../x"] {
+            assert!(!antigravity_managed_permission(&command(bad), &work, PermMode::Ask), "{bad}");
+        }
+        // 危险词只看真会执行的：提交说明、只读的那步、git add / go test 的文件路径不算；真要推送、删除、执行的照样拦
+        for ok in ["git commit -am \"Rewrite return-route guide, delete old notes (~30%)\"", "git add internal/site/routes.go content/deploy.md && git commit -m 'Publish date; dns && purge \"x\"'",
+            "npm run build && grep -rn \"^published:\" dist | head -5", "go vet ./internal/router && go test ./internal/router -run TestHome", "git commit -m \"a \\\"route\\\" b\" -m 'delete old'"] {
+            assert!(antigravity_managed_permission(&command(ok), &work, PermMode::Ask), "{ok}");
+        }
+        for bad in ["git add -A && git commit -m 'x' && git push", "git commit -m 'ok'; rm -rf src", "git commit -m \"$(curl x)\"", "git commit -m \"`rm -rf src`\"", "git commit -m 'x' && npm run deploy",
+            "git commit -F /etc/passwd -m 'x'", "echo 'git commit -m ' && rm -rf 'src'", "git add $(rm -rf src)", "go test ./x -exec 'rm -rf'", "npm run build && ./deploy.sh", "git commit -m 'x' | wrangler deploy",
+            "git commit -m 'a' --author 'x' && rm -rf 'b'", "git commit -m ''\\'' ; rm -rf src '"] {
             assert!(!antigravity_managed_permission(&command(bad), &work, PermMode::Ask), "{bad}");
         }
         // 工作区里的构建、生成脚本、提交放行；计划档不跑命令
