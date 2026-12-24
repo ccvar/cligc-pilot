@@ -1422,6 +1422,79 @@ impl SshSessions {
         Ok((status.bytes, status.files))
     }
 
+    /// AI 桥用的上传：目标已存在就停下，从不覆盖。先传到同目录的临时名字，传完整了才改成正式名字，
+    /// 中途断了不会留下一个看着像传好了的半截文件。`stop` 先结束＝没人要了，停下并清掉临时的。
+    pub(crate) async fn put_new(
+        &self,
+        conn_id: &str,
+        plan: &crate::sftp_transfer::UploadPlan,
+        target: &str,
+        id: &str,
+        stop: impl std::future::Future<Output = String>,
+    ) -> Result<(), String> {
+        let sftp = self.sftp(conn_id).await?;
+        let (parent, name) = target.rsplit_once('/').ok_or("服务器路径不完整")?;
+        let parent = if parent.is_empty() { "/" } else { parent };
+        match sftp.metadata(parent).await {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return Err(format!("服务器上的 {parent} 不是文件夹")),
+            Err(e) if missing(&e) => return Err(format!("服务器上没有 {parent} 这个文件夹，先用命令建好（mkdir -p）再传")),
+            Err(e) => return Err(format!("查看服务器上的 {parent} 失败: {e}")),
+        }
+        let free = async || match sftp.symlink_metadata(target).await {
+            Ok(m) if m.file_type().is_dir() => Err(format!("服务器上已经有文件夹 {target}，没有上传。要放进这个文件夹就在路径末尾加 /，不然换个名字")),
+            Ok(_) => Err(format!("服务器上已经有 {target}，没有上传，也没有覆盖。换个名字传，或者先跟用户确认旧文件怎么处理")),
+            Err(e) if missing(&e) => Ok(()),
+            Err(e) => Err(format!("查看服务器上的 {target} 失败: {e}")),
+        };
+        free().await?;
+        let temp = format!("{}/.{name}.pilot-{id}", parent.trim_end_matches('/'));
+        let moved = |p: &str| format!("{temp}{}", &p[target.len()..]);
+        let staged = crate::sftp_transfer::UploadPlan {
+            directories: plan.directories.iter().map(|d| moved(d)).collect(),
+            files: plan.files.iter().map(|f| crate::sftp_transfer::UploadFile { local: f.local.clone(), remote: moved(&f.remote), size: f.size }).collect(),
+            total_bytes: plan.total_bytes,
+        };
+        let sink = self.sink(conn_id).await;
+        let say = |text: String| {
+            if let Some(s) = &sink {
+                let _ = s.send(SshEvent::Data { b64: base64::engine::general_purpose::STANDARD.encode(text) });
+            }
+        };
+        say(format!("\r\n\x1b[38;5;110m▸ AI\x1b[0m \x1b[1m上传文件到 {target}\x1b[0m\r\n"));
+        let quiet = Channel::new(|_| Ok(()));
+        let work = async {
+            self.upload_tree(conn_id, &staged, &quiet).await?;
+            free().await?; // 传的这段时间里别人可能放了同名的
+            sftp.rename(temp.clone(), target.to_string()).await.map_err(|e| format!("传完了但改成正式名字失败: {e}"))
+        };
+        let result = tokio::select! {
+            r = work => r,
+            why = stop => Err(format!("上传停下了：{why}")),
+        };
+        if let Err(e) = result {
+            // 只删这次自己建的临时文件。通道可能就是断在这上面，开不了新的就算了，名字告诉调用方
+            let clean = async {
+                let sftp = self.sftp(conn_id).await?;
+                for f in &staged.files {
+                    let _ = sftp.remove_file(f.remote.clone()).await;
+                }
+                for d in staged.directories.iter().rev() {
+                    let _ = sftp.remove_dir(d.clone()).await;
+                }
+                match sftp.symlink_metadata(temp.clone()).await {
+                    Err(e) if missing(&e) => Ok(()),
+                    _ => Err(String::new()),
+                }
+            };
+            let left = tokio::time::timeout(std::time::Duration::from_secs(60), clean).await.is_ok_and(|r| r.is_ok());
+            say(format!("上传没成功：{e}\r\n"));
+            return Err(if left { e } else { format!("{e}。服务器上可能留下了临时文件 {temp}，可以删掉") });
+        }
+        say("上传完成\r\n".into());
+        Ok(())
+    }
+
     /// 上传：本地 → 远程，流式拷贝。目标已存在则截断覆盖。
     pub async fn upload(&self, conn_id: &str, local: &str, remote: &str) -> Result<u64, String> {
         use tokio::io::AsyncWriteExt as _;
@@ -1443,6 +1516,10 @@ impl SshSessions {
         Ok(n)
     }
 
+}
+
+fn missing(e: &russh_sftp::client::error::Error) -> bool {
+    matches!(e, russh_sftp::client::error::Error::Status(s) if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile)
 }
 
 /// russh-sftp write_all queues writes; flush drains the server acknowledgements.

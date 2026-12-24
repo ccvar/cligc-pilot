@@ -250,7 +250,7 @@ const TOOL_VERB: Record<string, string> = {
   read_file: '读取', Read: '读取', NotebookRead: '读取',
   list_files: '查看目录', LS: '查看目录', Glob: '查找文件',
   write_file: '写入', Write: '写入', Edit: '修改', MultiEdit: '修改', NotebookEdit: '修改',
-  run_command: '运行命令', Bash: '运行命令', ssh_command: '远程命令',
+  run_command: '运行命令', Bash: '运行命令', ssh_command: '远程命令', ssh_upload: '上传到服务器',
   Grep: '搜索代码', WebFetch: '打开网页', WebSearch: '搜索网页', TodoWrite: '更新待办', Task: '子任务',
   site_data: '查询数据',
 };
@@ -278,6 +278,7 @@ export function humanTool(t: ToolCall): { verb: string; target: string; full: st
   try { const v = JSON.parse(t.detail); if (v && typeof v === 'object') a = v as Record<string, unknown>; } catch { /* 不是 JSON */ }
   if (!a) return { verb, target: t.detail, full: t.detail };
   if (t.label === 'site_data') return { verb, target: dataTarget(a), full: t.detail };
+  if (t.label === 'ssh_upload') return { verb, target: `${a.local_path ?? ''} → ${a.remote_path ?? ''}`, full: t.detail };
   const path = String(a.path ?? a.file_path ?? a.notebook_path ?? '');
   const range = a.offset ? `（从第 ${a.offset} 行起）` : '';
   const target = path ? `${path === '.' ? '项目根目录' : path}${range}`

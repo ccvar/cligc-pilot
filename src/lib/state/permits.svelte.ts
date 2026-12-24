@@ -19,6 +19,7 @@ export const permits = new PermitsState();
 
 // 批准卡标题：优先用模型自己写的操作说明（Bash 的 description），没有就按工具合成一句人话。
 export function permitDesc(p: Permit): string {
+  if (p.tool === 'SSH_PUT') return p.arg ? `上传文件到 ${p.arg}` : '上传文件到服务器';
   if (p.desc) return p.desc;
   if (p.tool === 'WebFetch') return p.arg ? `抓取网页：${p.arg}` : '抓取一个网页';
   if (p.tool === 'WebSearch') return p.arg ? `联网搜索：${p.arg}` : '联网搜索';

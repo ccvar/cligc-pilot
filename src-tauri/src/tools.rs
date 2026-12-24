@@ -436,6 +436,7 @@ main().catch(error => {
 pub const SSH_JS: &str = r##"#!/usr/bin/env node
 // ssh.js — Cligc Pilot 随附的远程命令工具（凭据在 Pilot 手里，本脚本只是个传声筒）。
 // 用法: node ssh.js [--timeout <秒>] '<命令>'
+//       node ssh.js --put '<本地文件或文件夹>' '<服务器上的完整路径>'
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
@@ -467,7 +468,12 @@ if (!dir || !token) fail("这个对话没有连接远程机器：本工具只在
 const args = process.argv.slice(2);
 let timeout = 0;
 let cmd = null;
-for (let i = 0; i < args.length; i++) {
+let put = null;
+if (args[0] === "--put") {
+  if (args.length !== 3 || !args[1].trim() || !args[2].trim()) fail("用法: node ssh.js --put '<本地文件或文件夹>' '<服务器上的完整路径>'");
+  put = { local: path.resolve(args[1]), remote: args[2] };
+}
+for (let i = put ? args.length : 0; i < args.length; i++) {
   if (args[i] === "--timeout") {
     timeout = parseInt(args[++i] || "0", 10) || 0;
     continue;
@@ -475,7 +481,7 @@ for (let i = 0; i < args.length; i++) {
   if (cmd !== null) fail("一次只能给一条命令：多步请用 && 串起来，并把整条命令放进一对引号里。");
   cmd = args[i];
 }
-if (!cmd || !cmd.trim()) fail("用法: node ssh.js [--timeout <秒>] '<命令>'");
+if (!put && (!cmd || !cmd.trim())) fail("用法: node ssh.js [--timeout <秒>] '<命令>'");
 
 const id = "s" + crypto.randomBytes(8).toString("hex");
 const alive = path.join(dir, id + ".alive");
@@ -490,7 +496,7 @@ function cleanup() { try { fs.rmSync(alive, { force: true }); fs.rmSync(respFile
 
 // 心跳必须先于请求存在：Pilot 见到请求却没有新鲜心跳，就判定本脚本已死、拒绝执行。
 beat();
-try { writeAtomic(reqFile, JSON.stringify({ token: token, cmd: cmd, timeout: timeout, ts: Date.now() })); }
+try { writeAtomic(reqFile, JSON.stringify(put ? { token: token, put: put, ts: Date.now() } : { token: token, cmd: cmd, timeout: timeout, ts: Date.now() })); }
 catch (e) { cleanup(); fail("提交命令失败: " + e.message); }
 
 // 被杀（AI 工具超时 / 用户停这一轮）时尽量把心跳文件带走，让 Pilot 立刻撤掉批准卡。

@@ -68,6 +68,8 @@ struct Ctx {
     mode: PermMode,
     pending_dir: PathBuf,
     ssh: SshSessions,
+    /// 本轮的工作目录：上传只能从这里面取文件
+    work: PathBuf,
 }
 
 impl Lease {
@@ -104,6 +106,7 @@ impl Lease {
             mode,
             pending_dir,
             ssh,
+            work: PathBuf::from(work_dir),
         };
         tokio::spawn(poll_loop(ctx));
         Some(Lease { dir, token, stop })
@@ -187,6 +190,10 @@ async fn run_one(ctx: &Ctx, id: &str, busy: &Path) -> Result<crate::ssh::ExecOut
     if token != ctx.token {
         return Err("令牌无效：这个对话没有这台机器的执行授权。".into());
     }
+    if let Some(put) = v.get("put") {
+        let s = |k: &str| put.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        return run_put(ctx, id, &s("local"), &s("remote")).await;
+    }
     let cmd = v
         .get("cmd")
         .and_then(|x| x.as_str())
@@ -209,7 +216,16 @@ async fn run_one(ctx: &Ctx, id: &str, busy: &Path) -> Result<crate::ssh::ExecOut
     // 批准之后、下发之前确认脚本还活着：用户可能盯着卡片想了 5 分钟，
     // 那边 AI 的 Bash 工具早超时放弃了 —— 这时候执行就是「没人要的命令偷偷跑」。
     still_wanted(ctx, &alive)?;
+    connect(ctx).await?;
+    // ★ 再查一次，而且必须在这里查：ensure 可能刚跟一台连不上的机器耗了一分多钟
+    //（TCP 连不上没有超时上限），这期间 AI 早放弃了、或者用户按了停止。
+    // 「查完就下发」中间不能再插任何 await，否则窗口又开回来。
+    still_wanted(ctx, &alive)?;
+    // echo=true：把命令和输出实时推进用户的终端窗口 —— AI 在这台机器上干的每一件事都看得见。
+    ctx.ssh.exec(&ctx.conn.id, &cmd, timeout, true).await
+}
 
+async fn connect(ctx: &Ctx) -> Result<(), String> {
     let auth = crate::ssh::auth_for(&ctx.conn)?;
     let expect = (!ctx.conn.ssh_fingerprint.is_empty()).then(|| ctx.conn.ssh_fingerprint.clone());
     ctx.ssh
@@ -220,13 +236,94 @@ async fn run_one(ctx: &Ctx, id: &str, busy: &Path) -> Result<crate::ssh::ExecOut
             &auth,
             expect,
         )
-        .await?;
-    // ★ 再查一次，而且必须在这里查：ensure 可能刚跟一台连不上的机器耗了一分多钟
-    //（TCP 连不上没有超时上限），这期间 AI 早放弃了、或者用户按了停止。
-    // 「查完就下发」中间不能再插任何 await，否则窗口又开回来。
+        .await
+}
+
+/// 要传的东西：扫描出来的清单，加上每个文件的大小和修改时间（批准后要对得上）。
+struct Source {
+    root: PathBuf,
+    plan: crate::sftp_transfer::UploadPlan,
+    stamp: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
+}
+
+/// 只认工作目录里的真实文件：先解开软链接再比，别的目录（~/.ssh、别的项目）一律不传。
+/// `.pilot-ssh` 里是本轮的通道文件，也不传。
+async fn put_source(work: &Path, local: &str, remote: &str) -> Result<Source, String> {
+    let outside = || {
+        format!("只能上传这个对话文件夹里的文件（{}）。别处的文件请让用户作为附件发到对话里，或者自己拖进右边的文件面板。", work.display())
+    };
+    let work_real = std::fs::canonicalize(work).map_err(|e| format!("打不开对话文件夹: {e}"))?;
+    let root = std::fs::canonicalize(work.join(local)).map_err(|e| format!("找不到要上传的文件 {local}: {e}"))?;
+    if !root.starts_with(&work_real) {
+        return Err(outside());
+    }
+    let plan = crate::sftp_transfer::plan_upload(&root, remote, |_| {}).await?;
+    let private = |p: &Path| p.components().any(|c| c.as_os_str() == ".pilot-ssh");
+    if private(&root) || plan.files.iter().any(|f| private(&f.local)) {
+        return Err("里面有 Pilot 自己用的临时文件（.pilot-ssh），不能整个文件夹一起传：请指定具体的文件或子文件夹。".into());
+    }
+    let mut stamp = Vec::new();
+    for f in &plan.files {
+        let modified = std::fs::metadata(&f.local).and_then(|m| m.modified()).ok();
+        stamp.push((f.local.clone(), f.size, modified));
+    }
+    stamp.sort();
+    Ok(Source { root, plan, stamp })
+}
+
+/// 末尾带 `/` ＝ 放进这个文件夹、沿用原来的名字。
+fn put_target(local: &str, remote: &str) -> Result<String, String> {
+    let remote = remote.trim();
+    if !remote.starts_with('/') || remote.chars().any(char::is_control) {
+        return Err("服务器路径要写完整，从 / 开始（不支持 ~ 和相对路径）。".into());
+    }
+    if !remote.ends_with('/') {
+        return Ok(remote.to_string());
+    }
+    let name = Path::new(local).file_name().and_then(|n| n.to_str()).ok_or("看不出文件名，请把服务器上的文件名也写上。")?;
+    Ok(format!("{}/{name}", remote.trim_end_matches('/')))
+}
+
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / 1048576.0),
+        b if b >= 1 << 10 => format!("{:.1} KB", b as f64 / 1024.0),
+        b => format!("{b} 字节"),
+    }
+}
+
+/// 把工作目录里的文件 / 文件夹传到服务器。和远程命令走同一道闸；服务器上已有同名的就停下，从不覆盖。
+async fn run_put(ctx: &Ctx, id: &str, local: &str, remote: &str) -> Result<crate::ssh::ExecOut, String> {
+    let target = put_target(local, remote)?;
+    let src = put_source(&ctx.work, local, &target).await?;
+    let is_dir = src.root.is_dir();
+    let size = if is_dir { format!("{} 个文件，共 {}", src.plan.files.len(), size_text(src.plan.total_bytes)) } else { size_text(src.plan.total_bytes) };
+    let alive = ctx.dir.join(format!("{id}.alive"));
+    let card = format!("本机：{}（{size}）\n服务器：{target}", src.root.display());
+    gate_card(ctx, id, "SSH_PUT", &card, "上传文件到服务器", false, &alive).await?;
     still_wanted(ctx, &alive)?;
-    // echo=true：把命令和输出实时推进用户的终端窗口 —— AI 在这台机器上干的每一件事都看得见。
-    ctx.ssh.exec(&ctx.conn.id, &cmd, timeout, true).await
+    connect(ctx).await?;
+    // 批准的是当时那份：等确认、等连接的时候文件变了就不传，重新来
+    let now = put_source(&ctx.work, local, &target).await?;
+    if now.root != src.root || now.stamp != src.stamp || now.plan.directories != src.plan.directories {
+        return Err("文件在等确认的时候变了，没有上传。确认内容后重新传一次。".into());
+    }
+    still_wanted(ctx, &alive)?;
+    let gone = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Err(e) = still_wanted(ctx, &alive) {
+                return e;
+            }
+        }
+    };
+    ctx.ssh.put_new(&ctx.conn.id, &now.plan, &target, id, gone).await?;
+    Ok(crate::ssh::ExecOut {
+        stdout: format!("已上传到 {target}（{size}）"),
+        stderr: String::new(),
+        code: 0,
+        truncated: false,
+    })
 }
 
 /// 这条命令现在还有人要吗：回合没结束、脚本还在跳。任一为否 = 不执行（fail-closed）。
@@ -243,6 +340,10 @@ fn still_wanted(ctx: &Ctx, alive: &Path) -> Result<(), String> {
 /// 档位闸：plan 不动手；full 直放；ask/auto **每条远程命令都弹卡**
 /// （SSH 没有「本地」可言——每条都对线上生效，这正是 auto 档 DANGER 清单要拦的那一类）。
 async fn gate(ctx: &Ctx, id: &str, cmd: &str, alive: &Path) -> Result<(), String> {
+    gate_card(ctx, id, "SSH", cmd, "在远程服务器上执行命令", permit::is_dangerous(cmd), alive).await
+}
+
+async fn gate_card(ctx: &Ctx, id: &str, tool: &str, cmd: &str, desc: &str, dangerous: bool, alive: &Path) -> Result<(), String> {
     match ctx.mode {
         PermMode::Full => return Ok(()),
         PermMode::Plan => {
@@ -256,11 +357,11 @@ async fn gate(ctx: &Ctx, id: &str, cmd: &str, alive: &Path) -> Result<(), String
     let card = serde_json::json!({
         "id": card_id,
         "conv": ctx.conv_id,
-        "tool": "SSH",
+        "tool": tool,
         "cmd": cmd,
-        "desc": "在远程服务器上执行命令",
+        "desc": desc,
         "arg": format!("{}@{}:{}", ctx.conn.ssh_user, ctx.conn.ssh_host, ctx.conn.ssh_port),
-        "dangerous": permit::is_dangerous(cmd),
+        "dangerous": dangerous,
         "mode": ctx.mode.as_str(),
         "ts": now_ms() as u64,
     });
@@ -439,6 +540,7 @@ mod tests {
             mode: PermMode::Plan,
             pending_dir: d.join("p"),
             ssh: SshSessions::new(),
+            work: d.clone(),
         };
         let err = gate(&ctx, "s1", "ls", &d.join("s1.alive"))
             .await
@@ -460,6 +562,7 @@ mod tests {
             mode: PermMode::Full,
             pending_dir: d.join("p"),
             ssh: SshSessions::new(),
+            work: d.clone(),
         };
         assert!(gate(&ctx, "s1", "rm -rf /", &d.join("s1.alive"))
             .await
@@ -484,6 +587,7 @@ mod tests {
             mode: PermMode::Ask,
             pending_dir: pend.clone(),
             ssh: SshSessions::new(),
+            work: d.clone(),
         };
         let h = tokio::spawn(async move { gate(&ctx, "s1", "apt install nginx", &alive).await });
         // 等卡片出现
@@ -521,6 +625,7 @@ mod tests {
             mode: PermMode::Ask,
             pending_dir: pend.clone(),
             ssh: SshSessions::new(),
+            work: d.clone(),
         };
         let h = tokio::spawn(async move { gate(&ctx, "s2", "rm -rf /", &alive).await });
         let card = pend.join("ssh-s2.req.json");
@@ -554,6 +659,7 @@ mod tests {
             mode: PermMode::Ask,
             pending_dir: pend.clone(),
             ssh: SshSessions::new(),
+            work: d.clone(),
         };
         let err = gate(&ctx, "s3", "reboot", &alive).await.unwrap_err();
         assert!(err.contains("放弃"), "{err}");
@@ -648,6 +754,7 @@ mod tests {
             mode: PermMode::Full,
             pending_dir: d.join("p"),
             ssh: SshSessions::new(),
+            work: d.clone(),
         };
         let err = still_wanted(&ctx, &alive).unwrap_err();
         assert!(err.contains("回合已结束"), "{err}");
@@ -667,11 +774,198 @@ mod tests {
             mode: PermMode::Full,
             pending_dir: d.join("p"),
             ssh: SshSessions::new(),
+            work: d.clone(),
         };
         let busy = d.join("s4.busy");
         std::fs::write(&busy, r#"{"token":"stolen","cmd":"whoami"}"#).unwrap();
         let err = run_one(&ctx, "s4", &busy).await.unwrap_err();
         assert!(err.contains("令牌无效"), "{err}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn put_target_keeps_the_name_when_it_ends_with_a_slash() {
+        assert_eq!(put_target("uploads/a b.zip", "/root/x/").unwrap(), "/root/x/a b.zip");
+        assert_eq!(put_target("uploads/a.zip", "/root/b.zip").unwrap(), "/root/b.zip");
+        for bad in ["~/a", "root/a", "", "/root/a\nb"] {
+            assert!(put_target("a", bad).is_err(), "{bad}");
+        }
+    }
+
+    /// 只传工作目录里的：.. 、绝对路径、软链接指到外面的、本轮通道文件都不行。
+    #[tokio::test]
+    async fn put_only_takes_files_from_the_work_dir() {
+        let d = tmp();
+        let work = d.join("work");
+        std::fs::create_dir_all(work.join("uploads")).unwrap();
+        std::fs::create_dir_all(work.join(".pilot-ssh/x")).unwrap();
+        std::fs::write(work.join("uploads/a.txt"), "hello").unwrap();
+        std::fs::write(work.join(".pilot-ssh/x/s.alive"), "1").unwrap();
+        std::fs::write(d.join("secret"), "no").unwrap();
+        let ok = put_source(&work, "uploads/a.txt", "/r/a.txt").await.unwrap();
+        assert_eq!((ok.plan.files.len(), ok.plan.total_bytes), (1, 5));
+        let abs = work.join("uploads/a.txt").to_string_lossy().into_owned();
+        assert!(put_source(&work, &abs, "/r/a.txt").await.is_ok());
+        let secret = d.join("secret").to_string_lossy().into_owned();
+        for bad in ["../secret", secret.as_str()] {
+            let e = put_source(&work, bad, "/r/a").await.err().unwrap();
+            assert!(e.contains("只能上传这个对话文件夹"), "{e}");
+        }
+        for bad in [".pilot-ssh/x/s.alive", "."] {
+            let e = put_source(&work, bad, "/r/a").await.err().unwrap();
+            assert!(e.contains(".pilot-ssh"), "{e}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("secret"), work.join("uploads/link")).unwrap();
+            assert!(put_source(&work, "uploads/link", "/r/a").await.is_err());
+            assert!(put_source(&work, "uploads", "/r/a").await.is_err(), "文件夹里有软链接也不传");
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn put_ctx(d: &Path, conn: Connection, mode: PermMode) -> Ctx {
+        Ctx {
+            dir: d.to_path_buf(),
+            token: "t".into(),
+            stop: Arc::new(AtomicBool::new(false)),
+            conn,
+            conv_id: "cv".into(),
+            mode,
+            pending_dir: d.join("p"),
+            ssh: SshSessions::new(),
+            work: d.join("work"),
+        }
+    }
+
+    /// 询问 / 自动档每次都弹卡，写明传什么、多大、传到哪；等确认时文件变了就不传。计划档不传。
+    #[tokio::test]
+    async fn put_asks_first_and_stops_if_the_file_changed() {
+        let d = tmp();
+        std::fs::create_dir_all(d.join("work")).unwrap();
+        std::fs::write(d.join("work/a.txt"), "hello").unwrap();
+        std::fs::write(d.join("s7.alive"), (now_ms() + 60_000).to_string()).unwrap();
+        let plan = put_ctx(&d, ssh_conn(), PermMode::Plan);
+        assert!(run_put(&plan, "s7", "a.txt", "/root/").await.err().unwrap().contains("计划"));
+
+        let ctx = put_ctx(&d, ssh_conn(), PermMode::Auto);
+        let h = tokio::spawn(async move { run_put(&ctx, "s7", "a.txt", "/root/").await });
+        let card = d.join("p/ssh-s7.req.json");
+        for _ in 0..50 {
+            if card.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&card).unwrap()).unwrap();
+        assert_eq!(v["tool"], "SSH_PUT");
+        let text = v["cmd"].as_str().unwrap();
+        assert!(text.contains("a.txt（5 字节）") && text.ends_with("服务器：/root/a.txt"), "{text}");
+        permit::respond(&d.join("p"), "ssh-s7", false).unwrap();
+        assert!(h.await.unwrap().err().unwrap().contains("拒绝"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// ★ 真传一遍：本机起一个临时 sshd（高位端口、临时密钥），用真 node 跑 ssh.js --put。
+    /// 手动跑：cargo test -- --ignored live_put
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_put_through_a_local_sshd() {
+        use std::process::Command;
+        let d = tmp();
+        std::fs::create_dir_all(d.join("work/uploads/site/css")).unwrap();
+        std::fs::create_dir_all(d.join("remote")).unwrap();
+        for k in ["host", "user"] {
+            assert!(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(d.join(k)).status().unwrap().success());
+        }
+        std::fs::copy(d.join("user.pub"), d.join("auth")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let p = d.to_string_lossy().into_owned();
+        std::fs::write(d.join("cfg"), format!("Port {port}\nListenAddress 127.0.0.1\nHostKey \"{p}/host\"\nAuthorizedKeysFile \"{p}/auth\"\nPidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nSubsystem sftp internal-sftp\n")).unwrap();
+        struct Kill(std::process::Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _sshd = Kill(Command::new("/usr/sbin/sshd").arg("-D").arg("-E").arg(d.join("sshd.log")).arg("-f").arg(d.join("cfg")).spawn().unwrap());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        let mut conn = ssh_conn();
+        conn.ssh_host = "127.0.0.1".into();
+        conn.ssh_port = port;
+        conn.ssh_user = std::env::var("USER").unwrap();
+        conn.ssh_auth = "key".into();
+        conn.ssh_key_path = format!("{p}/user");
+        conn.ssh_fingerprint = String::new();
+        let big: Vec<u8> = (0..30 * 1024 * 1024u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        std::fs::write(d.join("work/uploads/big 包.zip"), &big).unwrap();
+        std::fs::write(d.join("work/uploads/site/index.html"), "<p>hi</p>").unwrap();
+        std::fs::write(d.join("work/uploads/site/css/a.css"), "").unwrap();
+
+        let js = crate::tools::ensure_ssh(&d).unwrap();
+        let work = d.join("work");
+        let ssh = SshSessions::new();
+        let lease = Lease::start(&conn, &work.to_string_lossy(), "cv", PermMode::Full, d.join("p"), ssh.clone()).unwrap();
+        let run = |args: Vec<String>, kill_after: Option<Duration>| {
+            let (js, work, env) = (js.clone(), work.clone(), lease.env());
+            tokio::task::spawn_blocking(move || {
+                let mut c = Command::new("node").arg(&js).args(&args).current_dir(&work).env(env[0].0, &env[0].1).env(env[1].0, &env[1].1).stdout(std::process::Stdio::piped()).spawn().unwrap();
+                if let Some(t) = kill_after {
+                    std::thread::sleep(t);
+                    let _ = c.kill();
+                }
+                let out = c.wait_with_output().unwrap();
+                serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap_or_default()
+            })
+        };
+        let put = |a: &str, b: &str| vec!["--put".to_string(), a.to_string(), format!("{p}/{b}")];
+        let names = || {
+            let mut v: Vec<String> = std::fs::read_dir(d.join("remote")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+
+        let v = run(put("uploads/big 包.zip", "remote/"), None).await.unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(std::fs::read(d.join("remote/big 包.zip")).unwrap() == big, "内容要一字节不差");
+        assert_eq!(names(), ["big 包.zip"], "不留临时文件");
+        // 已有同名：不覆盖
+        std::fs::write(d.join("remote/keep.txt"), "old").unwrap();
+        let v = run(put("uploads/site/index.html", "remote/keep.txt"), None).await.unwrap();
+        assert!(v["error"].as_str().unwrap().contains("已经有"), "{v}");
+        assert_eq!(std::fs::read_to_string(d.join("remote/keep.txt")).unwrap(), "old");
+        // 文件夹、空文件
+        let v = run(put("uploads/site", "remote/site"), None).await.unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(std::fs::read_to_string(d.join("remote/site/index.html")).unwrap(), "<p>hi</p>");
+        assert_eq!(std::fs::metadata(d.join("remote/site/css/a.css")).unwrap().len(), 0);
+        let v = run(put("uploads/site", "remote/site"), None).await.unwrap();
+        assert!(v["error"].as_str().unwrap().contains("已经有文件夹"), "{v}");
+        // 上级文件夹没有
+        let v = run(put("uploads/site/index.html", "remote/no/x"), None).await.unwrap();
+        assert!(v["error"].as_str().unwrap().contains("mkdir -p"), "{v}");
+        // 命令照旧能跑
+        let v = run(vec!["echo hi".into()], None).await.unwrap();
+        assert_eq!(v["stdout"].as_str().unwrap().trim(), "hi", "{v}");
+        // 传到一半没人要了：停下，不出现正式名字，临时的也清掉
+        let before = names();
+        let f = std::fs::File::create(d.join("work/huge.bin")).unwrap();
+        f.set_len(6 << 30).unwrap();
+        let h = run(put("huge.bin", "remote/huge.bin"), Some(Duration::from_secs(3)));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(names().iter().any(|n| n.starts_with(".huge.bin.pilot-")), "应该正在传: {:?}", names());
+        h.await.unwrap();
+        for _ in 0..40 {
+            if names() == before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(names(), before);
+        drop(lease);
+        ssh.close(&conn.id).await;
         std::fs::remove_dir_all(&d).ok();
     }
 }

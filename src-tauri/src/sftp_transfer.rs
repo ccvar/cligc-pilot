@@ -48,7 +48,7 @@ pub(crate) struct UploadPlan {
 
 /// Scan before any remote writes: hidden files and empty folders are included;
 /// links/special files fail explicitly instead of silently uploading other data.
-async fn plan_upload(
+pub(crate) async fn plan_upload(
     local: &Path,
     remote: &str,
     mut report: impl FnMut(Progress),

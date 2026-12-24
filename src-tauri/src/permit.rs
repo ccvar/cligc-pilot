@@ -126,7 +126,8 @@ pub fn is_dangerous(cmd: &str) -> bool {
     })
 }
 
-/// 这条命令是不是「一次干净的 AI 桥调用」（`node "<ssh.js>" [--timeout N] '<命令>'`）。
+/// 这条命令是不是「一次干净的 AI 桥调用」（`node "<ssh.js>" [--timeout N] '<命令>'`，
+/// 或传文件的 `node "<ssh.js>" --put '<本地>' '<服务器>'`）。
 ///
 /// 为什么需要它：桥命令**自带 Pilot 侧确认**（在 Rust 里，AI 改不了）。若钩子再按 Bash 的
 /// 常规规则弹一次，同一条远程命令会连弹两张卡（ask 档必然如此），而且钩子那张显示的是
@@ -147,6 +148,9 @@ pub fn is_bridge_cmd(cmd: &str, ssh_js: &str) -> bool {
         return false; // node "…/ssh.js"xxx：前缀只是恰好开头，不是这个脚本
     }
     let mut rest = rest.trim_start();
+    if let Some(r) = rest.strip_prefix("--put") {
+        return r.starts_with(char::is_whitespace) && is_two_quoted(r.trim());
+    }
     if let Some(r) = rest.strip_prefix("--timeout") {
         if !r.starts_with(char::is_whitespace) {
             return false;
@@ -178,6 +182,18 @@ fn is_lone_quoted(s: &str) -> bool {
         return !i.contains(['"', '$', '`', '\\']);
     }
     false
+}
+
+/// 正好两个引号参数，中间隔着空白；每个都要过 `is_lone_quoted`。
+fn is_two_quoted(s: &str) -> bool {
+    let Some(q) = s.chars().next().filter(|c| matches!(c, '\'' | '"')) else {
+        return false;
+    };
+    let Some(end) = s[1..].find(q).map(|i| i + 2) else {
+        return false;
+    };
+    let (first, rest) = s.split_at(end);
+    rest.starts_with(char::is_whitespace) && is_lone_quoted(first) && is_lone_quoted(rest.trim())
 }
 
 /// auto 档钩子只挂这些工具（编辑由 acceptEdits 自动放行，不必进钩子）。
@@ -294,8 +310,9 @@ fn danger_js_regex() -> String {
 /// AI 桥调用的 JS 正则源 —— 必须和 Rust 侧 `is_bridge_cmd` 判定同一种形状（有测试对齐两边）。
 fn bridge_js_regex(ssh_js: &Path) -> String {
     let p = js_regex_escape(&ssh_js.to_string_lossy());
-    // ^node "<脚本>" [--timeout N] '<命令>'$ —— 锚定到底，引号后不许再挂东西。
-    format!("^node\\s+\"{p}\"(?:\\s+--timeout\\s+\\d+)?\\s+(?:'[^']*'|\"[^\"$`\\\\]*\")\\s*$")
+    // ^node "<脚本>" [--timeout N] '<命令>'$ 或 --put '<本地>' '<服务器>'$ —— 锚定到底，引号后不许再挂东西。
+    let q = "(?:'[^']*'|\"[^\"$`\\\\]*\")";
+    format!("^node\\s+\"{p}\"(?:(?:\\s+--timeout\\s+\\d+)?\\s+{q}|\\s+--put\\s+{q}\\s+{q})\\s*$")
 }
 
 /// 生成钩子 node 脚本内容（模板替换而非 format!，避开 JS/Rust 花括号打架）。
@@ -719,6 +736,15 @@ mod tests {
         ));
         assert!(!is_bridge_cmd("node \"/data/tools/ssh.js\" 'ls' 'pwd'", js));
         assert!(!is_bridge_cmd("", js));
+        // 传文件：正好两个引号参数
+        assert!(is_bridge_cmd("node \"/data/tools/ssh.js\" --put 'uploads/a b.zip' '/root/a.zip'", js));
+        assert!(is_bridge_cmd("node \"/data/tools/ssh.js\" --put \"uploads/a.zip\" '/root/'", js));
+        for bad in [
+            "--put 'a'", "--put 'a' '/b' 'c'", "--put 'a' '/b'; rm -rf ~", "--put 'a' '/b' && id", "--put a /b",
+            "--put 'a''/b'", "--put \"$(id)\" '/b'", "--put 'a' \"`id`\"", "--putx 'a' '/b'", "--put",
+        ] {
+            assert!(!is_bridge_cmd(&format!("node \"/data/tools/ssh.js\" {bad}"), js), "{bad}");
+        }
         assert!(!is_bridge_cmd("node \"\" 'ls'", ""));
     }
 
@@ -926,6 +952,12 @@ mod tests {
             "cd /tmp && node \"/data/tools/ssh.js\" 'ls'",
             "node \"/data/tools/ssh.js\" ls",
             "echo hi",
+            "node \"/data/tools/ssh.js\" --put 'uploads/a b.zip' '/root/a.zip'",
+            "node \"/data/tools/ssh.js\" --put \"a.zip\" '/root/'",
+            "node \"/data/tools/ssh.js\" --put 'a' '/b'; rm -rf ~",
+            "node \"/data/tools/ssh.js\" --put 'a''/b'",
+            "node \"/data/tools/ssh.js\" --put \"$(id)\" '/b'",
+            "node \"/data/tools/ssh.js\" --put 'a'",
         ];
         for c in cases {
             let input = serde_json::json!({

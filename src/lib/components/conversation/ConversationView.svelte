@@ -331,9 +331,9 @@
           <div class="permit-card" class:danger={p.dangerous}>
             <div class="permit-head"><span class="permit-dot"></span>需要你确认这个操作{#if p.dangerous}<span class="permit-tag">危险 · 对线上生效</span>{/if}</div>
             <div class="permit-desc">{permitDesc(p)}</div>
-            <div class="permit-meta">{p.tool === 'SSH' ? '远程命令' : p.tool}{#if p.tool === 'SSH' && p.arg} · {p.arg}{/if}{#if p.mode === 'ask'} · 询问档{/if}</div>
+            <div class="permit-meta">{p.tool === 'SSH' ? '远程命令' : p.tool === 'SSH_PUT' ? '上传文件 · 已有同名文件时不会覆盖' : p.tool}{#if p.tool === 'SSH' && p.arg} · {p.arg}{/if}{#if p.mode === 'ask'} · 询问档{/if}</div>
             {#if p.cmd}
-              {#if p.tool === 'SSH'}
+              {#if p.tool === 'SSH' || p.tool === 'SSH_PUT'}
                 <!-- 远程命令不给收起：它要在用户的真机上跑，不看着它就没法做决定。 -->
                 <code class="permit-cmd">{p.cmd}</code>
               {:else if permits.permitCmdOpen.has(p.id)}
