@@ -1,6 +1,6 @@
 <script lang="ts">
   // 站点概览里的「推广链接」：每周自动把站内 /go/… 跳转、自家短链和带邀请参数的站外链接访问一遍，看最后落在哪。
-  // 失效的排前面、写清原因；被目标网站拦了自动访问的标「没法确认」；正常的收起来，点开看。
+  // 失效的排前面、写清原因；被目标网站拦了自动访问的标「拦了检查」（不算问题），超时之类的标「没法确认」；正常的收起来，点开看。
   import Icon from './Icon.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { openUrl } from '@tauri-apps/plugin-opener';
@@ -24,12 +24,16 @@
     try {
       rep = await invoke<LinkReport>('check_site_links', { id: site.id });
       const b = rep.links.filter((l) => l.verdict === 'broken').length;
-      if (!quiet || b) say(rep.links.length ? (b ? `查了 ${rep.links.length} 个推广链接，${b} 个失效` : `查了 ${rep.links.length} 个推广链接，都能用`) : live ? `${coverage}，没发现推广链接` : '没找到推广链接', b ? 'err' : undefined);
+      const u = rep.links.filter((l) => l.verdict === 'unverified').length;
+      if (!quiet || b) say(rep.links.length ? `查了 ${rep.links.length} 个推广链接，${b ? `${b} 个失效` : u ? `没有失效的，${u} 个没法自动确认` : '都能用'}` : live ? `${coverage}，没发现推广链接` : '没找到推广链接', b ? 'err' : undefined);
     } catch (e) { say(String(e), 'err'); }
     finally { busy = false; }
   }
 
   const bad = $derived(rep?.links.filter((l) => l.verdict !== 'ok') ?? []);
+  // 目标网站的防护拦了自动访问：链接多半是好的，不当成要处理的问题
+  const BLOCKED = [403, 429, 503, 566, 567];
+  const isBlocked = (l: LinkReport['links'][number]) => l.verdict === 'unverified' && BLOCKED.includes(l.status);
   const good = $derived(rep?.links.filter((l) => l.verdict === 'ok') ?? []);
   const broken = $derived(bad.filter((l) => l.verdict === 'broken').length);
   // 没有构建产物的站是抽查线上页面：说清看了多少，只看了首页时不能说「没有」
@@ -39,11 +43,12 @@
   const host = (u: string) => { try { return new URL(u).host.replace(/^www\./, ''); } catch { return u; } };
   $effect(() => {
     if (!rep) return;
-    const unv = bad.length - broken;
+    const blocked = bad.filter(isBlocked).length;
+    const unv = bad.length - broken - blocked;
     onsummary?.({
       tone: !rep.checked_at || !rep.links.length ? 'none' : broken ? 'err' : unv ? 'warn' : 'ok',
-      status: !rep.checked_at ? '还没检查' : !rep.links.length ? (homeOnly ? '可能有漏' : live ? '没发现推广链接' : '没有推广链接') : broken ? `${broken} 个失效` : unv ? `${unv} 个没法确认` : '都能用',
-      sub: live ? (rep.links.length ? `共 ${rep.links.length} 个 · ${coverage}` : coverage) : rep.links.length ? `共 ${rep.links.length} 个` : '每周检查一次',
+      status: !rep.checked_at ? '还没检查' : !rep.links.length ? (homeOnly ? '可能有漏' : live ? '没发现推广链接' : '没有推广链接') : broken ? `${broken} 个失效` : unv ? `${unv} 个没法确认` : blocked ? '没有失效的' : '都能用',
+      sub: !rep.links.length ? (live ? coverage : '每周检查一次') : `共 ${rep.links.length} 个${blocked ? ` · ${blocked} 个拦了自动检查` : live ? ` · ${coverage}` : ''}`,
       checked: rep.checked_at,
     });
   });
@@ -76,7 +81,7 @@
 
 {#snippet row(l: LinkReport['links'][number])}
   <li>
-    <span class="pill {l.verdict === 'broken' ? 'err' : l.verdict === 'unverified' ? 'warn' : 'ok'}">{l.verdict === 'broken' ? '失效' : l.verdict === 'unverified' ? '没法确认' : '正常'}</span>
+    <span class="pill {l.verdict === 'broken' ? 'err' : isBlocked(l) ? '' : l.verdict === 'unverified' ? 'warn' : 'ok'}">{l.verdict === 'broken' ? '失效' : isBlocked(l) ? '拦了检查' : l.verdict === 'unverified' ? '没法确认' : '正常'}</span>
     <button class="href mono" onclick={() => openUrl(l.url)} data-tip={`在浏览器打开：${l.url}`}>{l.href}</button>
     <span class="to faint" data-tip={l.final_url}>→ {host(l.final_url)}{l.hops ? `（跳了 ${l.hops} 次）` : ''}</span>
     <span class="grow"></span>

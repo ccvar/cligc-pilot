@@ -1,6 +1,6 @@
 //! 推广链接检查：站点靠推广 / 邀请链接赚钱，链接坏了页面照样能打开，没人会发现。
 //! 每周把每个站点的推广链接（站内的 `/go/…` 跳转、自家短链，和带 ref / invite / affiliate 等标记的站外链接）真的访问一遍，
-//! 一跳一跳跟到底，看最后落在哪：打不开、404、跳回本站首页的算失效；被目标网站拦了自动访问（403 / 429 / 503）的标「没法确认」。
+//! 一跳一跳跟到底，看最后落在哪：打不开、404、跳回本站首页的算失效；被目标网站拦了自动访问（403 / 429 / 503 / 566 / 567）的标「没法确认」。
 //! 落地的网站被 Google 标记为危险的也算失效（访客会先看到红色警告页，还可能连累本站，见 safety）。
 //! 链接从构建产物里找；服务端渲染的站没有静态页面，按站点地图抽查线上页面。
 //! 只发 HTTP 请求，不用 AI；结果存在站点数据目录的 cache/links.json。
@@ -314,7 +314,8 @@ async fn check_one(c: &reqwest::Client, url: &str, domain: &str) -> (u16, String
             200..=299 if internal && hops > 0 && back_home => (status, cur, hops, "broken", format!("跳回了本站（{landed}），这个推广链接可能没配好或被删了")),
             200..=299 if internal && hops == 0 => (status, cur, hops, "unverified", "访问后没有跳转（可能是页面里用脚本跳的），点开确认一下".into()),
             200..=299 => (status, cur, hops, "ok", String::new()),
-            403 | 429 | 503 => (status, cur, hops, "unverified", format!("目标网站拦了自动访问（{status}），没法确认，多半是正常的")),
+            // 566 / 567：腾讯 EdgeOne 的防护拦截页（Gate 的推广落地页在用）
+            403 | 429 | 503 | 566 | 567 => (status, cur, hops, "unverified", format!("目标网站拦了自动访问（{status}），没法确认，多半是正常的")),
             404 | 410 => (status, cur, hops, "broken", format!("目标页面不存在（{status}）")),
             500..=599 => (status, cur, hops, "unverified", format!("目标网站出错（{status}），下次再看")),
             300..=399 => (status, cur, hops, "broken", "跳转次数太多，可能绕成了圈".into()),

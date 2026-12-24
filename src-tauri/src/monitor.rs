@@ -168,11 +168,26 @@ fn not_after(der: &[u8]) -> Option<u64> {
 }
 
 /// 用 RDAP（公开的域名注册信息查询）查域名到期日。查的是注册的主域名（www.x.com → x.com）。
+/// rdap.org 只是个转发，偶尔连不上或限流：.com / .net 这时改问注册局自己的服务。
 async fn domain_expiry(domain: &str) -> Result<u64, String> {
     let root = registrable(domain);
+    let first = rdap_expiry(&format!("https://rdap.org/domain/{root}")).await;
+    match (first, registry_rdap(&root)) {
+        (Err(e), Some(url)) => rdap_expiry(&url).await.map_err(|_| e),
+        (r, _) => r,
+    }
+}
+
+/// .com / .net 注册局（Verisign）的 RDAP 地址；别的后缀没有备用
+fn registry_rdap(root: &str) -> Option<String> {
+    let tld = root.rsplit('.').next().filter(|t| matches!(*t, "com" | "net"))?;
+    Some(format!("https://rdap.verisign.com/{tld}/v1/domain/{root}"))
+}
+
+async fn rdap_expiry(url: &str) -> Result<u64, String> {
     // rdap.org 不带 User-Agent 的请求一律回 403
     let c = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent("CligcPilot/1.0 (domain expiry check)").build().unwrap_or_default();
-    let r = c.get(format!("https://rdap.org/domain/{root}")).header("accept", "application/rdap+json").send().await.map_err(|e| format!("查不到：{e}"))?;
+    let r = c.get(url).header("accept", "application/rdap+json").send().await.map_err(|_| "注册信息查询服务连不上，稍后再查".to_string())?;
     if !r.status().is_success() {
         return Err(match r.status().as_u16() {
             404 => "这个域名后缀查不到公开的注册信息".to_string(),
@@ -282,6 +297,13 @@ pub fn schedule(app: &tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn com_and_net_have_a_registry_to_fall_back_to() {
+        assert_eq!(registry_rdap("uiddo.com").as_deref(), Some("https://rdap.verisign.com/com/v1/domain/uiddo.com"));
+        assert_eq!(registry_rdap("x.net").as_deref(), Some("https://rdap.verisign.com/net/v1/domain/x.net"));
+        assert!(registry_rdap("x.io").is_none() && registry_rdap("x.com.cn").is_none());
+    }
 
     #[test]
     fn reads_certificate_expiry_from_der() {
