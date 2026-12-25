@@ -1774,9 +1774,29 @@ pub fn leak_marker(text: &str) -> Option<&'static str> {
             // HTML 属性 / 组件参数 / 对象键（placeholder="USDT, BTC…"、placeholder={…}、placeholder: …）和 CSS 的 ::placeholder 是代码写法，不是正文
             // （excxf 的交易所页模板整页一行，加一段 FAQ 就整行算新加的，搜索框原有的 placeholder 属性被当成了占位）
             let syntax = !code && (matches!(after.trim_start().chars().next(), Some('=' | ':')) || before.ends_with(':'));
-            !before.chars().next_back().is_some_and(word) && !after.chars().next().is_some_and(word) && !syntax
+            !before.chars().next_back().is_some_and(word) && !after.chars().next().is_some_and(word) && !syntax && !(*m == "placeholder" && placeholder_in_prose(before, after))
         })
     })
+}
+
+/// 英文教程里正常用到的 placeholder（"Missing or placeholder site details are a common reason applications are rejected."）：
+/// 在一句完整的话中间，后面跟的不是「text / image」这类占位物，整句也没说要替换、上线前再补。
+/// 单独出现、在括号里、句子太短或没有句末标点的都不算正常用法，照样报。
+fn placeholder_in_prose(before: &str, after: &str) -> bool {
+    const THINGS: &[&str] = &["text", "texts", "copy", "content", "image", "images", "img", "photo", "photos", "picture", "pictures", "logo", "logos", "icon", "icons", "headline", "title", "description", "paragraph", "section", "page", "value", "values", "data", "link", "links", "url", "number", "numbers", "for", "here", "goes"];
+    const LEFTOVER: &[&str] = &["replace", "replaced", "replacing", "launch", "insert", "update", "updated", "later", "until", "soon", "lorem", "ipsum", "draft", "todo", "tbd", "this", "here", "will"];
+    let edge = |c: char| matches!(c, '!' | '?' | '。' | '！' | '？' | '\n' | '<' | '>' | '"' | '`' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '（' | '）' | '“' | '”' | '「' | '」' | ':' | '：' | ';' | '；');
+    // 句号要后面是空白或结尾才算断句（example.com、3.5 不算）
+    let stop = |s: &str, i: usize, c: char| edge(c) || (c == '.' && !s[i + 1..].chars().next().is_some_and(|n| n.is_ascii_alphanumeric()));
+    let from = before.char_indices().rev().find(|(i, c)| stop(before, *i, *c)).map_or(0, |(i, c)| i + c.len_utf8());
+    let Some((to, end)) = after.char_indices().find(|(i, c)| stop(after, *i, *c)) else { return false };
+    if !matches!(end, '.' | '!' | '?') {
+        return false;
+    }
+    let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+    let (left, right) = (words(&before[from..]), words(&after[..to]));
+    let hit = |list: &[&str], w: &String| list.contains(&w.as_str());
+    !left.is_empty() && left.len() + right.len() >= 8 && right.first().is_some_and(|w| !hit(THINGS, w)) && !left.iter().chain(&right).any(|w| hit(LEFTOVER, w))
 }
 
 /// 文字量：汉字按字、其它按词（粗算，只用于判断「新页面是不是太薄」）。
@@ -3129,7 +3149,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 47;
+pub const RULES_V: u32 = 48;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3927,6 +3947,23 @@ mod tests {
         assert_eq!(leak_marker("{ placeholder: 'Search' }"), None);
         assert_eq!(leak_marker("<p>Placeholder text, replace before launch</p>"), Some("placeholder"));
         assert_eq!(leak_marker(r#"<img alt="placeholder">"#), Some("placeholder"));
+        // 一句完整的话里正常用到这个词（cpsbee 的 Expedia 注册说明）
+        let said = "Missing or placeholder site details are a common reason applications are rejected.";
+        assert_eq!(leak_marker(said), None);
+        assert_eq!(leak_marker(&format!("<p>Enter the URL of a live website. {said}</p>")), None);
+        assert_eq!(leak_marker(&format!("        body: \"Use example.com only as a sample. {said}\",")), None);
+        // 明显是占位的照样报，哪怕同一页里也有正常用法
+        for bad in [
+            "placeholder", "(placeholder)", "Price: placeholder", "Our fees and limits (placeholder) apply to every account you open with us.",
+            "The section below still shows placeholder text about fees and limits for every plan.",
+            "We added a placeholder image to the top of the page so the layout looks right.",
+            "The table above is only a placeholder and will be replaced before the site goes live.",
+            "This is a placeholder paragraph about the program and how it pays its partners.",
+            "Home About Contact placeholder Programs Pricing Blog Submit Login Search",
+        ] {
+            assert_eq!(leak_marker(bad), Some("placeholder"), "{bad}");
+            assert_eq!(leak_marker(&format!("{said}\n{bad}")), Some("placeholder"), "{bad}");
+        }
     }
 
     /// 动态文件长过两倍上限就只留最新的一段；读的时候只看尾部，新的在前。

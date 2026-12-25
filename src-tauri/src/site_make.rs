@@ -1163,8 +1163,9 @@ pub fn readiness(out: &Path) -> Vec<Check> {
         }
         // 正文：有 <main> / <article> 用它，否则 body 去掉页头页脚导航
         let body = inner(&html, &low, "main").or_else(|| inner(&html, &low, "article")).or_else(|| inner(&html, &low, "body")).unwrap_or(&html);
-        let text = strip_tags(&drop_blocks(body, &["script", "style", "nav", "header", "footer", "aside", "noscript", "svg", "template"]));
-        if let Some(m) = crate::managed::leak_marker(&text).or_else(|| {
+        let body = drop_blocks(body, &["script", "style", "nav", "header", "footer", "aside", "noscript", "svg", "template"]);
+        let text = strip_tags(&body);
+        if let Some(m) = crate::managed::leak_marker(&crate::site_verify::block_text(&body)).or_else(|| {
             let l = text.to_lowercase();
             EXTRA_PLACEHOLDERS.iter().copied().find(|m| l.contains(m))
         }) {

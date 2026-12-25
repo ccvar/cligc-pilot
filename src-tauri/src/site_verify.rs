@@ -473,7 +473,7 @@ fn page_issues(f: &Fetched, u: &str, main: bool) -> Vec<String> {
     if main && !canon.is_empty() && !same_page(&canon, &landed) {
         issues.push(format!("canonical 指向了 {canon}"));
     }
-    if let Some(m) = crate::managed::leak_marker(&visible_text(&f.body)) {
+    if let Some(m) = crate::managed::leak_marker(&block_text(&f.body)) {
         issues.push(format!("页面里有内部痕迹「{m}」"));
     }
     issues
@@ -690,6 +690,11 @@ fn plain_punct(s: &str) -> String {
 /// 页面上看得到的文字：去掉 script / style 和标签，解码常见实体，空白压成一个空格。
 pub fn visible_text(html: &str) -> String {
     html_text(html, false)
+}
+
+/// 同上，但每个块单独一行：查占位文字要看它是不是在一句话里，导航、标题和正文不能连成一句。
+pub fn block_text(html: &str) -> String {
+    html_text(html, true)
 }
 
 /// 行内标签：前后的文字是连着的一句话。其它标签（段落、标题、表格格子、列表项…）两边是不同的块。
