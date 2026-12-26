@@ -2340,6 +2340,101 @@ fn net_added(f: &FileDiff) -> Vec<&String> {
         .collect()
 }
 
+/// 这一行是不是只改了原有内联脚本的开头标签（ucneo：给 define:vars 多传了两个值，标签折成几行）。
+/// 要求：这一行只有开头标签、后面没跟代码，这个文件里加上的内联脚本开头不比删掉的多。引外站脚本不会走到这里。
+fn script_opening_edited(f: &FileDiff, line: &str) -> bool {
+    let opens = |l: &&String| {
+        let l = l.trim_start().to_ascii_lowercase();
+        l.starts_with("<script") && !l.contains("application/ld+json") && !l.contains("src=")
+    };
+    let t = line.trim().to_ascii_lowercase();
+    t.starts_with("<script")
+        && t.matches("<script").count() == 1
+        && !t.contains("</script")
+        && (!t.contains('>') || t.ends_with('>'))
+        && f.added.iter().filter(|l| l.to_ascii_lowercase().contains("<script") && !l.contains("application/ld+json")).count() <= f.removed.iter().filter(opens).count()
+}
+
+/// 没联网的模型在这次改动里新写的「当天核对过」（「核对于 2026-12-26」「checkedAt: "2026-12-26"」）：没核对过，不能这么写。
+/// `day` 是交给 AI 那天（YYYY-MM-DD）。返回「文件：那一小段」。
+pub fn claimed_checks(diff: &str, day: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in split_diff(diff) {
+        if f.deleted || f.file.ends_with(".lock") || f.file.contains(".test.") || f.file.contains("_test.") || f.file.starts_with(".pilot/") && !content_doc(&f.file) {
+            continue;
+        }
+        // 改动前这个文件里就有的同一句（别的任务当天联网核对过）不算这次写的
+        let before: Vec<String> = f.removed.iter().flat_map(|l| check_claims(l, day)).collect();
+        for l in net_added(&f) {
+            for c in check_claims(l, day) {
+                let line = format!("{}：「{c}」", f.file);
+                if !before.contains(&c) && !out.contains(&line) {
+                    out.push(line);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 一行里写着「`day` 这天核对过」的几小段
+fn check_claims(line: &str, day: &str) -> Vec<String> {
+    const ZH: &[&str] = &["核对", "核對", "核实", "核實", "核验", "核驗", "查证", "查證", "复核", "複核", "复检", "複檢"];
+    const EN: &[&str] = &["checked", "verified", "reviewed"];
+    const MONTHS: &[&str] = &["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    let p: Vec<usize> = day.split('-').filter_map(|x| x.parse().ok()).collect();
+    let [y, m, d] = p[..] else { return Vec::new() };
+    let Some(month) = m.checked_sub(1).and_then(|i| MONTHS.get(i)) else { return Vec::new() };
+    let mut low = line.to_lowercase();
+    for tag in ["<time datetime=", "<time>", "</time>", "<strong>", "</strong>", "<b>", "</b>", "<em>", "</em>"] {
+        low = low.replace(tag, "");
+    }
+    let s: String = low.chars().filter(|c| !c.is_whitespace() && !matches!(c, '*' | '_' | '"' | '\'' | '`' | '\\')).collect();
+    let short = &month[..3];
+    let dates = [
+        format!("{y}-{m:02}-{d:02}"), format!("{y}/{m:02}/{d:02}"), format!("{y}/{m}/{d}"), format!("{y}.{m:02}.{d:02}"), format!("{y}年{m}月{d}日"), format!("{y}年{m:02}月{d:02}日"),
+        format!("{month}{d},{y}"), format!("{short}{d},{y}"), format!("{d}{month}{y}"), format!("{d}{short}{y}"),
+    ];
+    let ends = |c: char| matches!(c, '。' | '；' | ';' | '，' | ',' | '|' | '（' | '(' | '）' | ')' | '<' | '>' | '·' | '、' | '！' | '？');
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: Vec<usize> = Vec::new();
+    for date in &dates {
+        for (at, _) in s.match_indices(date.as_str()) {
+            let end = at + date.len();
+            let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+            if seen.contains(&at) || digit(s[..at].chars().next_back()) || digit(s[end..].chars().next()) {
+                continue;
+            }
+            // 日期前面同一小句里紧挨着的「核对于 / 核对日期：/ checkedAt:」；中间夹着别的日期、标点就不是说这一天
+            let head: String = s[..at].chars().rev().take(24).collect::<Vec<_>>().into_iter().rev().collect();
+            let head = head.rsplit(ends).next().unwrap_or("");
+            let named = ZH.iter().chain(EN).any(|k| {
+                head.rfind(k).is_some_and(|i| {
+                    let mid = &head[i + k.len()..];
+                    mid.chars().count() <= 8 && !mid.starts_with("说明") && !mid.starts_with("說明") && !mid.chars().any(|c| c.is_ascii_digit()) && !head[..i].ends_with(['未', '没', '沒', '待', '需', '请', '請', '不'])
+                })
+            });
+            // 日期后面同一小句里的「… 核对」；「… 核对于 <另一天>」不算
+            let tail: String = s[end..].chars().take(30).collect();
+            let tail = tail.split(ends).next().unwrap_or("");
+            let after = ZH.iter().any(|k| {
+                tail.find(k).is_some_and(|i| {
+                    let rest = &tail[i + k.len()..];
+                    !["于", "於", "自", "日期", "时间", "時間"].iter().any(|x| rest.starts_with(x)) && !tail[..i].ends_with(['未', '没', '沒', '待', '需', '请', '請', '不', '原'])
+                })
+            });
+            if named || after {
+                seen.push(at);
+                let show = if named { format!("{head}{date}") } else { format!("{date}{}", tail.chars().take(16).collect::<String>()) };
+                if !out.contains(&show) {
+                    out.push(show);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn split_diff(diff: &str) -> Vec<FileDiff> {
     let mut out: Vec<FileDiff> = Vec::new();
     for line in diff.lines() {
@@ -3149,7 +3244,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 48;
+pub const RULES_V: u32 = 49;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3319,7 +3414,7 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
                 let t = l.trim_start();
                 // 翻译文字和 Markdown 一样：里面出现 <script> 就算插脚本
                 let markdown = locale || [".md", ".mdx", ".markdown"].iter().any(|e| file.ends_with(e));
-                let why = page_risky(l, markdown).or_else(|| if file.ends_with(".mdx") && (t.starts_with("import ") || t.starts_with("export ")) { risky_code(l) } else { None });
+                let why = page_risky(l, markdown).filter(|w| !(*w == "内联脚本" && !f.new_file && script_opening_edited(&f, l))).or_else(|| if file.ends_with(".mdx") && (t.starts_with("import ") || t.starts_with("export ")) { risky_code(l) } else { None });
                 let Some(why) = why else { continue };
                 let kind = risky_kind(why);
                 if seen.contains(&why) || rules.lets(kind) {
@@ -4000,6 +4095,46 @@ mod tests {
         let g = ManagedGroup::from_legacy(&c, "x");
         assert!(validate_group(&ManagedGroup { fallback_brain: "codex".into(), fallback_model: "gpt-6-sol".into(), ..g.clone() }).is_ok());
         assert!(validate_group(&ManagedGroup { fallback_brain: "claude".into(), ..g }).is_err(), "备用和主模型一样");
+    }
+
+    #[test]
+    fn editing_an_existing_script_opening_is_not_a_new_script() {
+        let d = |rem: &[&str], add: &[&str]| format!("diff --git a/src/views/T.astro b/src/views/T.astro\n--- a/src/views/T.astro\n+++ b/src/views/T.astro\n@@ -9 +9 @@\n{}{}", rem.iter().map(|l| format!("-{l}\n")).collect::<String>(), add.iter().map(|l| format!("+{l}\n")).collect::<String>());
+        let hit = |rem: &[&str], add: &[&str]| managed_verdict(&d(rem, add), true, 0, "review", &[]).iter().any(|r| r.contains("内联脚本") || r.contains("插入脚本"));
+        let old = "  <script is:inline define:vars={{ found: z('a'), total: z(`b`) }}>";
+        assert!(!hit(&[old], &["  <script is:inline define:vars={{", "    found: z('a'),", "    total: z(`b`),", "    more: z('c'),", "  }}>"]));
+        assert!(!hit(&["<script>"], &["<script is:inline>"]));
+        // 真的多了一段、开头后面跟着代码、换成外站脚本、把结构化数据换成脚本：照样拦
+        assert!(hit(&[], &["<script is:inline>"]));
+        assert!(hit(&[old], &["<script is:inline define:vars={{", "<script>"]));
+        assert!(hit(&["<script>"], &["<script>x()"]));
+        assert!(hit(&["<script>"], &["<script>x()</script>"]));
+        assert!(hit(&["<script>"], &["<p>a</p><script>"]));
+        assert!(hit(&["<script>"], &["<script src=\"https://evil.com/a.js\">"]));
+        assert!(hit(&["<script type=\"application/ld+json\">"], &["<script>"]));
+        assert!(hit(&["<script src=\"/a.js\"></script>"], &["<script>"]));
+    }
+
+    #[test]
+    fn offline_changes_cannot_claim_a_same_day_check() {
+        let day = "2026-12-06";
+        for yes in [
+            "「怎么处理」结合官方帮助页面整理（核对于 2026-12-06），如与页面不一致", "checkedAt: \"2026-12-06\",", "  \"verified_at\": \"2026-12-06\",", "const appealGuideReviewed = \"2026-12-06\"",
+            "公式与规则说明于 <strong>2026 年 12 月 6 日</strong>核对。</p>", "> **最后核对：2026 年 12 月 6 日**", "本文更新与核对日期为 2026-12-06。", "已於 2026 年 12 月 6 日對照五家交易所官方文件核對。",
+            "with a deposit of at least 2 EUR. Checked December 6, 2026.", "<p>更新日期：核对日期：<time datetime=\"2026-12-06\">", "reviewed: 2026-12-06",
+        ] {
+            assert_eq!(check_claims(yes, day).len(), 1, "{yes}");
+        }
+        for no in [
+            "**更新与核对说明**：本文于 **2026-12-06** 修订并补充", "updated: 2026-12-06", "本文更新于 2026 年 12 月 6 日。费率核对于 2026 年 11 月 1 日", "更新于 2026-12-06 · 费率核对于 2026-11-01", "核对于 2026-11-05 至 2026-11-07，于 2026-12-06 汇总整理",
+            "最后更新：2026-12-06（费率数据核对自 2026-11-13）", "checked: 2026-12-16", "checked: 2026-11-06", "以下内容 2026-12-06 未核对", "publishedAt: \"2026-12-06\", checkedAt: \"2026-10-13\"",
+        ] {
+            assert!(check_claims(no, day).is_empty(), "{no} {:?}", check_claims(no, day));
+        }
+        let d = |rem: &str, add: &str| format!("diff --git a/src/a.md b/src/a.md\n--- a/src/a.md\n+++ b/src/a.md\n@@ -1 +1 @@\n-{rem}\n+{add}\n");
+        assert_eq!(claimed_checks(&d("核对于 2026-10-01。", "核对于 2026-12-06。"), day), vec!["src/a.md：「核对于2026-12-06」".to_string()]);
+        assert!(claimed_checks(&d("旧，核对于 2026-12-06。", "新，核对于 2026-12-06。"), day).is_empty());
+        assert!(claimed_checks(&d("核对于 2026-12-06。", "已删掉"), day).is_empty());
     }
 
     #[test]

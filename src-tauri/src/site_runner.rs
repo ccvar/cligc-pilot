@@ -1651,7 +1651,7 @@ fn final_summary(reply: &str) -> String {
         .lines()
         .filter(|l| {
             let t = l.trim().trim_start_matches(['-', '*', ' ']).trim_start_matches("**");
-            !["新页面：", "新页面:", "改动的页面：", "改动的页面:", "还要改：", "还要改:"].iter().any(|p| t.starts_with(p))
+            !["未核实：", "未核实:", "新页面：", "新页面:", "改动的页面：", "改动的页面:", "还要改：", "还要改:"].iter().any(|p| t.starts_with(p))
         })
         .collect();
     let text = body.join("\n");
@@ -1887,13 +1887,47 @@ fn edit_prompt(message: String, brain: &str, build: &str, checks: &[String]) -> 
     let build = if build.is_empty() { "无需构建" } else { build };
     let checks = if checks.is_empty() { String::new() } else { format!("和检查（{}）", checks.join("、")) };
     let web = if brain == "claude" {
-        "费率、步骤、规则这类事实先联网核实：可以搜网页、打开官网和帮助中心（无人值守时这两样会放行），写明来源和核对日期；核实不了的不写。"
+        "费率、步骤、规则这类事实先联网核实：可以搜网页、打开官网和帮助中心（无人值守时这两样会放行），写明来源和核对日期（这次真的打开看过的才写今天，沿用站内资料的写原来的核对日期）；核实不了的不写。"
     } else {
-        "这次没法联网：费率、步骤、规则这类事实只能用站点里已有的内容和你确知的；拿不准的不写，在最后的说明里列出来让运营人员核实。"
+        "这次没法联网：费率、步骤、规则这类事实只能用站点里已有的内容和你确知的；拿不准的不写进页面，在最后的说明里列出来让运营人员核实。\
+这次没有核对过任何资料，不要写「今天核对」：页面、数据字段、注释里的核对日期（核对于、checkedAt、verified、reviewed 这类）沿用所依据资料在站内原有的日期，没有就不写；更新日期可以写今天。\
+自己概括的说法不要写成官方原文或「官方说明」。"
     };
+    let web = format!("{web}\n{UNVERIFIED_LINE}");
+    let fix_web = if brain == "claude" { "" } else { "。这次没法联网，不要把核对日期写成今天，拿不准的不写" };
     message.replace(EDIT_STEPS, &format!("3. 改完运行构建（`{build}`）{checks}，确认通过。\n\
 4. 用 `git add` 和 `git commit` 提交到当前分支，提交说明一句话写清改了什么（不要写流量数字）；如果提交因为本机没配 git 身份而失败，保留改动即可，Pilot 会替你提交。\n{web}"))
-        .replace(FIX_STEPS, &format!("改完运行构建（`{build}`）确认通过，用 `git add` 和 `git commit` 提交到当前分支"))
+        .replace(FIX_STEPS, &format!("改完运行构建（`{build}`）确认通过，用 `git add` 和 `git commit` 提交到当前分支{fix_web}"))
+}
+
+const UNVERIFIED_LINE: &str = "说明之后、「新页面」那行之前单独写一行「未核实：」，列出已经写进页面、但既没有站内已核对资料也没有这次查到的来源支持的事实（数字、规则、界面文字这类），一句话说清是哪几处；\
+沿用站内已核对资料的、没写进页面的都不算；没有就写「未核实：无」。";
+
+/// AI 回复里「未核实：…」那一行（或它下面的列表）；写「无」或没写这行返回 None / 空
+fn unverified_from(reply: &str) -> Option<String> {
+    let clean = |l: &str| l.replace("**", "").trim().trim_start_matches(['-', '*', '#', ' ']).trim().to_string();
+    let lines: Vec<&str> = reply.lines().collect();
+    let (at, first) = lines.iter().enumerate().rev().find_map(|(n, l)| {
+        let t = clean(l);
+        t.strip_prefix("未核实：").or_else(|| t.strip_prefix("未核实:")).map(|r| (n, r.trim().to_string()))
+    })?;
+    let text = if first.is_empty() {
+        let items: Vec<String> = lines[at + 1..].iter().skip_while(|l| l.trim().is_empty()).take_while(|l| l.trim_start().starts_with(['-', '*']) || l.trim_start().starts_with(|c: char| c.is_ascii_digit())).map(|l| clean(l)).collect();
+        items.join("；")
+    } else {
+        first
+    };
+    let none = ["无", "無", "没有", "none", "None"].iter().any(|w| text.strip_prefix(w).is_some_and(|r| r.is_empty() || r.starts_with(['。', '，', ',', '（', '(', '.', '；', ' '])));
+    Some(if none { String::new() } else { text.chars().take(300).collect() })
+}
+
+/// 交给 AI 那天的日期；这条改动是不是没联网的模型做的（只有 Claude 能联网，见 edit_prompt）
+fn offline_day(item: &QueueItem) -> Option<String> {
+    use chrono::TimeZone;
+    if item.model_used.is_empty() || item.model_used.starts_with("claude") || item.worked_at == 0 {
+        return None;
+    }
+    chrono::Local.timestamp_opt(item.worked_at as i64, 0).single().map(|t| t.format("%Y-%m-%d").to_string())
 }
 
 async fn unchanged_worktree(dir: &Path, base: &str) -> bool {
@@ -2273,6 +2307,8 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
         i.build_fixed = false;
         i.links_fixed = false;
         i.dead_links_fixed = false;
+        i.facts_fixed = false;
+        i.unverified.clear();
         i.jev_rewritten = false;
     })?;
 
@@ -2311,7 +2347,7 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
         }
     }
     let msg = format!(
-        "【运营 · 改动】{title}\n\n{ev}\n{plan_brief}今天是 {today}（发布日期、更新日期、核对日期都按这个写）。\n\
+        "【运营 · 改动】{title}\n\n{ev}\n{plan_brief}今天是 {today}（发布日期、更新日期都按这个写）。\n\
 当前目录是 Pilot 为这个任务准备的独立工作区（分支 `{branch}`，基于默认分支 `{base}`）。请直接完成改动：\n\
 读站点要省：只看这次要改的页面、它的模板，以及准备互相链接的两三篇，不要逐篇通读；需要查询词等数据用站点数据工具查。\n\
 1. 找到这个页面对应的源文件，按上面的依据修改。改动方向：{guide}\n\
@@ -2348,6 +2384,7 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
         i.ai_summary = summary.clone();
         i.pages = pages.clone();
         i.new_pages = new_pages.clone();
+        i.unverified = unverified_from(&reply).unwrap_or_default();
         if i.opp.kind == "plan" && i.opp.batch.is_empty() {
             i.opp.batch_rest = site_ops::batch_rest_from(&reply, &site.domain);
         }
@@ -2646,7 +2683,14 @@ async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Pat
         return Err("已取消".into());
     }
     let summary: String = conv.messages.iter().rev().find(|m| m.role == "assistant").map(|m| final_summary(&m.text).chars().take(400).collect()).unwrap_or_default();
-    let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| i.ai_summary = format!("{}\n\n（{label}：{summary}）", i.ai_summary));
+    // 修的这轮重新报了「未核实」就按新的算；没报的保留原来的
+    let unverified = conv.messages.iter().rev().find(|m| m.role == "assistant").and_then(|m| unverified_from(&m.text));
+    let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| {
+        i.ai_summary = format!("{}\n\n（{label}：{summary}）", i.ai_summary);
+        if let Some(u) = &unverified {
+            i.unverified = u.clone();
+        }
+    });
     if crate::site_git::git(wt, &["status", "--porcelain"], "").await.map(|o| !o.stdout.is_empty()).unwrap_or(false) {
         let left = crate::site_git::commit_leftovers(wt, &before, commit).await?;
         if !left.is_empty() {
@@ -2654,6 +2698,26 @@ async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Pat
         }
     }
     Ok(())
+}
+
+/// 有没核实的内容时交回 AI 的话
+fn facts_message(title: &str, claims: &[String], unverified: &str) -> String {
+    let mut msg = format!("你刚才在当前分支上为「{title}」做的改动里有没核实的内容，上线前要改掉：\n");
+    if !claims.is_empty() {
+        msg.push_str(&format!(
+            "- 做这次改动时没有联网，却写成了当天核对过，一共 {} 处：\n{}\n  改成所依据资料在站内原有的核对日期；没有原来的日期就去掉这句。不管这一轮能不能联网，都不要再写成今天核对。必填的日期字段用站内那份资料原来的日期。\n",
+            claims.len(),
+            claims.iter().map(|c| format!("  - {c}")).collect::<Vec<_>>().join("\n")
+        ));
+    }
+    if !unverified.is_empty() {
+        msg.push_str(&format!("- 你说这些写进页面的内容没核实：{unverified}\n"));
+    }
+    msg.push_str("把这次新写的内容再对一遍：站内已核对资料能支持的保留；支持不了的数字、规则、界面文字去掉，或改成「以官方页面显示为准」这类不下结论的写法；自己概括的说法不要写成官方原文，来源说明里写清楚是概括的。\n\
+繁体、英文等其它语言版本里的同一处一起改。只改这些，不要扩大范围，不要改网址、依赖、构建和部署配置。\n");
+    msg.push_str(UNVERIFIED_LINE.replace("、「新页面」那行之前", "").as_str());
+    msg.push_str("这里只列改完以后页面里还留着的。\n");
+    msg
 }
 
 async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u8, cb: &CodeBase, wt: &Path, base_sha: &str, branch: &str) -> Result<String, String> {
@@ -2987,6 +3051,25 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             reasons.push(format!("新加的站内链接打不开：{show}{}，留给你确认", if item.dead_links_fixed { "，AI 改过一次还是不对" } else { "" }));
         } else if !links.is_empty() {
             job.line(&format!("新加的 {} 个站内链接在构建出来的网站里都打得开", links.len()));
+        }
+    }
+    // 没核实的内容（AI 自己报的）、没联网却写成当天核对过：先交回 AI 改一次，还有就写在卡片上留给你确认
+    if built.is_ok() {
+        let claims = offline_day(item).map(|day| crate::managed::claimed_checks(&diff, &day)).unwrap_or_default();
+        let show = claims.iter().take(6).cloned().collect::<Vec<_>>().join("、");
+        if (!claims.is_empty() || !item.unverified.is_empty()) && level >= 5 && !hold && !item.facts_fixed && !job.canceled() {
+            job.line(&format!("有没核实的内容，交回 AI 改一次：{}", [show.as_str(), item.unverified.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("；")));
+            site_ops::update_item(&site_dir, &item.id, now(), |i| i.facts_fixed = true)?;
+            let msg = facts_message(&item.opp.title, &claims, &item.unverified);
+            fix_round(ctx, site, job, item, &wt, msg, "改没核实的内容", "ops: drop unverified claims").await?;
+            return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
+        }
+        let tried = if item.facts_fixed { "，AI 改过一次还有" } else { "" };
+        if !claims.is_empty() {
+            reasons.push(format!("这次没联网，页面却写成当天核对过（{show}）{tried}，留给你确认"));
+        }
+        if !item.unverified.is_empty() {
+            reasons.push(format!("AI 说这些内容没核实：{}{tried}，留给你核对", item.unverified.trim_end_matches(['。', '；'])));
         }
     }
     let mut verdict = if let Err(e) = &built {
@@ -6606,6 +6689,24 @@ mod tests {
     }
 
     #[test]
+    fn unverified_facts_are_read_from_the_reply() {
+        let u = |s: &str| unverified_from(s);
+        assert_eq!(u("改好了。\n\n未核实：无\n新页面：无"), Some(String::new()));
+        assert_eq!(u("改好了。\n**未核实：** 无（都沿用站内资料）。\n新页面：无"), Some(String::new()));
+        assert_eq!(u("改好了。\n- 未核实：币安最小下单额 5 USDT。\n新页面：无").as_deref(), Some("币安最小下单额 5 USDT。"));
+        assert_eq!(u("未核实：\n- 甲\n- 乙\n\n新页面：无").as_deref(), Some("甲；乙"));
+        assert_eq!(u("未核实：无锡的门店地址").as_deref(), Some("无锡的门店地址"));
+        assert_eq!(u("拿不准的没写进页面。\n新页面：无"), None);
+        assert!(!final_summary("只改了标题和描述，让它更贴合大家搜索的说法，也补了两处站内链接，别的内容都没有动，构建和检查都通过了，可以直接上线。\n未核实：甲\n新页面：无").contains("未核实"));
+        let m = facts_message("标题", &["src/a.ts：「核对于2026-12-26」".into()], "最小下单额");
+        assert!(m.contains("src/a.ts") && m.contains("最小下单额") && m.contains("未核实：无") && !m.contains("「新页面」"));
+        let mut i = site_ops::QueueItem { model_used: "antigravity · gemini-4-neon".into(), worked_at: 1798275603, ..Default::default() };
+        assert!(offline_day(&i).is_some_and(|d| d.starts_with("2026-12-2")));
+        i.model_used = "claude · opus".into();
+        assert!(offline_day(&i).is_none());
+    }
+
+    #[test]
     fn edit_instructions_follow_the_actual_fallback() {
         let render = |brain| edit_prompt(format!("任务\n{EDIT_STEPS}\n（主模型中断）"), brain, "make build", &["go test ./...".into()]);
         let claude = render("claude");
@@ -6615,6 +6716,10 @@ mod tests {
         assert!(gemini.contains("make build") && gemini.contains("git commit") && gemini.contains("主模型中断") && gemini.contains("没法联网"));
         assert!(!gemini.contains("先联网核实") && !gemini.contains(EDIT_STEPS));
         assert!(!render("codex").contains("先联网核实"));
+        // 没联网的不许写「今天核对」；都要报「未核实」那一行
+        assert!(gemini.contains("不要写「今天核对」") && !claude.contains("不要写「今天核对」"));
+        assert!(gemini.contains("未核实：无") && claude.contains("未核实：无"));
+        assert!(edit_prompt(FIX_STEPS.into(), "codex", "", &[]).contains("不要把核对日期写成今天") && !edit_prompt(FIX_STEPS.into(), "claude", "", &[]).contains("没法联网"));
         assert!(edit_prompt(FIX_STEPS.into(), "antigravity", "make build", &[]).contains("git commit"));
         assert_eq!(persistent_failure("Your organization has disabled Claude subscription access for Claude Code"), Some("所在组织已禁用 Claude Code 订阅访问"));
     }

@@ -739,6 +739,12 @@ pub struct QueueItem {
     /// 全托管时这次新加的站内链接在构建产物里打不开，已经交回 AI 改过一次（只改一次）。
     #[serde(default)]
     pub dead_links_fixed: bool,
+    /// AI 说写进了页面、但没核实的内容（回复里「未核实：…」那一行，见 site_runner::unverified_from）；空＝没有
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unverified: String,
+    /// 全托管时没核实的内容、没核对却写成当天核对，已经交回 AI 改过一次（只改一次）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub facts_fixed: bool,
     /// 新页面有没有被 Google 编入索引（上线 3 天后开始用 URL 检查查，见 index_check）：
     /// 空＝还没查 | indexed | not_indexed（查过、还没编入）| error（查不了，比如没接 Search Console）
     #[serde(default)]
