@@ -149,6 +149,8 @@ export async function selectConn(id: string) {
   if (switching) {
     // 换连接＝换工作区：关掉上个连接的对话视图，别串场。模板库 / 提示词库只在 CF 连接下有。
     app.activeConvId = ''; app.activeConv = null;
+    // 从 SSH（降成了「自动」）换回来，或上个连接里选过别的档位：都从「全自动」重新开始
+    if (conn?.kind !== 'ssh') launcher.lPerm = 'full';
     if (app.view === 'thread' || app.view === 'remote' || app.view === 'site' || app.view === 'sites' || app.view === 'managed' || app.view === 'making'
       || ((app.view === 'templates' || app.view === 'prompts') && conn?.kind !== 'cloudflare')) app.view = 'launcher';
   }
@@ -159,7 +161,6 @@ export async function selectConn(id: string) {
   }
   if (isSiteConnId(id)) {
     // 站点：进入站点页（看板 / 待处理 / 部署 / 设置），侧栏是该站的会话。
-    // 站点、GitHub、Cloudflare 都沿用你选的档位（默认全自动）；只有 SSH 远程机器降为「自动」。
     if (switching) {
       app.view = 'site';
       launcher.lSite = '';

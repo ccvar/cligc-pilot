@@ -7,8 +7,6 @@ export interface Prefs {
   customClaudeIds: string[];
   customCodexIds: string[];
   customGrokIds: string[];
-  /** 权限档位默认值：plan | ask | auto | full。本地对话默认 full；Cloudflare / SSH 会话会降到 auto。 */
-  perm: string;
   /** 思考等级（推理强度）：'' 默认 | low | medium | high */
   effort?: string;
   /** fast 模式（仅 Opus 5 / Opus 4.8）。 */
@@ -17,7 +15,7 @@ export interface Prefs {
 
 const KEY = 'cligc.pilot.prefs';
 
-export const DEFAULT_PREFS: Prefs = { brain: 'claude', model: 'sonnet', customClaudeIds: [], customCodexIds: [], customGrokIds: [], perm: 'full', effort: '' };
+export const DEFAULT_PREFS: Prefs = { brain: 'claude', model: 'sonnet', customClaudeIds: [], customCodexIds: [], customGrokIds: [], effort: '' };
 
 export function loadPrefs(): Prefs {
   try {

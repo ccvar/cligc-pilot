@@ -18,7 +18,7 @@ export function newChat() {
   ++panes.openConvSeq;
   app.activeConvId = ''; app.activeConv = null; launcher.lDraft = '';
   composer.draft='';composer.attachments=[];
-  if (app.isWorkspaceChat) launcher.lPerm = 'full';
+  if (!app.isSshConn) launcher.lPerm = 'full';
   if (app.isSitesHub) {
     // 还没进具体站点：默认选最近用过的站点（没有就第一个），左下角可换
     const ids = new Set(sites.list.map((s) => s.id));

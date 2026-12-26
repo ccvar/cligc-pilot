@@ -241,9 +241,10 @@ export async function startChat(opts: { perm?: string } = {}) {
     return;
   }
   const taskType: TaskType = site ? 'site' : app.isSshConn ? 'remote' : app.isCfConn ? 'sitebuild' : app.isGhConn ? 'repo' : 'workspace';
-  launcher.prefs.brain = launcher.lBrain; launcher.prefs.model = launcher.lModel; if (!app.isSshConn) launcher.prefs.perm = launcher.lPerm; /* SSH 是降过档的，不当成默认 */ launcher.prefs.effort = launcher.lEffort; savePrefs(launcher.prefs);
+  launcher.prefs.brain = launcher.lBrain; launcher.prefs.model = launcher.lModel; launcher.prefs.effort = launcher.lEffort; savePrefs(launcher.prefs);
   const model = launcher.lModel;
   const perm = opts.perm || launcher.lPerm;
+  if (!app.isSshConn) launcher.lPerm = 'full'; // 选的档位只用于这一条，下一条新对话回到「全自动」
   // CF 建站：把所选视觉风格的 tokens 指令拼进首条消息（可见、可追溯）。
   const styleDir = app.isCfConn && launcher.lStyle ? STYLE_DIRECTIVES[launcher.lStyle] : '';
   let text = launcher.lDraft.trim() + (styleDir ? `\n\n【视觉风格】${styleDir}` : '');

@@ -11,8 +11,9 @@ class LauncherState {
   lSite = $state('');
   lBrain = $state<Brain>(this.prefs.brain);
   lModel = $state(this.prefs.model);
-  // 默认全自动（本地对话、站点、GitHub、Cloudflare）；只有 SSH 远程机器在 selectConn 里把「全自动」降为「自动」。已有会话继续读取各自保存的 perm_mode。
-  lPerm = $state<string>(this.prefs.perm ?? 'full');
+  // 每条新对话都从「全自动」开始（本地对话、站点、GitHub、Cloudflare），这里选的档位只管马上要开的这一条，不记成默认；
+  // 只有 SSH 远程机器在 selectConn 里降为「自动」。已有会话继续读取各自保存的 perm_mode。
+  lPerm = $state<string>('full');
   lEffort = $state<string>(this.prefs.effort ?? '');
   /** fast 模式。只有 models.json 里标了 fast 的型号支持 —— 换到别的模型必须自动落下，
    *  否则会留下一个「显示开着、对该模型其实无效」的状态，比关着更误导。 */
@@ -94,9 +95,7 @@ export function initLauncher() {
   $effect(() => { if (launcher.lBrain === 'codex' && !app.isSshConn && (launcher.lPerm === 'ask' || launcher.lPerm === 'auto')) launcher.lPerm = 'full'; });
   // 切换引擎后，若当前档位不属于该引擎（launcher 含自定义），重置为该引擎默认档位（避免下拉空选/发错模型）。
   $effect(() => {
-    if (launcher.lBrain !== 'antigravity') return;
-    if (app.activeConnId && !antigravityChatAvailable()) launcher.lBrain = firstUsableBrain();
-    else if (launcher.lPerm !== 'plan' && launcher.lPerm !== 'ask') launcher.lPerm = 'ask';
+    if (launcher.lBrain === 'antigravity' && app.activeConnId && !antigravityChatAvailable()) launcher.lBrain = firstUsableBrain();
   });
   $effect(() => { if (!isLauncherModel(launcher.lBrain, launcher.lModel)) launcher.lModel = defaultModelFor(launcher.lBrain); });
   $effect(() => {
