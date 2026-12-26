@@ -1725,6 +1725,13 @@ mod workdir_tests {
         assert_eq!(c.session_ref, "");
         assert_eq!(c.perm_mode, "ask");
 
+        // claude → antigravity：和 grok 一样逐条命令过 Pilot，四个档位都原样保留
+        for m in ["plan", "ask", "auto", "full"] {
+            let mut c = test_conv("claude", "sonnet", m);
+            apply_brain_switch(&mut c, "antigravity", "gemini-4-neon", false);
+            assert_eq!(c.perm_mode, m);
+        }
+
         // 同厂商换档：session_ref 保留（还是同一条底层会话）
         let mut c = test_conv("claude", "sonnet", "ask");
         apply_brain_switch(&mut c, "claude", "opus", false);
@@ -3365,7 +3372,7 @@ fn conversation_effort_after_switch(
 /// 调用方随后必须走 rebuild_session 以历史摘要重建续跑（begin_rebuild 本就不要求已有 session）。
 /// CLI 间 effort 保留；API 思考等级在调用处按协议/模型原子归一化。
 /// codex 不支持逐命令确认，ask/auto 档按启动器同规则落到 full
-///（claude/grok 都有逐命令批准，互切时 perm 原样保留）。
+///（claude/grok/antigravity 都有逐命令批准，互切时 perm 原样保留）。
 ///
 /// ★ `is_ssh` 例外：远程连接下**绝不能**把 ask/auto 改写成 full。那里 codex 虽然仍没有本地逐命令闸，
 /// 但走 AI 桥的远程命令**照样逐条弹卡**（闸在 bridge.rs，与厂商无关）——那是 codex 仅剩的一道闸。
@@ -3376,9 +3383,6 @@ fn apply_brain_switch(c: &mut Conversation, brain: &str, model: &str, is_ssh: bo
         if brain == "codex" && !is_ssh && (c.perm_mode == "ask" || c.perm_mode == "auto") {
             c.perm_mode = "full".into();
         }
-    }
-    if brain == "antigravity" && c.perm_mode != "plan" {
-        c.perm_mode = "ask".into();
     }
     c.brain = brain.into();
     c.model = model.into();
@@ -3576,12 +3580,8 @@ fn set_conversation_perm_mode(
     perm_mode: String,
 ) -> Result<Option<Conversation>, String> {
     let to_full = perm_mode == "full";
-    let updated = state.convos.mutate_checked(&conv_id, now_secs(), move |c| {
-        if c.brain == "antigravity" && !matches!(perm_mode.as_str(), "plan" | "ask") {
-            return Err("Antigravity 站点对话支持「计划」和「询问」".into());
-        }
+    let updated = state.convos.mutate(&conv_id, now_secs(), move |c| {
         c.perm_mode = perm_mode;
-        Ok(())
     })?;
     // ★ 切到「全自动」对**正在跑的这一轮**实时生效：已弹出/将弹出的批准卡全部自动放行
     //（钩子在轮询应答文件，写 allow 即放行；后续新请求由 list_pending_permits 兜）。
@@ -3595,6 +3595,7 @@ fn set_conversation_perm_mode(
 /// 列出所有等待用户批准的工具调用（钩子写在 <data_dir>/permit/pending）。UI 轮询它渲染批准卡。
 /// 会话已切到「全自动」的请求不出卡：本轮是带旧档启动的，钩子还在陆续写新请求——
 /// 轮询到这里就地放行，让「运行中切全自动」真正实时生效。
+/// Grok / Antigravity 从「询问」切到「自动」同理：普通操作就地放行，危险的照样出卡（permit::auto_mode_ok）。
 #[tauri::command]
 fn list_pending_permits(state: tauri::State<'_, AppState>) -> Vec<permit::PendingPermit> {
     let dir = state.data_dir.join("permit").join("pending");
@@ -3602,13 +3603,14 @@ fn list_pending_permits(state: tauri::State<'_, AppState>) -> Vec<permit::Pendin
     if all.is_empty() {
         return all;
     }
-    let full: std::collections::HashSet<String> = state
-        .convos
-        .list()
-        .into_iter()
-        .filter(|c| c.perm_mode == "full")
-        .map(|c| c.id)
-        .collect();
+    let (mut full, mut auto_mode) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    for c in state.convos.list() {
+        if c.perm_mode == "full" {
+            full.insert(c.id);
+        } else if c.perm_mode == "auto" && matches!(c.brain.as_str(), "grok" | "antigravity") {
+            auto_mode.insert(c.id);
+        }
+    }
     // 运营任务的无人值守会话：一律拒绝，不出卡（推送、部署等由 Pilot 自己按档位执行）。
     // 这个进程里没有在跑的会话发来的也拒绝：多半是 Pilot 上次退出 / 重启时没跟着退出的模型进程（它的无人值守标记跟着旧进程没了），
     // 不能让它冒出一张卡等你批
@@ -3618,7 +3620,9 @@ fn list_pending_permits(state: tauri::State<'_, AppState>) -> Vec<permit::Pendin
         let allow = site_runner::is_unattended(&p.conv) && permit::unattended_web_ok(p);
         let _ = permit::respond(&dir, &p.id, allow);
     }
-    let (auto, show): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| full.contains(&p.conv));
+    let (auto, show): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|p| full.contains(&p.conv) || (auto_mode.contains(&p.conv) && permit::auto_mode_ok(p)));
     for p in &auto {
         let _ = permit::respond(&dir, &p.id, true);
     }
@@ -3844,11 +3848,7 @@ async fn create_conversation(
         task_type,
         brain: brain.clone(),
         model: model.clone(),
-        perm_mode: if brain == "antigravity" && perm_mode != "plan" {
-            "ask".into()
-        } else {
-            perm_mode.clone()
-        },
+        perm_mode: perm_mode.clone(),
         effort: effort.clone(),
         fast,
         session_ref: if brain.starts_with("api:") { session_seed.clone() } else { String::new() },

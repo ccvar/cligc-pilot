@@ -2138,6 +2138,42 @@ mod tests {
         assert_eq!(u.input + u.cache_read + u.cache_create + u.output, 21113);
     }
 
+    /// 实测（本机已登录的 agy）：「自动」档下只读命令和改文件不弹卡；同样的事「询问」档要弹卡
+    #[tokio::test]
+    #[ignore = "makes live Antigravity requests using the local Google account"]
+    async fn live_antigravity_auto_mode_skips_ordinary_cards() {
+        std::env::set_var("PILOT_TEST_CARD_SECS", "20");
+        let temp = tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let (work, site) = (temp.path().join("work"), temp.path().join("site"));
+        for d in [&work, &site] { std::fs::create_dir_all(d).unwrap(); }
+        for mode in [PermMode::Ask, PermMode::Auto] {
+            std::fs::write(site.join("zh.txt"), "old-link\n").unwrap();
+            let pending = temp.path().join(mode.as_str());
+            let (dir, seen) = (pending.clone(), Arc::new(Mutex::new(std::collections::BTreeSet::new())));
+            let log = seen.clone();
+            let clicker = tokio::spawn(async move { loop {
+                for p in crate::permit::list_pending(&dir) {
+                    log.lock().unwrap().insert(format!("{} {}{}", p.tool, p.cmd, p.arg));
+                    let _ = crate::permit::respond(&dir, &p.id, true);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            } });
+            let file = site.join("zh.txt").to_string_lossy().into_owned();
+            let r = run_turn(
+                "antigravity", RunRegistry::default(), crate::workspace_connection(&work.to_string_lossy()),
+                work.to_string_lossy().into_owned(), "gemini-4-neon".into(), mode, "medium".into(), pending, PathBuf::new(), None,
+                String::new(), true, None,
+                format!("First run this terminal command exactly: grep -rn \"old-link\" {}\nThen, with the file editing tool, replace old-link with new-link in {file}. Finish with DONE_OK.", site.to_string_lossy()),
+                uuid::Uuid::new_v4().to_string(), Channel::new(|_| Ok(())), String::new(), None).await;
+            clicker.abort();
+            let cards = seen.lock().unwrap().clone();
+            println!("{} ok={} error={} cards={cards:?} tools={:?}", mode.as_str(), r.ok, r.error, r.tools.iter().map(|t| &t.label).collect::<Vec<_>>());
+            assert!(r.ok, "{}", r.error);
+            assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "new-link");
+            assert_eq!(cards.is_empty(), mode == PermMode::Auto, "{cards:?}");
+        }
+    }
+
     // Run explicitly with a signed-in Google Antigravity CLI.
     #[tokio::test]
     #[ignore = "makes a live Antigravity request using the local Google account"]

@@ -116,13 +116,17 @@ export async function persistThreadFast(v: boolean) {
 }
 export async function persistThreadPerm(p: string) {
   if (!app.activeConv || p === (app.activeConv.perm_mode || 'full')) return;
+  const was = app.activeConv.perm_mode || 'full', brain = app.activeConv.brain;
   try {
     const u = await invoke<Conversation | null>('set_conversation_perm_mode', { convId: app.activeConv.id, permMode: p });
     // 回写 threadPerm：若这段 RPC 期间轮次刚好收尾，endTurn 可能已把下拉打回旧值，这里以落库值自愈。
     if (u && app.activeConvId === u.id) { app.activeConv = u; thread.threadPerm = u.perm_mode || 'full'; }
     // 放宽到全自动＝实时生效（后端把本轮已弹/将弹的批准卡全部自动放行）；
     // 收紧方向做不到——本轮是带旧档启动的，钩子/参数拦不回来，只能下一轮。
-    if (thread.viewBusy) say(p === 'full' ? '已切全自动：本轮剩余操作不再弹卡' : '权限档位已收紧，从下一轮开始生效（正在跑的这轮拦不回来）');
+    if (thread.viewBusy) say(p === 'full' ? '已切全自动：本轮剩余操作不再弹卡'
+      : p !== 'auto' || was === 'full' ? '权限档位已收紧，从下一轮开始生效（正在跑的这轮拦不回来）'
+      : was === 'ask' && (brain === 'grok' || brain === 'antigravity') ? '已切自动：本轮普通操作不再弹卡，危险操作仍会问你'
+      : '已切自动，从下一轮开始生效');
   } catch (e) { say(String(e), 'err'); }
 }
 

@@ -525,6 +525,13 @@ pub fn respond(pending_dir: &Path, id: &str, allow: bool) -> Result<(), String> 
         .map_err(|e| format!("写应答失败: {e}"))
 }
 
+/// 这一轮是按「询问」档启动的，运行中切到了「自动」：这张卡在「自动」档下本来就不会弹，可以就地放行。
+/// 只认普通命令和改文件（Bash / Write）；危险的、抓网页、SSH 远程命令、取验证码这些照样出卡。
+/// 只用于走 ACP 的 Grok / Antigravity：它们「询问」档的 dangerous 已经把删除、抓取算进去（见 acp::decide）。
+pub fn auto_mode_ok(p: &PendingPermit) -> bool {
+    p.mode == "ask" && !p.dangerous && matches!(p.tool.as_str(), "Bash" | "Write") && !is_dangerous(&p.cmd)
+}
+
 /// 会话运行中被切到「全自动」：把该会话现存的待批请求全部就地放行（钩子在轮询应答文件，
 /// 写 allow 即放行）。返回放行条数；之后陆续到来的请求由 list_pending_permits 的同款检查兜住。
 pub fn auto_allow_for(pending_dir: &Path, conv_id: &str) -> usize {
@@ -604,6 +611,28 @@ mod tests {
         // 空串＝旧会话＝全自动（保持 0.1.10）；未知也回退全自动
         assert_eq!(PermMode::parse(""), PermMode::Full);
         assert_eq!(PermMode::parse("garbage"), PermMode::Full);
+    }
+
+    #[test]
+    fn switching_to_auto_mid_turn_only_releases_ordinary_cards() {
+        let card = |tool: &str, cmd: &str, dangerous: bool, mode: &str| PendingPermit {
+            id: "x".into(), conv: "c".into(), tool: tool.into(), cmd: cmd.into(), desc: String::new(), arg: String::new(),
+            dangerous, mode: mode.into(), ts: 0,
+        };
+        assert!(auto_mode_ok(&card("Bash", r#"grep -rn "register-binance\|OutboundURL" internal/"#, false, "ask")));
+        assert!(auto_mode_ok(&card("Write", "", false, "ask")));
+        for p in [
+            card("Bash", "git push origin main", true, "ask"),
+            card("Bash", "git push origin main", false, "ask"),
+            card("Write", "", true, "ask"), // 删除文件
+            card("WebFetch", "", true, "ask"),
+            card("SSH", "ls", false, "ask"),
+            card("邮箱验证码", "", true, "ask"),
+            card("unknown", "", false, "ask"),
+            card("Bash", "ls", false, "auto"),
+        ] {
+            assert!(!auto_mode_ok(&p), "{} {}", p.tool, p.cmd);
+        }
     }
 
     #[test]
