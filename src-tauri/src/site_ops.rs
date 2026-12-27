@@ -764,6 +764,12 @@ pub struct QueueItem {
     /// 这次上线让哪些页面的标题、描述、H1 或主题变了（路径，见 page_guard）：这些页面 28 天内不再改这些
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub core_pages: Vec<String>,
+    /// 其中标题变了的，原来的标题（路径 → 标题）：下滑了要改回去时用
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub core_was: std::collections::BTreeMap<String, String>,
+    /// 回滚的时间
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rolled_back_at: u64,
     /// `core_pages` 比过了（早先上线的没有，按任务类型推断）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub core_checked: bool,
@@ -820,6 +826,10 @@ pub fn env_blocked(i: &QueueItem) -> bool {
 /// 已经合并进主分支、上线那一步失败的（发布命令不对、上传失败…）：不显示的话改动就悄悄躺在主分支里没上线
 pub fn deploy_stuck(i: &QueueItem) -> bool {
     i.status == "merged" && i.deployed_at == 0 && i.note.starts_with("已合并进主分支，上线没完成")
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 fn is_zero_u32(v: &u32) -> bool {

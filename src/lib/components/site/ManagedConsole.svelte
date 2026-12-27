@@ -32,7 +32,7 @@
   import { ago, full, dayLabel, hhmm } from './fmt';
   import ManagedGroupEditor from './ManagedGroupEditor.svelte';
   import WhyChips from './WhyChips.svelte';
-  import { managed, cadenceLabel, perWeek, ACTIONS, AUTONOMY_LABEL, AUTONOMY_TONE, loadManaged, loadPlans, loadDigests, openDigest, digestNow, saveManaged, newGroup, editGroup, setSitesActive, setSiteActive, setManagedSites, kTok, budgetFull, costText, costTip, TIERS, tierOf, setGroupRule, GOAL_PRESETS } from '$lib/state/managed.svelte.js';
+  import { managed, cadenceLabel, perWeek, ACTIONS, AUTONOMY_LABEL, AUTONOMY_TONE, loadManaged, loadPlans, loadDigests, openDigest, digestNow, saveManaged, newGroup, editGroup, setSitesActive, setSiteActive, setManagedSites, kTok, budgetFull, costText, costTip, TIERS, tierOf, setGroupRule, GOAL_PRESETS, PAGE_DEFAULTS, PAGE_KEYS } from '$lib/state/managed.svelte.js';
   import type { ManagedGroup, DayCount, AiCost, RoutineDay } from '$lib/types';
 
   const o = $derived(managed.overview);
@@ -304,7 +304,9 @@
   const ACT_LABEL = Object.fromEntries(ACTIONS.map((a) => [a.key, a.label]));
   // 托管设置（全局）：只比较这三项
   let digestSetOpen = $state(false);
-  const dirty = $derived(!!d && !!o && (d.digest !== o.config.digest || d.digest_hour !== o.config.digest_hour || (d.parallel_jobs || 0) !== (o.config.parallel_jobs || 0) || (d.ai_parallel || 0) !== (o.config.ai_parallel || 0) || Number(d.ai_per_window ?? 0) !== Number(o.config.ai_per_window ?? 0) || (d.subscription_reserve || 0) !== (o.config.subscription_reserve || 0) || (d.ops_hours ?? '').trim() !== (o.config.ops_hours ?? '')));
+  const dirty = $derived(!!d && !!o && (d.digest !== o.config.digest || d.digest_hour !== o.config.digest_hour || (d.parallel_jobs || 0) !== (o.config.parallel_jobs || 0) || (d.ai_parallel || 0) !== (o.config.ai_parallel || 0) || Number(d.ai_per_window ?? 0) !== Number(o.config.ai_per_window ?? 0) || (d.subscription_reserve || 0) !== (o.config.subscription_reserve || 0) || (d.ops_hours ?? '').trim() !== (o.config.ops_hours ?? '') || PAGE_KEYS.some((k) => Number(d.page_rules[k] ?? 0) !== Number(o.config.page_rules[k]))));
+  let setTab = $state<'run' | 'pages'>('run');
+  const isDefault = $derived(!!d && PAGE_KEYS.every((k) => Number(d.page_rules[k] ?? 0) === Number(PAGE_DEFAULTS[k])));
 
   const KIND: Record<string, { l: string; c: string; i: string }> = {
     shipped: { l: '已上线', c: 'ok', i: 'rocket' }, planned: { l: '计划', c: 'run', i: 'checks' }, proposed: { l: '待你确认', c: 'warn', i: 'bell' }, rolled_back: { l: '已回滚', c: 'err', i: 'undo' },
@@ -328,6 +330,11 @@
         <h3 style:margin-bottom={setOpen ? null : '0'}><button class="set-toggle" onclick={() => (digestSetOpen = !setOpen)} aria-expanded={setOpen}><Icon name="calendar" />托管设置 <span class="sub">日报{o?.config.digest ? `每天 ${o.config.digest_hour} 点后` : '已关闭'} · 同时 {o?.parallel_cap ?? '…'} 个作业 · AI 同时 {o?.ai_parallel ?? 1} 个{o?.config.ai_per_window ? `、每 5 小时最多 ${o.config.ai_per_window} 轮` : ''} · {o?.config.ops_hours ? `运营时段 ${o.config.ops_hours} 点` : '全天错开'}</span>
           <svg class="chev" class:up={setOpen} width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg></button></h3>
         {#if setOpen}
+        <div class="seg set-tabs" role="tablist" aria-label="托管设置分类">
+          <button class:on={setTab === 'run'} role="tab" aria-selected={setTab === 'run'} onclick={() => (setTab = 'run')}>运行</button>
+          <button class:on={setTab === 'pages'} role="tab" aria-selected={setTab === 'pages'} onclick={() => (setTab = 'pages')}>页面保护</button>
+        </div>
+        {#if setTab === 'run'}
         <div class="sets">
           <div class="set">
             <span class="sl">日报</span>
@@ -362,6 +369,43 @@
         </div>
         {#if (o?.ai_limited_until ?? 0) * 1000 > Date.now()}<p class="set-note warn">模型额度用完了，{hhmm(o?.ai_limited_until ?? 0)} 恢复。这之前托管不开新的 AI（有备用模型的方案改用备用），到点自动接着做。</p>{/if}
         <p class="set-note">所有托管方案共用。一轮＝一条 AI 会话（改一条、修一次构建、制定一次计划）。托管要客户端开着（托盘常驻即可），关机期间不运营，开机后补跑。</p>
+        {:else}
+        <div class="sets">
+          <div class="set">
+            <span class="sl">页面保护</span>
+            <div class="sc"><label class="check"><input type="checkbox" bind:checked={d.page_rules.on} /><span>开启</span></label></div>
+            <span class="sn">同一页面的标题别改得太勤，有流量的页面改标题先问你</span>
+          </div>
+          {#if d.page_rules.on}
+          <div class="set">
+            <span class="sl">改标题的间隔</span>
+            <div class="sc"><input class="tin num" type="number" min="0" max="180" aria-label="改标题的间隔天数" placeholder="不限" bind:value={() => d.page_rules.rest_days || null, (v) => (d.page_rules.rest_days = Number(v) || 0)} /><span class="u">天</span></div>
+            <span class="sn">标题、描述、主标题改过或新页面发布后算起 · 效果复盘没出来最多再等 7 天</span>
+          </div>
+          <div class="set">
+            <span class="sl">没曝光的页面</span>
+            <div class="sc"><input class="tin num" type="number" min="0" max="180" aria-label="没曝光的页面改标题的间隔天数" placeholder="不限" bind:value={() => d.page_rules.quiet_days || null, (v) => (d.page_rules.quiet_days = Number(v) || 0)} /><span class="u">天</span></div>
+            <span class="sn">近 28 天没有曝光（含没收录的）用这个间隔</span>
+          </div>
+          <div class="set">
+            <span class="sl">有流量的先确认</span>
+            <div class="sc"><input class="tin num" type="number" min="0" aria-label="近 28 天点击到多少次改标题要确认" placeholder="关闭" bind:value={() => d.page_rules.clicks || null, (v) => (d.page_rules.clicks = Number(v) || 0)} /><span class="u">次点击起</span></div>
+            <span class="sn">近 28 天 Google 和 Bing 合计 · 改标题、描述或大幅重写时等你确认</span>
+          </div>
+          <div class="set">
+            <span class="sl">排名靠前的先确认</span>
+            <div class="sc"><input class="tin num" type="number" min="0" max="20" aria-label="平均排名前几名改标题要确认" placeholder="关闭" bind:value={() => d.page_rules.top || null, (v) => (d.page_rules.top = Number(v) || 0)} /><span class="u">名以内</span></div>
+            <span class="sn">平均排名 · 近 28 天至少 3 次点击的才算</span>
+          </div>
+          <div class="set">
+            <span class="sl">点击率看多少曝光</span>
+            <div class="sc"><input class="tin num" type="number" min="0" aria-label="曝光到多少次才看点击率" placeholder="不限" bind:value={() => d.page_rules.ctr_impressions || null, (v) => (d.page_rules.ctr_impressions = Number(v) || 0)} /><span class="u">次起</span></div>
+            <span class="sn">曝光更少的，不因为点击率低改标题，先补内容和内链</span>
+          </div>
+          {/if}
+        </div>
+        <p class="set-note">所有托管方案共用。改错、更新过时数据、补内容、加内链都不受限制；你手动点的不受间隔限制。{#if isDefault}现在用的是推荐值。{:else}<button class="link-btn" onclick={() => (d.page_rules = { ...PAGE_DEFAULTS })}>恢复推荐值</button>{/if}</p>
+        {/if}
         {/if}
       </div>
       {#if dirty}<div class="savebar"><span>托管设置有未保存的修改</span><span class="grow"></span><button class="btn small ghost" onclick={() => o && (managed.draft = JSON.parse(JSON.stringify(o.config)))}>撤销</button><button class="btn small primary" onclick={saveManaged} disabled={managed.saving}>保存</button></div>{/if}
@@ -801,6 +845,7 @@
   .set .sn { font-size: 12px; line-height: 1.5; color: var(--faint); }
   .tin.num { width: 64px; }
   .tin.hours { width: 84px; }
+  .set-tabs { margin-bottom: 14px; }
   .set-note { margin: 12px 0 0; font-size: 12px; line-height: 1.6; color: var(--faint); }
   .set-note.warn { color: var(--warn); }
   @media (max-width: 760px) {

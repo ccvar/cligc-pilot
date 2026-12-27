@@ -1,9 +1,10 @@
-//! 别把同一个页面的标题和主题改得太勤，也别随手动排名靠前的页面。
+//! 别把同一个页面的标题和主题改得太勤，也别随手动正在带来流量的页面。
 //!
 //! 原来的冷却（site_ops::should_enqueue）只认「同一件事」：周计划刚改完标题，「点击率偏低」过几天又能改一次。
-//! 搜索引擎要几天到几周才反映新标题，没等看出效果又改，分不清哪次有用。这里按页面算：
-//! - 休整（`Rest`）：标题、描述、H1 或主题改过并上线后 28 天内不再改，任务自动往后排；
-//! - 排名靠前（`Top`）：近 28 天平均排名前 3、有稳定点击的页面，要改这些得你确认。
+//! 搜索引擎要几天到几周才反映新标题，没等看出效果又改，分不清哪次有用。这里按页面算（数字都在托管设置里，见 `Rules`）：
+//! - 休整：标题、描述、H1 改过，或新页面刚发布，一段时间内不再改，任务自动往后排。有曝光的等满间隔、效果复盘出来再放开；
+//!   没曝光的（含没收录的）没有数据可等，间隔短一些。改回原来的标题不拦；
+//! - 有流量或排名靠前：要改标题、大幅重写得你确认。看点击不只看排名：流量大多来自第 4–10 名，平均排名又常被长尾词拉低。
 //! 修错、更新过时数据、补内容、加内链都不受限制。
 //!
 //! 改没改到按结果看：比构建出来的页面，不信任务标签；没有静态产物的站拿线上页面对照代码差异。
@@ -11,22 +12,119 @@
 use crate::site_data::{cache_dir, read_json, Row};
 use crate::site_ops::{Opportunity, QueueItem};
 use crate::site_verify as sv;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub const REST: u64 = 28 * 86_400;
-/// 「有稳定点击」：近 28 天 Google 或 Bing 上至少这么多次。只有一两次点击的平均排名不可靠
+const DAY: u64 = 86_400;
+/// 效果复盘在上线后第 31 天起做（site_runner::review）：间隔满了复盘还没出来，最多再等这么久
+const REVIEW_WAIT: u64 = 7 * DAY;
+/// 按排名保护的也要有这么多点击：只有一两次点击的平均排名不可靠
 const TOP_CLICKS: f64 = 3.0;
-const TOP_POSITION: f64 = 3.0;
+
+/// 托管设置 → 页面保护。所有方案共用
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Rules {
+    pub on: bool,
+    /// 标题、描述、H1 改过或新页面发布后，隔几天才能再改（0＝不限）
+    pub rest_days: u32,
+    /// 近 28 天没有曝光的页面用这个间隔（0＝不限）
+    pub quiet_days: u32,
+    /// 近 28 天搜索点击到这么多次的页面，改标题要确认（0＝不看点击）
+    pub clicks: u32,
+    /// 平均排名在前几名的页面，改标题要确认（0＝不看排名）
+    pub top: u32,
+    /// 近 28 天曝光不到这么多次的，不因为点击率低改标题（0＝不限）
+    pub ctr_impressions: u32,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules { on: true, rest_days: 28, quiet_days: 14, clicks: 10, top: 3, ctr_impressions: 30 }
+    }
+}
+
+impl Rules {
+    pub fn check(&self) -> Result<(), String> {
+        if self.rest_days > 180 || self.quiet_days > 180 {
+            return Err("改标题的间隔应在 0–180 天之间".into());
+        }
+        if self.top > 20 {
+            return Err("排名应在 0–20 之间".into());
+        }
+        Ok(())
+    }
+}
+
+/// 一个页面近 28 天在 Google 和 Bing 上合计的表现；`best`：点击够的那个搜索引擎上的平均排名
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Traffic {
+    pub clicks: f64,
+    pub impressions: f64,
+    best: Option<(f64, &'static str)>,
+}
+
+/// 站点各页面的搜索数据。`known`：拉到过数据；没接数据源的站不能把「没数据」当成「没曝光」
+#[derive(Default, Debug)]
+pub struct Search {
+    known: bool,
+    pages: BTreeMap<String, Traffic>,
+}
+
+impl Search {
+    pub fn load(site_dir: &Path, domain: &str) -> Search {
+        let bare = |h: &str| h.trim().trim_start_matches("www.").to_ascii_lowercase();
+        let meta = crate::site_data::load_meta(site_dir);
+        let mut out = Search { known: meta.gsc.fetched_at > 0 || meta.bing.fetched_at > 0, ..Default::default() };
+        for (file, engine) in [("gsc_pages.json", "Google"), ("bing_pages.json", "Bing")] {
+            // 同一页的 http / www / 带不带斜杠是分开记的，先合起来，排名按曝光加权
+            let mut m: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
+            for r in read_json::<Vec<Row>>(&cache_dir(site_dir), file) {
+                let host = r.key.split("://").nth(1).and_then(|x| x.split('/').next()).unwrap_or("");
+                if r.key.contains(['#', '?']) || bare(host) != bare(domain) {
+                    continue;
+                }
+                let e = m.entry(key(&r.key)).or_default();
+                *e = (e.0 + r.clicks, e.1 + r.impressions, e.2 + r.position * r.impressions);
+            }
+            for (p, (clicks, impressions, weighted)) in m {
+                let t = out.pages.entry(p).or_default();
+                t.clicks += clicks;
+                t.impressions += impressions;
+                let pos = if impressions > 0.0 { weighted / impressions } else { 0.0 };
+                if clicks >= TOP_CLICKS && pos > 0.0 && t.best.is_none_or(|(b, _)| pos < b) {
+                    t.best = Some((pos, engine));
+                }
+            }
+        }
+        out
+    }
+
+    /// 曝光太少，点击率说明不了标题好坏
+    pub fn too_few_for_ctr(&self, page: &str, r: &Rules) -> bool {
+        r.on && self.known && self.pages.get(&key(page)).map_or(0.0, |t| t.impressions) < r.ctr_impressions as f64
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Guard {
-    /// 上次改标题 / 主题上线的时间
-    Rest(u64),
-    /// 平均排名、点击、哪个搜索引擎
-    Top(f64, f64, &'static str),
+pub struct Rest {
+    /// 上次改标题上线（或发布）的时间、什么时候放开
+    pub since: u64,
+    pub until: u64,
+    /// 那次改之前的标题；空＝不知道，或者是新页面
+    pub was: String,
 }
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Guard {
+    pub rest: Option<Rest>,
+    /// 有流量或排名靠前：写明依据；空＝不是
+    pub top: String,
+}
+
+pub type Guards = BTreeMap<String, Guard>;
 
 /// 页面的键：只留路径，`/a/`、`/a`、`/a.html`、完整网址都算同一页
 pub fn key(url: &str) -> String {
@@ -62,50 +160,80 @@ pub fn exempt(i: &QueueItem) -> bool {
     matches!(i.opp.kind.as_str(), "followup" | "deploy_fix")
 }
 
-/// 还在休整的页面 → 上次改标题 / 主题上线的时间。回滚掉的不算
-pub fn resting(q: &[QueueItem], now: u64) -> BTreeMap<String, u64> {
-    let mut out = BTreeMap::new();
-    for i in q.iter().filter(|i| i.status == "deployed" && i.deployed_at > 0 && now < i.deployed_at + REST) {
-        let pages = if i.core_checked { i.core_pages.clone() } else { inferred(i) };
-        for p in pages {
-            let t = out.entry(p).or_insert(0);
-            *t = i.deployed_at.max(*t);
-        }
+/// 这条改动最近一次让标题变的时间：上线；上线超过一天才回滚的，回滚又变了一次，从回滚算。
+/// 上线后很快验收没过回滚的不算，搜索引擎多半还没看到
+fn changed_at(i: &QueueItem) -> Option<u64> {
+    match i.status.as_str() {
+        "deployed" if i.deployed_at > 0 => Some(i.deployed_at),
+        "rolled_back" if i.deployed_at > 0 && i.rolled_back_at >= i.deployed_at + DAY => Some(i.rolled_back_at),
+        _ => None,
     }
-    out
 }
 
-fn top_pages(site_dir: &Path, domain: &str) -> BTreeMap<String, Guard> {
-    let bare = |h: &str| h.trim().trim_start_matches("www.").to_ascii_lowercase();
-    let mut out: BTreeMap<String, Guard> = BTreeMap::new();
-    for (file, engine) in [("bing_pages.json", "Bing"), ("gsc_pages.json", "Google")] {
-        let rows: Vec<Row> = read_json(&cache_dir(site_dir), file);
-        for r in rows {
-            let host = r.key.split("://").nth(1).and_then(|x| x.split('/').next()).unwrap_or("");
-            if r.position <= 0.0 || r.position > TOP_POSITION || r.clicks < TOP_CLICKS || r.key.contains(['#', '?']) || bare(host) != bare(domain) {
+fn resting(q: &[QueueItem], search: &Search, r: &Rules, now: u64) -> BTreeMap<String, Rest> {
+    let mut out: BTreeMap<String, Rest> = BTreeMap::new();
+    for i in q {
+        let Some(since) = changed_at(i) else { continue };
+        let live = i.status == "deployed";
+        let fresh: Vec<String> = i.new_pages.iter().map(|p| key(p)).collect();
+        let titled = if i.core_checked { i.core_pages.clone() } else { inferred(i) };
+        for p in titled.into_iter().chain(fresh.iter().filter(|_| live).cloned()) {
+            let seen = !search.known || search.pages.get(&p).is_some_and(|t| t.impressions > 0.0);
+            let days = if seen { r.rest_days } else { r.quiet_days } as u64;
+            // 有数据可复盘、还没复盘的：等复盘出来，不然分不清是哪次改动的效果
+            let reviewing = seen && live && days >= 28 && i.review.is_empty() && i.before.is_some() && key(&i.opp.page) == p;
+            let until = since + days * DAY + if reviewing { REVIEW_WAIT } else { 0 };
+            if days == 0 || now >= until || out.get(&p).is_some_and(|x| x.since >= since) {
                 continue;
             }
-            out.insert(key(&r.key), Guard::Top(r.position, r.clicks, engine));
+            let was = if live { i.core_was.get(&p).cloned().unwrap_or_default() } else { String::new() };
+            out.insert(p, Rest { since, until, was });
         }
     }
     out
 }
 
-/// 这个站现在受保护的页面。两样都占的按休整算（先等，到期再看排名）
-pub fn guards(site_dir: &Path, domain: &str, q: &[QueueItem], now: u64) -> BTreeMap<String, Guard> {
-    let mut out = top_pages(site_dir, domain);
-    out.extend(resting(q, now).into_iter().map(|(p, t)| (p, Guard::Rest(t))));
+fn top_reason(t: &Traffic, r: &Rules) -> String {
+    let ranked = t.best.filter(|(pos, _)| r.top > 0 && *pos <= r.top as f64);
+    if let Some((pos, e)) = ranked {
+        return format!("{e} 平均排名第 {pos:.1}，近 28 天 {:.0} 次点击", t.clicks);
+    }
+    if r.clicks > 0 && t.clicks >= r.clicks as f64 { format!("近 28 天 {:.0} 次搜索点击", t.clicks) } else { String::new() }
+}
+
+/// 这个站现在受保护的页面
+pub fn guards(search: &Search, q: &[QueueItem], r: &Rules, now: u64) -> Guards {
+    let mut out = Guards::new();
+    if !r.on {
+        return out;
+    }
+    for (p, t) in &search.pages {
+        let top = top_reason(t, r);
+        if !top.is_empty() {
+            out.entry(p.clone()).or_default().top = top;
+        }
+    }
+    for (p, rest) in resting(q, search, r, now) {
+        out.entry(p).or_default().rest = Some(rest);
+    }
     out
+}
+
+pub fn load(data_dir: &Path, site_dir: &Path, domain: &str, q: &[QueueItem], now: u64) -> Guards {
+    guards(&Search::load(site_dir, domain), q, &crate::managed::load(data_dir).page_rules, now)
 }
 
 /// 只改标题 / 描述、而且要改的页面都还在休整：等到什么时候再做。带着别的活的照做，标题那部分不动
-pub fn wait_until(i: &QueueItem, rest: &BTreeMap<String, u64>) -> Option<u64> {
+pub fn wait_until(i: &QueueItem, g: &Guards) -> Option<u64> {
+    wait(i, g).map(|(_, until)| until)
+}
+
+fn wait(i: &QueueItem, g: &Guards) -> Option<(u64, u64)> {
     if i.status != "open" || !opps(i).all(retitles) {
         return None;
     }
-    let pages = intended(i);
-    let until: Option<Vec<u64>> = pages.iter().map(|p| rest.get(p).map(|t| t + REST)).collect();
-    until?.into_iter().max()
+    let rest: Option<Vec<(u64, u64)>> = intended(i).iter().map(|p| g.get(p)?.rest.as_ref().map(|r| (r.since, r.until))).collect();
+    rest?.into_iter().max_by_key(|(_, until)| *until)
 }
 
 fn day(t: u64) -> String {
@@ -114,23 +242,34 @@ fn day(t: u64) -> String {
 }
 
 /// 卡片上的说明；空＝不用等
-pub fn wait_note(i: &QueueItem, rest: &BTreeMap<String, u64>) -> String {
-    wait_until(i, rest).map(|t| format!("这一页 {} 刚改过标题或主题，等到 {} 再做，到时先看还需不需要改", day(t - REST), day(t))).unwrap_or_default()
+pub fn wait_note(i: &QueueItem, g: &Guards) -> String {
+    wait(i, g).map(|(since, until)| format!("这一页 {} 刚发布或改过标题，等到 {} 再做，到时先看还需不需要改", day(since), day(until))).unwrap_or_default()
 }
 
 fn describe(g: &Guard) -> String {
-    match g {
-        Guard::Rest(t) => format!("标题或主题 {} 刚改过，{} 之前不再改", day(*t), day(t + REST)),
-        Guard::Top(p, c, e) => format!("{e} 平均排名第 {p:.1}，近 28 天 {c:.0} 次点击"),
+    let mut v = Vec::new();
+    if let Some(r) = &g.rest {
+        v.push(format!("{} 刚发布或改过标题，{} 前先不改", day(r.since), day(r.until)));
     }
+    if !g.top.is_empty() {
+        v.push(g.top.clone());
+    }
+    v.join("；")
 }
 
 const LIST_MAX: usize = 30;
 
-fn list(g: &BTreeMap<String, Guard>, first: &HashSet<String>) -> String {
+fn list(g: &Guards, first: &HashSet<String>) -> String {
     let (mut a, b): (Vec<_>, Vec<_>) = g.iter().partition(|(p, _)| first.contains(*p));
     a.extend(b);
-    let mut s: String = a.iter().take(LIST_MAX).map(|(p, g)| format!("- {p}：{}\n", describe(g))).collect();
+    let mut s: String = a
+        .iter()
+        .take(LIST_MAX)
+        .map(|(p, x)| {
+            let was = x.rest.as_ref().filter(|r| first.contains(*p) && !r.was.is_empty()).map(|r| format!("；上次改之前的标题是「{}」，确认是那次改标题造成下滑时可以改回它", r.was)).unwrap_or_default();
+            format!("- {p}：{}{was}\n", describe(x))
+        })
+        .collect();
     if a.len() > LIST_MAX {
         s.push_str(&format!("（另有 {} 页，略）\n", a.len() - LIST_MAX));
     }
@@ -138,28 +277,48 @@ fn list(g: &BTreeMap<String, Guard>, first: &HashSet<String>) -> String {
 }
 
 /// 做计划时给 AI 看的
-pub fn plan_brief(g: &BTreeMap<String, Guard>) -> String {
-    if g.is_empty() {
+pub fn plan_brief(g: &Guards, search: &Search, q: &[QueueItem], r: &Rules) -> String {
+    if !r.on {
         return String::new();
     }
-    format!("【标题和主题先别动的页面】不要给下面这些页面安排改标题、改描述、换主题或整篇重写；更新过时数据、改错、补缺的内容、加站内链接可以安排：\n{}\n", list(g, &HashSet::new()))
+    let mut s = String::new();
+    if !g.is_empty() {
+        s.push_str(&format!("【标题和主题先别动的页面】不要给下面这些页面安排改标题、改描述、换主题或整篇重写；更新过时数据、改错、补缺的内容、加站内链接可以安排：\n{}\n", list(g, &HashSet::new())));
+    }
+    if r.ctr_impressions > 0 {
+        s.push_str(&format!("【曝光少的页面】近 28 天曝光不到 {} 次的页面，点击率说明不了问题，不要因为点击率低去改标题；没有曝光的页面先补内容、加站内链接。\n\n", r.ctr_impressions));
+    }
+    // 查过还没收录的新页面（后来在 Google 有曝光的说明已经收了）
+    let missing: Vec<String> = q
+        .iter()
+        .filter(|i| i.status == "deployed" && i.index_state == "not_indexed" && !i.index_note.is_empty())
+        .filter(|i| !i.new_pages.iter().any(|p| search.pages.get(&key(p)).is_some_and(|t| t.impressions > 0.0)))
+        .take(10)
+        .map(|i| format!("- {}", i.index_note))
+        .collect();
+    if !missing.is_empty() {
+        s.push_str(&format!(
+            "【Google 还没收录的页面】改标题一般解决不了收录，按卡住的原因安排：「已发现」多半是站内链接少，从已收录的相关页面加链接；「已抓取」多半是内容薄或和已有页面重复，加厚内容或合并：\n{}\n\n",
+            missing.join("\n")
+        ));
+    }
+    s
 }
 
 /// 动手改之前给 AI 看的
-pub fn work_brief(i: &QueueItem, g: &BTreeMap<String, Guard>) -> String {
+pub fn work_brief(i: &QueueItem, g: &Guards) -> String {
     if g.is_empty() || exempt(i) {
         return String::new();
     }
     let want = intended(i);
-    let free = |p: &String, x: &Guard| want.contains(p) && (i.by_you || matches!(x, Guard::Top(..)));
-    let (go, keep): (BTreeMap<_, _>, BTreeMap<_, _>) = g.clone().into_iter().partition(|(p, x)| free(p, x));
+    let (go, keep): (Guards, Guards) = g.clone().into_iter().partition(|(p, x)| want.contains(p) && (i.by_you || x.rest.is_none()));
+    let mine: HashSet<String> = opps(i).flat_map(pages_of).collect();
     let mut s = String::new();
     if !keep.is_empty() {
-        let mine: HashSet<String> = opps(i).flat_map(pages_of).collect();
-        s.push_str(&format!("【标题和主题先别动的页面】下面这些页面不要改标题、描述和 H1，不要换主题，排名靠前的也不要整篇重写；改错、更新过时数据、补缺的内容、加站内链接可以。和这条任务的其它要求冲突时以这里为准，在说明里写一句：\n{}\n", list(&keep, &mine)));
+        s.push_str(&format!("【标题和主题先别动的页面】下面这些页面不要改标题、描述和 H1，不要换主题，写着点击次数的也不要整篇重写；改错、更新过时数据、补缺的内容、加站内链接可以。和这条任务的其它要求冲突时以这里为准，在说明里写一句：\n{}\n", list(&keep, &mine)));
     }
     if !go.is_empty() {
-        s.push_str(&format!("【改标题要小心的页面】下面这些页面这次可以改标题，但保留正在带来排名的词，只改必要的地方，不换主题：\n{}\n", list(&go, &HashSet::new())));
+        s.push_str(&format!("【改标题要小心的页面】下面这些页面这次可以改标题，但保留正在带来排名的词，只改必要的地方，不换主题：\n{}\n", list(&go, &mine)));
     }
     s
 }
@@ -173,6 +332,8 @@ pub struct Change {
     pub page: String,
     /// 改了什么（标题「旧」→「新」）
     pub what: String,
+    /// 标题变了的，原来的标题
+    pub was: String,
 }
 
 const BODY: &str = "正文换掉了约";
@@ -288,6 +449,16 @@ pub fn core_change(old: &str, new: Option<&str>, e: &Edits, body: bool) -> Strin
     out.join("，")
 }
 
+/// 这次把标题改掉了的，原来的标题；没动标题是空的
+fn old_title(old: &str, new: Option<&str>, e: &Edits) -> String {
+    let was = sv::html_title(old);
+    let gone = match new.map(sv::html_title) {
+        Some(now) => words(&was) != words(&now),
+        None => gone_from_source(&was, e),
+    };
+    if gone { was } else { String::new() }
+}
+
 const SCAN_LIMIT: Duration = Duration::from_secs(40);
 
 /// 比两份构建里的每个页面（改模板会一次改到很多页）。`focus`：这些页面连正文一起比
@@ -307,7 +478,7 @@ pub fn compare_builds(prev: &Path, out: &Path, files: &[String], focus: &HashSet
         }
         let what = core_change(&a, Some(&b), e, focus.contains(&page));
         if !what.is_empty() {
-            v.push(Change { page, what });
+            v.push(Change { page, what, was: old_title(&a, Some(&b), e) });
         }
     }
     v
@@ -322,7 +493,7 @@ pub async fn compare_live(domain: &str, pages: &[String], e: &Edits) -> Vec<Chan
         let Some(html) = get.await else { continue };
         let what = core_change(&html, None, e, true);
         if !what.is_empty() {
-            v.push(Change { page: page.clone(), what });
+            v.push(Change { page: page.clone(), what, was: old_title(&html, None, e) });
         }
     }
     v
@@ -337,7 +508,7 @@ pub struct Hits {
     pub ask: Vec<String>,
 }
 
-pub fn hits(i: &QueueItem, changes: &[Change], g: &BTreeMap<String, Guard>) -> Hits {
+pub fn hits(i: &QueueItem, changes: &[Change], g: &Guards, e: &Edits) -> Hits {
     let mut h = Hits::default();
     if exempt(i) {
         return h;
@@ -345,14 +516,19 @@ pub fn hits(i: &QueueItem, changes: &[Change], g: &BTreeMap<String, Guard>) -> H
     let want = intended(i);
     for c in changes {
         let Some(x) = g.get(&c.page) else { continue };
-        if matches!(x, Guard::Rest(_)) && !c.titled() {
-            continue;
-        }
         let line = format!("{}：{}（{}）", c.page, c.what, describe(x));
-        match x {
-            Guard::Rest(_) if i.by_you && want.contains(&c.page) => {}
-            Guard::Top(..) if want.contains(&c.page) => h.ask.push(line),
-            _ => h.undo.push(line),
+        let wanted = want.contains(&c.page);
+        // 刚改过的又要改：你自己点的、改回原来标题的不拦
+        let back = |r: &Rest| {
+            let was = main_part(&r.was);
+            was.chars().count() >= 4 && !c.was.is_empty() && e.added.contains(&was)
+        };
+        let resting = c.titled() && x.rest.as_ref().is_some_and(|r| !back(r) && !(i.by_you && wanted));
+        let restored = x.rest.as_ref().is_some_and(back);
+        if resting || (!x.top.is_empty() && !wanted && !restored) {
+            h.undo.push(line);
+        } else if !x.top.is_empty() {
+            h.ask.push(line);
         }
     }
     h
@@ -377,18 +553,22 @@ mod tests {
         QueueItem { opp: Opportunity { kind: kind.into(), change: change.into(), page: page.into(), ..Default::default() }, status: status.into(), deployed_at: at, ..Default::default() }
     }
 
+    /// 有曝光的页面
+    fn seen(pages: &[&str]) -> Search {
+        Search { known: true, pages: pages.iter().map(|p| (p.to_string(), Traffic { impressions: 40.0, ..Default::default() })).collect() }
+    }
+
     #[test]
     fn a_page_rests_whoever_changed_its_title() {
         let now = 100 * D;
-        let rest = |q: &[QueueItem]| resting(q, now);
+        let rest = |q: &[QueueItem]| guards(&seen(&["/x", "/y"]), q, &Rules::default(), now);
         let done = item("plan", "meta", "https://a.com/x/", "deployed", now - 6 * D);
         // 周计划改过，「点击率偏低」要等；网址写法不同也认得
         let next = item("low_ctr", "meta", "https://www.a.com/x", "open", 0);
         assert_eq!(wait_until(&next, &rest(&[done.clone()])), Some(now + 22 * D));
         assert!(wait_note(&next, &rest(&[done.clone()])).contains("再做"));
-        // 满 28 天、回滚掉的、别的页面、补内容、只改年份：不等
+        // 满 28 天、别的页面、补内容、只改年份：不等
         assert_eq!(wait_until(&next, &rest(&[item("plan", "meta", "https://a.com/x/", "deployed", now - 28 * D)])), None);
-        assert_eq!(wait_until(&next, &rest(&[item("plan", "meta", "https://a.com/x/", "rolled_back", now - D)])), None);
         assert_eq!(wait_until(&item("low_ctr", "meta", "https://a.com/y", "open", 0), &rest(&[done.clone()])), None);
         assert_eq!(wait_until(&item("plan", "content", "https://a.com/x", "open", 0), &rest(&[done.clone()])), None);
         assert_eq!(wait_until(&item("stale_year", "meta", "https://a.com/x", "open", 0), &rest(&[done.clone()])), None);
@@ -397,7 +577,7 @@ mod tests {
         // 还带着补内容的活：照做
         let mut both = next.clone();
         both.also = vec![item("striking", "content", "https://a.com/x", "", 0).opp];
-        assert_eq!(wait_until(&both, &rest(&[done])), None);
+        assert_eq!(wait_until(&both, &rest(&[done.clone()])), None);
         // 有记录的按实际改到的算：补内容的任务顺手改了标题也算，标着改标题其实没改的不算
         let mut c = item("plan", "content", "https://a.com/x", "deployed", now - D);
         (c.core_checked, c.core_pages) = (true, vec!["/x".into()]);
@@ -405,6 +585,42 @@ mod tests {
         let mut m = item("plan", "meta", "https://a.com/x", "deployed", now - D);
         m.core_checked = true;
         assert_eq!(wait_until(&next, &rest(&[m])), None);
+        // 关掉、间隔填 0：不等
+        for r in [Rules { on: false, ..Default::default() }, Rules { rest_days: 0, ..Default::default() }] {
+            assert_eq!(wait_until(&next, &guards(&seen(&["/x"]), &[done.clone()], &r, now)), None);
+        }
+    }
+
+    #[test]
+    fn how_long_a_page_rests_depends_on_what_there_is_to_wait_for() {
+        let now = 100 * D;
+        let next = item("low_ctr", "meta", "https://a.com/x", "open", 0);
+        let wait = |s: &Search, i: QueueItem| wait_until(&next, &guards(s, &[i], &Rules::default(), now));
+        let done = |ago: u64| item("plan", "meta", "https://a.com/x", "deployed", now - ago * D);
+        // 没曝光：14 天就放开；没接数据源的不能当没曝光
+        assert_eq!(wait(&seen(&[]), done(10)), Some(now + 4 * D));
+        assert_eq!(wait(&seen(&[]), done(14)), None);
+        assert_eq!(wait(&Search::default(), done(14)), Some(now + 14 * D));
+        // 复盘没出来：满 28 天再等，最晚 35 天；复盘完就放开
+        let mut r = done(29);
+        r.before = Some(Row::default());
+        assert_eq!(wait(&seen(&["/x"]), r.clone()), Some(now + 6 * D));
+        r.review = "neutral".into();
+        assert_eq!(wait(&seen(&["/x"]), r.clone()), None);
+        r.review.clear();
+        r.deployed_at = now - 35 * D;
+        assert_eq!(wait(&seen(&["/x"]), r), None);
+        // 刚发布的新页面从发布那天算
+        let mut n = item("plan", "new_content", "", "deployed", now - 5 * D);
+        n.new_pages = vec!["https://a.com/x/".into()];
+        assert_eq!(wait(&seen(&["/x"]), n.clone()), Some(now + 23 * D));
+        assert_eq!(wait(&seen(&[]), n), Some(now + 9 * D));
+        // 回滚又改了一次标题：从回滚那天重新算；上线当天就回滚的不算
+        let mut b = item("plan", "meta", "https://a.com/x", "rolled_back", now - 40 * D);
+        b.rolled_back_at = now - 8 * D;
+        assert_eq!(wait(&seen(&["/x"]), b.clone()), Some(now + 20 * D));
+        b.rolled_back_at = b.deployed_at + 3600;
+        assert_eq!(wait(&seen(&["/x"]), b), None);
     }
 
     fn page(title: &str, desc: &str, h: &str, body: &str) -> String {
@@ -456,40 +672,75 @@ mod tests {
 
     #[test]
     fn guarded_pages_go_back_to_the_ai_or_wait_for_you() {
-        let g: BTreeMap<String, Guard> = [("/x".to_string(), Guard::Rest(5 * D)), ("/top".to_string(), Guard::Top(1.8, 6.0, "Bing"))].into();
-        let c = |p: &str| vec![Change { page: p.into(), what: "标题「a」→「b」".into() }];
+        let rest = |was: &str| Guard { rest: Some(Rest { since: 5 * D, until: 33 * D, was: was.into() }), top: String::new() };
+        let top = "Bing 平均排名第 1.8，近 28 天 6 次点击";
+        let mut g: Guards = [("/x".to_string(), rest("")), ("/top".to_string(), Guard { rest: None, top: top.into() })].into();
+        let c = |p: &str| vec![Change { page: p.into(), what: "标题「a」→「b」".into(), was: "a".into() }];
+        let e = Edits::of("-title: 现在的标题写法\n+title: 原来的标题写法\n");
         let content = item("plan", "content", "https://a.com/x", "working", 0);
-        assert_eq!(hits(&content, &c("/x"), &g).undo.len(), 1);
-        assert_eq!(hits(&content, &c("/top"), &g).undo.len(), 1);
-        assert_eq!(hits(&content, &c("/other"), &g), Hits::default());
-        // 任务就是要改前 3 名页面的标题：等你确认，不改回去
+        assert_eq!(hits(&content, &c("/x"), &g, &e).undo.len(), 1);
+        assert_eq!(hits(&content, &c("/top"), &g, &e).undo.len(), 1);
+        assert_eq!(hits(&content, &c("/other"), &g, &e), Hits::default());
+        // 任务就是要改有流量页面的标题：等你确认，不改回去
         let meta = item("low_ctr", "meta", "https://a.com/top", "working", 0);
-        let h = hits(&meta, &c("/top"), &g);
+        let h = hits(&meta, &c("/top"), &g, &e);
         assert!(h.undo.is_empty() && h.ask[0].contains("Bing 平均排名第 1.8"));
-        // 休整中的页面你自己点了「让 AI 改」：听你的
+        // 休整中的页面你自己点了「让 AI 改」：听你的；这页同时有流量的，还是等你确认
         let mut mine = item("low_ctr", "meta", "https://a.com/x", "working", 0);
-        assert_eq!(hits(&mine, &c("/x"), &g).undo.len(), 1);
+        assert_eq!(hits(&mine, &c("/x"), &g, &e).undo.len(), 1);
         mine.by_you = true;
-        assert_eq!(hits(&mine, &c("/x"), &g), Hits::default());
+        assert_eq!(hits(&mine, &c("/x"), &g, &e), Hits::default());
         assert!(work_brief(&mine, &g).contains("【改标题要小心的页面】"));
-        assert!(work_brief(&content, &g).contains("- /x：标题或主题"));
-        // 只是正文换得多：休整的页面不管，排名靠前的管
-        let b = |p: &str| vec![Change { page: p.into(), what: format!("{BODY} 60%") }];
-        assert_eq!(hits(&content, &b("/x"), &g), Hits::default());
-        assert_eq!(hits(&content, &b("/top"), &g).undo.len(), 1);
+        assert!(work_brief(&content, &g).contains("- /x："));
+        g.get_mut("/x").unwrap().top = top.into();
+        assert_eq!(hits(&mine, &c("/x"), &g, &e).ask.len(), 1);
+        // 改回上次改之前的标题：休整期内也不拦，有流量的等你确认
+        g.insert("/x".into(), rest("原来的标题写法 | 站名"));
+        assert_eq!(hits(&content, &c("/x"), &g, &e), Hits::default());
+        assert!(work_brief(&content, &g).contains("可以改回它"));
+        g.get_mut("/x").unwrap().top = top.into();
+        let h = hits(&content, &c("/x"), &g, &e);
+        assert_eq!((h.undo.len(), h.ask.len()), (0, 1));
+        g.insert("/x".into(), rest(""));
+        // 只是正文换得多：休整的页面不管，有流量的管
+        let b = |p: &str| vec![Change { page: p.into(), what: format!("{BODY} 60%"), was: String::new() }];
+        assert_eq!(hits(&content, &b("/x"), &g, &e), Hits::default());
+        assert_eq!(hits(&content, &b("/top"), &g, &e).undo.len(), 1);
         // 修上线问题的不拦
-        assert_eq!(hits(&item("deploy_fix", "technical", "", "working", 0), &c("/x"), &g), Hits::default());
+        assert_eq!(hits(&item("deploy_fix", "technical", "", "working", 0), &c("/x"), &g, &e), Hits::default());
     }
 
     #[test]
-    fn top_pages_need_steady_clicks() {
+    fn pages_with_traffic_are_protected_at_any_rank() {
         let t = tempfile::tempdir().unwrap();
         let dir = cache_dir(t.path());
         std::fs::create_dir_all(&dir).unwrap();
         let row = |k: &str, clicks: f64, position: f64| Row { key: k.into(), clicks, position, impressions: 50.0, ..Default::default() };
-        std::fs::write(dir.join("gsc_pages.json"), serde_json::to_vec(&vec![row("https://www.a.com/top/", 5.0, 2.4), row("https://a.com/one", 1.0, 1.0), row("https://a.com/low", 9.0, 4.2), row("https://b.a.com/sub", 9.0, 1.0)]).unwrap()).unwrap();
-        std::fs::write(dir.join("bing_pages.json"), serde_json::to_vec(&vec![row("https://a.com/bing", 6.0, 2.9)]).unwrap()).unwrap();
-        assert_eq!(guards(t.path(), "a.com", &[], D).keys().cloned().collect::<Vec<_>>(), ["/bing", "/top"]);
+        let g = vec![row("https://www.a.com/top/", 5.0, 2.4), row("https://a.com/one", 1.0, 1.0), row("https://a.com/tail", 9.0, 38.9), row("https://b.a.com/sub", 90.0, 1.0), row("http://a.com/split", 6.0, 7.0), row("https://a.com/split/", 5.0, 7.0)];
+        std::fs::write(dir.join("gsc_pages.json"), serde_json::to_vec(&g).unwrap()).unwrap();
+        // 单看 Google 不到 10 次，加上 Bing 就到了
+        std::fs::write(dir.join("bing_pages.json"), serde_json::to_vec(&vec![row("https://a.com/tail", 4.0, 6.0), row("https://a.com/few", 9.0, 6.0)]).unwrap()).unwrap();
+        let s = Search::load(t.path(), "a.com");
+        let keys = |r: &Rules| guards(&s, &[], r, D).keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(&Rules::default()), ["/split", "/tail", "/top"]);
+        assert_eq!(keys(&Rules { clicks: 0, ..Default::default() }), ["/top"]);
+        assert_eq!(keys(&Rules { top: 0, ..Default::default() }), ["/split", "/tail"]);
+        // 曝光太少的不看点击率；没拉到过数据的不判断
+        let known = Search { known: true, pages: s.pages };
+        assert!(known.too_few_for_ctr("https://a.com/new", &Rules::default()) && !known.too_few_for_ctr("https://a.com/few", &Rules::default()));
+        assert!(!Search::default().too_few_for_ctr("https://a.com/new", &Rules::default()));
+    }
+
+    #[test]
+    fn the_plan_hears_about_quiet_and_unindexed_pages() {
+        let mut i = item("plan", "new_content", "", "deployed", D);
+        (i.new_pages, i.index_state, i.index_note) = (vec!["https://a.com/n/".into()], "not_indexed".into(), "/n/：已发现 - 尚未编入索引".into());
+        let q = [i];
+        let r = Rules::default();
+        let b = plan_brief(&Guards::new(), &seen(&[]), &q, &r);
+        assert!(b.contains("不到 30 次") && b.contains("- /n/：已发现"), "{b}");
+        assert!(!plan_brief(&Guards::new(), &seen(&["/n"]), &q, &r).contains("/n/"), "后来有曝光了，就是收录了");
+        assert_eq!(plan_brief(&Guards::new(), &seen(&[]), &q, &Rules { on: false, ..r }), "");
     }
 
     /// 真实改动倒着重放（现在的线上页面当「改动前」，差异加减对调）：CASES 是 [{html, diff}] 的 json，逐条打印结果
@@ -531,28 +782,34 @@ mod tests {
     fn live_overview() {
         let root = std::path::PathBuf::from(std::env::var("SITES").unwrap());
         let now = crate::now_secs();
-        let (mut r, mut t, mut w) = (0, 0, 0);
-        for d in std::fs::read_dir(root).unwrap().flatten().map(|e| e.path()) {
-            let raw = std::fs::read(d.join("queue.json")).unwrap_or_default();
-            let q: Vec<QueueItem> = serde_json::from_slice(&raw).unwrap_or_default();
-            let rows: Vec<Row> = [read_json::<Vec<Row>>(&cache_dir(&d), "gsc_pages.json"), read_json(&cache_dir(&d), "bing_pages.json")].concat();
-            let hosts: HashSet<String> = rows.iter().filter_map(|x| x.key.split("://").nth(1)?.split('/').next().map(|h| h.trim_start_matches("www.").to_string())).collect();
-            let rest = resting(&q, now);
-            r += rest.len();
-            for h in hosts {
-                for (p, g) in top_pages(&d, &h) {
-                    t += 1;
-                    println!("前 3 名 {h}{p}：{}", describe(&g));
+        let sites: serde_json::Value = serde_json::from_slice(&std::fs::read(root.parent().unwrap().join("sites.json")).unwrap()).unwrap();
+        let sites = sites.as_array().cloned().or_else(|| sites["sites"].as_array().cloned()).unwrap();
+        let (mut rest, mut quiet, mut top, mut clicks, mut all, mut wait) = (0, 0, 0, 0.0, 0.0, 0);
+        for s in &sites {
+            let (d, domain) = (root.join(s["id"].as_str().unwrap()), s["domain"].as_str().unwrap_or(""));
+            let q: Vec<QueueItem> = serde_json::from_slice(&std::fs::read(d.join("queue.json")).unwrap_or_default()).unwrap_or_default();
+            let search = Search::load(&d, domain);
+            let g = guards(&search, &q, &Rules::default(), now);
+            all += search.pages.values().map(|t| t.clicks).sum::<f64>();
+            for (p, x) in &g {
+                if x.rest.is_some() {
+                    rest += 1;
+                    quiet += search.pages.get(p).is_none_or(|t| t.impressions == 0.0) as usize;
+                }
+                if !x.top.is_empty() {
+                    top += 1;
+                    clicks += search.pages[p].clicks;
+                    println!("LIVE 有流量 {domain}{p}：{}", x.top);
                 }
             }
             for i in &q {
-                let n = wait_note(i, &rest);
+                let n = wait_note(i, &g);
                 if !n.is_empty() {
-                    w += 1;
-                    println!("延后 {}：{n}", i.opp.title);
+                    wait += 1;
+                    println!("LIVE 延后 {domain} {}：{n}", i.opp.title);
                 }
             }
         }
-        println!("休整 {r} 页，前 3 名 {t} 页，延后 {w} 条");
+        println!("LIVE 休整 {rest} 页（没曝光 {quiet}），有流量 {top} 页占点击 {clicks}/{all}，延后 {wait} 条");
     }
 }

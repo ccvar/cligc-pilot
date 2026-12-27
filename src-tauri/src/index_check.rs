@@ -1,5 +1,6 @@
 //! 新页面收录确认：AI 写的新页面上线后，Google 不一定会收。上线 3 天起，每隔 2 天用 Search Console 的
-//! URL 检查（URL Inspection API，每个资源每天约 2000 次免费额度）查一次有没有编入索引，查到 21 天为止。
+//! URL 检查（URL Inspection API，每个资源每天约 2000 次免费额度）查一次有没有编入索引；满 21 天还没编入的改成每 14 天查一次，
+//! 查到 90 天（计划 AI 会看没编入的页面，状态不能一直停在第 21 天）。
 //! 上线满 14 天还没编入，就在这条改动上记一笔「要你核对」（进「需要你 → 上线后待核对」），写明卡在哪一步。
 //! 站里查过的新页面一篇都没编入（新站、Google 来得少）：不再一篇篇提醒，只挂一张「全站都没编入」的，之后同站的新页面不再提醒，
 //! 等有页面被收录了再按篇提醒。每条只提醒一次（点了「没问题」不会再挂回来）；后来编入了，提醒自动消掉。
@@ -10,6 +11,8 @@ const DAY: u64 = 86_400;
 const START: u64 = 3 * DAY;
 const EVERY: u64 = 2 * DAY;
 const UNTIL: u64 = 21 * DAY;
+const LATE_EVERY: u64 = 14 * DAY;
+const LATE_UNTIL: u64 = 90 * DAY;
 const WARN_AFTER: u64 = 14 * DAY;
 
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -17,7 +20,7 @@ static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// 这一条现在该不该查
 fn due(i: &crate::site_ops::QueueItem, now: u64) -> bool {
     let age = now.saturating_sub(i.deployed_at);
-    i.status == "deployed" && !i.new_pages.is_empty() && i.index_state != "indexed" && (START..=UNTIL).contains(&age) && now.saturating_sub(i.index_checked) >= EVERY
+    i.status == "deployed" && !i.new_pages.is_empty() && i.index_state != "indexed" && (START..=LATE_UNTIL).contains(&age) && now.saturating_sub(i.index_checked) >= if age <= UNTIL { EVERY } else { LATE_EVERY }
 }
 
 /// 查一个站点到期的新页面。没接 Search Console 的站点跳过。
@@ -207,7 +210,8 @@ mod tests {
         assert!(!due(&mk(5 * DAY, DAY, "not_indexed"), now), "1 天前刚查过");
         assert!(due(&mk(5 * DAY, 2 * DAY, "not_indexed"), now));
         assert!(!due(&mk(5 * DAY, 0, "indexed"), now), "已经编入了");
-        assert!(!due(&mk(22 * DAY, 0, ""), now), "过了 21 天不再查");
+        assert!(!due(&mk(30 * DAY, 13 * DAY, "not_indexed"), now) && due(&mk(30 * DAY, 14 * DAY, "not_indexed"), now), "过了 21 天每 14 天查一次");
+        assert!(!due(&mk(91 * DAY, 0, ""), now), "过了 90 天不再查");
     }
 
     fn item(id: &str, age_days: u64, state: &str, now: u64) -> crate::site_ops::QueueItem {

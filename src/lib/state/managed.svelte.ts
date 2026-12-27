@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import type { ManagedConfig, ManagedOverview, ManagedActivity, SitePlan, ManagedGroup, DigestData, DayCount, ShipItem, ExternalItem, AiCost, RoutineDay } from '$lib/types';
+import type { ManagedConfig, ManagedOverview, ManagedActivity, SitePlan, ManagedGroup, DigestData, DayCount, ShipItem, ExternalItem, AiCost, RoutineDay, PageRules } from '$lib/types';
 import { app, say, confirmDialog } from './app.svelte.js';
 import { refreshSites } from './sites.svelte.js';
 import { loadFleet, loadPending } from './fleet.svelte.js';
@@ -332,12 +332,19 @@ export async function digestNow() {
   try { const r = await invoke<string>('digest_now'); say(`已生成日报：${r}`); await loadDigests(); if (managed.digests[0]) void openDigest(managed.digests[0]); }
   catch (e) { say(String(e), 'err'); }
 }
+/** 页面保护的推荐值（和后端 page_guard::Rules 的默认值一致） */
+export const PAGE_DEFAULTS: PageRules = { on: true, rest_days: 28, quiet_days: 14, clicks: 10, top: 3, ctr_impressions: 30 };
+export const PAGE_KEYS = Object.keys(PAGE_DEFAULTS) as (keyof PageRules)[];
+const whole = (v: unknown) => Math.max(0, Math.round(Number(v) || 0));
+function pageRules(r: PageRules): PageRules {
+  return { on: r.on, rest_days: whole(r.rest_days), quiet_days: whole(r.quiet_days), clicks: whole(r.clicks), top: whole(r.top), ctr_impressions: whole(r.ctr_impressions) };
+}
 export async function saveManaged() {
   if (!managed.draft) return;
   managed.saving = true;
   try {
     // 「同时运行的作业数」清空就是 0（自动算）；数字框清空时绑定的值是 null
-    const c = await invoke<ManagedConfig>('save_managed_config', { config: { ...managed.draft, parallel_jobs: Number(managed.draft.parallel_jobs) || 0, ai_parallel: Number(managed.draft.ai_parallel) || 0, ai_per_window: Number(managed.draft.ai_per_window) || 0, ops_hours: String(managed.draft.ops_hours ?? '').trim() } });
+    const c = await invoke<ManagedConfig>('save_managed_config', { config: { ...managed.draft, parallel_jobs: Number(managed.draft.parallel_jobs) || 0, ai_parallel: Number(managed.draft.ai_parallel) || 0, ai_per_window: Number(managed.draft.ai_per_window) || 0, ops_hours: String(managed.draft.ops_hours ?? '').trim(), page_rules: pageRules(managed.draft.page_rules) } });
     managed.draft = JSON.parse(JSON.stringify(c));
     if (managed.overview) managed.overview = { ...managed.overview, config: c, parallel_cap: c.parallel_jobs || managed.overview.parallel_auto, ai_parallel: Math.max(1, c.ai_parallel || 1) };
     say('托管设置已保存');

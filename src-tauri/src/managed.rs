@@ -55,6 +55,9 @@ pub struct ManagedConfig {
     /// 运营时段「起-止」（本地整点，如 "0-8"、"22-6"）：每个站点的体检、扫描、计划固定在这段里的某个时刻，各站错开。空＝全天
     #[serde(default)]
     pub ops_hours: String,
+    /// 页面保护：标题隔多久才能再改、哪些页面改标题要确认（见 page_guard）
+    #[serde(default)]
+    pub page_rules: crate::page_guard::Rules,
     /// 托管方案。上面的 brain / model / new_content / daily_changes / tokens_per_week 是老版本的全局规则，
     /// 只用于迁移和新建方案时的默认值。
     #[serde(default)]

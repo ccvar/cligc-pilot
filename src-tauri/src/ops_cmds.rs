@@ -12,9 +12,9 @@ fn ctx(app: &tauri::AppHandle) -> Ctx {
 
 #[tauri::command]
 pub fn site_queue(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<QueueItem>, String> {
-    state.sites.get(&id)?;
+    let site = state.sites.get(&id)?;
     let mut q = site_ops::load_queue(&state.sites.data_dir(&id));
-    let rest = crate::page_guard::resting(&q, crate::now_secs());
+    let rest = crate::page_guard::load(&state.data_dir, &state.sites.data_dir(&id), &site.domain, &q, crate::now_secs());
     for i in q.iter_mut() {
         i.waiting = crate::page_guard::wait_note(i, &rest);
     }

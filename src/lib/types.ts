@@ -537,6 +537,9 @@ export interface DataSourceRow { conn: Connection; sites: string[] }
 export interface BindReport { bound: [string, string][]; unmatched: string[]; kept: number; errors: string[] }
 
 // ---- 托管运营 ----
+export interface PageRules {
+  on: boolean; rest_days: number; quiet_days: number; clicks: number; top: number; ctr_impressions: number;
+}
 export interface ManagedConfig {
   paused: boolean;
   brain: string;
@@ -557,6 +560,8 @@ export interface ManagedConfig {
   /** 托管每 5 小时最多开几轮 AI（所有站点合计，手动点的也算进去）；0＝不限 */
   ai_per_window: number;
   subscription_reserve: number;
+  /** 页面保护：标题隔多久才能再改、哪些页面改标题要确认（0＝不限 / 关闭） */
+  page_rules: PageRules;
   /** 运营时段「起-止」本地整点（如 0-8、22-6）；空＝全天。每个站点每天固定在这段里的某个时刻跑，各站错开 */
   ops_hours: string;
   groups: ManagedGroup[];
