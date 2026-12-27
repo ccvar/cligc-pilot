@@ -27,6 +27,8 @@
   import { mask, maskTip } from '$lib/mask';
   import SubscriptionQuota from '$lib/SubscriptionQuota.svelte';
   import { launcher } from '$lib/state/launcher.svelte.js';
+  // 用量圆环看哪个模型：打开着对话就看那个对话用的，否则看新建对话选的
+  const quotaModel = $derived(app.activeConv && app.view === 'thread' ? `${app.activeConv.brain ?? 'claude'}::${app.activeConv.model ?? ''}` : `${launcher.lBrain}::${launcher.lModel}`);
   const footName = $derived(app.activeConn ? connectionDisplayName(app.activeConn) : '未连接');
   // 制作中的站点单独计数，不算进「N 个站点」（和全部站点页一致）
   const makingN = $derived(makingSites().length);
@@ -112,7 +114,7 @@
     <path d="M2.75 7.5L6 4.25L9.25 7.5" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
   </svg>
 </button>
-<SubscriptionQuota current={`${launcher.lBrain}::${launcher.lModel}`} onopen={() => { connections.switcherOpen = false; }} />
+<SubscriptionQuota current={quotaModel} onopen={() => { connections.switcherOpen = false; }} />
 </div>
 </div>
 

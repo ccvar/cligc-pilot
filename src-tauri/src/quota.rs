@@ -89,11 +89,16 @@ fn claude_reset(text: &str, now: DateTime<chrono::Local>) -> Option<i64> {
     let date = match day {
         None => today,
         Some(d) => {
+            // 跨年时带年份：「Jan 3, 2027 at 11am」
+            let (d, year) = match d.split_once(',') {
+                Some((d, y)) => (d.trim(), Some(y.trim().parse::<i32>().ok()?)),
+                None => (d, None),
+            };
             let (mon, dd) = d.split_once(' ')?;
             let month = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|x| mon.to_ascii_lowercase().starts_with(x))? as u32 + 1;
             let dd: u32 = dd.trim().parse().ok()?;
-            let this = NaiveDate::from_ymd_opt(today.year(), month, dd)?;
-            if this < today - D::days(1) { NaiveDate::from_ymd_opt(today.year() + 1, month, dd)? } else { this }
+            let this = NaiveDate::from_ymd_opt(year.unwrap_or(today.year()), month, dd)?;
+            if year.is_none() && this < today - D::days(1) { NaiveDate::from_ymd_opt(today.year() + 1, month, dd)? } else { this }
         }
     };
     let mut at = chrono::Local.from_local_datetime(&date.and_time(tm)).earliest()?;
@@ -354,6 +359,7 @@ mod tests {
         assert_eq!(claude_reset("8pm (Asia/Taipei)", now), Some(at(2026, 12, 14, 20, 0)));
         assert_eq!(claude_reset("5:30am (Asia/Taipei)", now), Some(at(2026, 12, 15, 5, 30)), "只写时刻、已经过了：明天");
         assert_eq!(claude_reset("Jan 2 at 9am (Asia/Taipei)", now), Some(at(2027, 1, 2, 9, 0)), "12 月看到 1 月：明年");
+        assert_eq!(claude_reset("Jan 3, 2027 at 11am (Asia/Taipei)", now), Some(at(2027, 1, 3, 11, 0)), "跨年时带年份");
         assert_eq!(claude_reset("soon", now), None);
         let x = codex_rows(
             &json!({"rateLimits":{"primary":{"usedPercent":64,"windowDurationMins":300,"resetsAt":123},"secondary":{"usedPercent":101,"windowDurationMins":10080}}}),
