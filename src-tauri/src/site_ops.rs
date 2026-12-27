@@ -773,9 +773,9 @@ pub struct QueueItem {
     /// `core_pages` 比过了（早先上线的没有，按任务类型推断）
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub core_checked: bool,
-    /// 动到了不该动的标题，已经交回 AI 改回去过一次（只改一次）
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub core_fixed: bool,
+    /// 动到了不该动的标题，已经交回 AI 改回去过几次（最多两次）
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub core_fixes: u32,
     /// 你自己点「让 AI 改」的：还在休整的页面也照你说的改
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_you: bool,
@@ -805,6 +805,9 @@ pub struct QueueItem {
     pub before_query: Option<Row>,
     #[serde(default)]
     pub before_site: Option<Row>,
+    /// 上线时 Google 和 Bing 合计的点击：(这一页, 站里其它页面)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_clicks: Option<(f64, f64)>,
     /// 复盘看的是哪个指标（ctr / position / impressions / clicks / health）。
     #[serde(default)]
     pub review_metric: String,

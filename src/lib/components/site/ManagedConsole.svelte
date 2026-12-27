@@ -374,13 +374,13 @@
           <div class="set">
             <span class="sl">页面保护</span>
             <div class="sc"><label class="check"><input type="checkbox" bind:checked={d.page_rules.on} /><span>开启</span></label></div>
-            <span class="sn">同一页面的标题别改得太勤，有流量的页面改标题先问你</span>
+            <span class="sn">标题别改太勤，带来流量的页面别乱动 · 全程自动</span>
           </div>
           {#if d.page_rules.on}
           <div class="set">
             <span class="sl">改标题的间隔</span>
             <div class="sc"><input class="tin num" type="number" min="0" max="180" aria-label="改标题的间隔天数" placeholder="不限" bind:value={() => d.page_rules.rest_days || null, (v) => (d.page_rules.rest_days = Number(v) || 0)} /><span class="u">天</span></div>
-            <span class="sn">标题、描述、主标题改过或新页面发布后算起 · 效果复盘没出来最多再等 7 天</span>
+            <span class="sn">改过标题或新发布后算起 · 最多多等 7 天看效果</span>
           </div>
           <div class="set">
             <span class="sl">没曝光的页面</span>
@@ -388,14 +388,14 @@
             <span class="sn">近 28 天没有曝光（含没收录的）用这个间隔</span>
           </div>
           <div class="set">
-            <span class="sl">有流量的先确认</span>
-            <div class="sc"><input class="tin num" type="number" min="0" aria-label="近 28 天点击到多少次改标题要确认" placeholder="关闭" bind:value={() => d.page_rules.clicks || null, (v) => (d.page_rules.clicks = Number(v) || 0)} /><span class="u">次点击起</span></div>
-            <span class="sn">近 28 天 Google 和 Bing 合计 · 改标题、描述或大幅重写时等你确认</span>
+            <span class="sl">有流量的不乱动</span>
+            <div class="sc"><input class="tin num" type="number" min="0" aria-label="近 28 天点击到多少次不乱动标题" placeholder="关闭" bind:value={() => d.page_rules.clicks || null, (v) => (d.page_rules.clicks = Number(v) || 0)} /><span class="u">次点击起</span></div>
+            <span class="sn">近 28 天 · 点击率明显偏低才改，掉了自动改回</span>
           </div>
           <div class="set">
-            <span class="sl">排名靠前的先确认</span>
-            <div class="sc"><input class="tin num" type="number" min="0" max="20" aria-label="平均排名前几名改标题要确认" placeholder="关闭" bind:value={() => d.page_rules.top || null, (v) => (d.page_rules.top = Number(v) || 0)} /><span class="u">名以内</span></div>
-            <span class="sn">平均排名 · 近 28 天至少 3 次点击的才算</span>
+            <span class="sl">排名靠前的不乱动</span>
+            <div class="sc"><input class="tin num" type="number" min="0" max="20" aria-label="平均排名前几名不乱动标题" placeholder="关闭" bind:value={() => d.page_rules.top || null, (v) => (d.page_rules.top = Number(v) || 0)} /><span class="u">名以内</span></div>
+            <span class="sn">平均排名 · 至少 3 次点击才算，规则同上</span>
           </div>
           <div class="set">
             <span class="sl">点击率看多少曝光</span>

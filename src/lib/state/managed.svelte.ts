@@ -333,7 +333,7 @@ export async function digestNow() {
   catch (e) { say(String(e), 'err'); }
 }
 /** 页面保护的推荐值（和后端 page_guard::Rules 的默认值一致） */
-export const PAGE_DEFAULTS: PageRules = { on: true, rest_days: 28, quiet_days: 14, clicks: 10, top: 3, ctr_impressions: 30 };
+export const PAGE_DEFAULTS: PageRules = { on: true, rest_days: 28, quiet_days: 14, clicks: 10, top: 3, ctr_impressions: 100 };
 export const PAGE_KEYS = Object.keys(PAGE_DEFAULTS) as (keyof PageRules)[];
 const whole = (v: unknown) => Math.max(0, Math.round(Number(v) || 0));
 function pageRules(r: PageRules): PageRules {

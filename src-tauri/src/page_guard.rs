@@ -4,7 +4,8 @@
 //! 搜索引擎要几天到几周才反映新标题，没等看出效果又改，分不清哪次有用。这里按页面算（数字都在托管设置里，见 `Rules`）：
 //! - 休整：标题、描述、H1 改过，或新页面刚发布，一段时间内不再改，任务自动往后排。有曝光的等满间隔、效果复盘出来再放开；
 //!   没曝光的（含没收录的）没有数据可等，间隔短一些。改回原来的标题不拦；
-//! - 有流量或排名靠前：要改标题、大幅重写得你确认。看点击不只看排名：流量大多来自第 4–10 名，平均排名又常被长尾词拉低。
+//! - 有流量或排名靠前：点击正常就不动标题、不大幅重写；点击率明显偏低的才自动改，掉了由复盘自动回滚，不用人确认。
+//!   看点击不只看排名：流量大多来自第 4–10 名，平均排名又常被长尾词拉低。
 //! 修错、更新过时数据、补内容、加内链都不受限制。
 //!
 //! 改没改到按结果看：比构建出来的页面，不信任务标签；没有静态产物的站拿线上页面对照代码差异。
@@ -32,17 +33,18 @@ pub struct Rules {
     pub rest_days: u32,
     /// 近 28 天没有曝光的页面用这个间隔（0＝不限）
     pub quiet_days: u32,
-    /// 近 28 天搜索点击到这么多次的页面，改标题要确认（0＝不看点击）
+    /// 近 28 天搜索点击到这么多次的页面，点击正常就不动标题（0＝不看点击）
     pub clicks: u32,
-    /// 平均排名在前几名的页面，改标题要确认（0＝不看排名）
+    /// 平均排名在前几名的页面，点击正常就不动标题（0＝不看排名）
     pub top: u32,
-    /// 近 28 天曝光不到这么多次的，不因为点击率低改标题（0＝不限）
+    /// 近 28 天曝光不到这么多次的，不因为点击率低改标题（0＝不限）。第 9 名的常见点击率约 2%，
+    /// 30 次曝光本来就常常一次点击都没有，看不出标题好坏；100 次和「点击率偏低」扫描的起点一致
     pub ctr_impressions: u32,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { on: true, rest_days: 28, quiet_days: 14, clicks: 10, top: 3, ctr_impressions: 30 }
+        Rules { on: true, rest_days: 28, quiet_days: 14, clicks: 10, top: 3, ctr_impressions: 100 }
     }
 }
 
@@ -63,6 +65,8 @@ impl Rules {
 pub struct Traffic {
     pub clicks: f64,
     pub impressions: f64,
+    /// 按各搜索引擎的平均排名，常见的点击次数
+    usual: f64,
     best: Option<(f64, &'static str)>,
 }
 
@@ -94,12 +98,19 @@ impl Search {
                 t.clicks += clicks;
                 t.impressions += impressions;
                 let pos = if impressions > 0.0 { weighted / impressions } else { 0.0 };
+                t.usual += if pos > 0.0 { impressions * crate::site_ops::expected_ctr(pos) } else { 0.0 };
                 if clicks >= TOP_CLICKS && pos > 0.0 && t.best.is_none_or(|(b, _)| pos < b) {
                     t.best = Some((pos, engine));
                 }
             }
         }
         out
+    }
+
+    /// (这一页的点击, 站里其它页面的点击)：上线时记下来，复盘时比
+    pub fn clicks(&self, page: &str) -> Option<(f64, f64)> {
+        let mine = self.pages.get(&key(page)).map_or(0.0, |t| t.clicks);
+        self.known.then(|| (mine, self.pages.values().map(|t| t.clicks).sum::<f64>() - mine))
     }
 
     /// 曝光太少，点击率说明不了标题好坏
@@ -122,6 +133,8 @@ pub struct Guard {
     pub rest: Option<Rest>,
     /// 有流量或排名靠前：写明依据；空＝不是
     pub top: String,
+    /// 有流量，但点击率不到同排名常见的一半：标题可以改
+    pub low: bool,
 }
 
 pub type Guards = BTreeMap<String, Guard>;
@@ -210,7 +223,9 @@ pub fn guards(search: &Search, q: &[QueueItem], r: &Rules, now: u64) -> Guards {
     for (p, t) in &search.pages {
         let top = top_reason(t, r);
         if !top.is_empty() {
-            out.entry(p.clone()).or_default().top = top;
+            let g = out.entry(p.clone()).or_default();
+            g.low = t.impressions >= r.ctr_impressions as f64 && t.clicks < t.usual * 0.5;
+            g.top = top;
         }
     }
     for (p, rest) in resting(q, search, r, now) {
@@ -236,6 +251,23 @@ fn wait(i: &QueueItem, g: &Guards) -> Option<(u64, u64)> {
     rest?.into_iter().max_by_key(|(_, until)| *until)
 }
 
+/// 这一页点击正常，标题先不动
+fn healthy(g: &Guard) -> bool {
+    !g.top.is_empty() && !g.low
+}
+
+/// 只改标题的任务，要改的页面现在都不该动（休整，或点击正常）：先不做
+pub fn waits(i: &QueueItem, g: &Guards) -> bool {
+    let want = intended(i);
+    i.status == "open" && opps(i).all(retitles) && !want.is_empty() && want.iter().all(|p| g.get(p).is_some_and(|x| x.rest.is_some() || healthy(x)))
+}
+
+/// 这个机会只是改一个点击正常的页面的标题：不用排
+pub fn needless(o: &Opportunity, g: &Guards) -> bool {
+    let pages = pages_of(o);
+    retitles(o) && !pages.is_empty() && pages.iter().all(|p| g.get(p).is_some_and(healthy))
+}
+
 fn day(t: u64) -> String {
     use chrono::TimeZone;
     chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.format("%-m 月 %-d 日").to_string()).unwrap_or_default()
@@ -243,7 +275,11 @@ fn day(t: u64) -> String {
 
 /// 卡片上的说明；空＝不用等
 pub fn wait_note(i: &QueueItem, g: &Guards) -> String {
-    wait(i, g).map(|(since, until)| format!("这一页 {} 刚发布或改过标题，等到 {} 再做，到时先看还需不需要改", day(since), day(until))).unwrap_or_default()
+    match wait(i, g) {
+        Some((since, until)) => format!("这一页 {} 刚发布或改过标题，等到 {} 再做，到时先看还需不需要改", day(since), day(until)),
+        None if waits(i, g) => "这一页正在带来点击、点击率也正常，先不动标题；明显偏低了再改".into(),
+        None => String::new(),
+    }
 }
 
 fn describe(g: &Guard) -> String {
@@ -252,7 +288,7 @@ fn describe(g: &Guard) -> String {
         v.push(format!("{} 刚发布或改过标题，{} 前先不改", day(r.since), day(r.until)));
     }
     if !g.top.is_empty() {
-        v.push(g.top.clone());
+        v.push(if g.low { format!("{}，但点击率不到同排名常见的一半", g.top) } else { g.top.clone() });
     }
     v.join("；")
 }
@@ -282,8 +318,12 @@ pub fn plan_brief(g: &Guards, search: &Search, q: &[QueueItem], r: &Rules) -> St
         return String::new();
     }
     let mut s = String::new();
-    if !g.is_empty() {
-        s.push_str(&format!("【标题和主题先别动的页面】不要给下面这些页面安排改标题、改描述、换主题或整篇重写；更新过时数据、改错、补缺的内容、加站内链接可以安排：\n{}\n", list(g, &HashSet::new())));
+    let (low, keep): (Guards, Guards) = g.clone().into_iter().partition(|(_, x)| x.rest.is_none() && x.low);
+    if !low.is_empty() {
+        s.push_str(&format!("【有流量但点击率偏低的页面】可以安排改标题和描述，保留正在带来排名的词，不换主题：\n{}\n", list(&low, &HashSet::new())));
+    }
+    if !keep.is_empty() {
+        s.push_str(&format!("【标题和主题先别动的页面】不要给下面这些页面安排改标题、改描述、换主题或整篇重写；更新过时数据、改错、补缺的内容、加站内链接可以安排：\n{}\n", list(&keep, &HashSet::new())));
     }
     if r.ctr_impressions > 0 {
         s.push_str(&format!("【曝光少的页面】近 28 天曝光不到 {} 次的页面，点击率说明不了问题，不要因为点击率低去改标题；没有曝光的页面先补内容、加站内链接。\n\n", r.ctr_impressions));
@@ -311,7 +351,7 @@ pub fn work_brief(i: &QueueItem, g: &Guards) -> String {
         return String::new();
     }
     let want = intended(i);
-    let (go, keep): (Guards, Guards) = g.clone().into_iter().partition(|(p, x)| want.contains(p) && (i.by_you || x.rest.is_none()));
+    let (go, keep): (Guards, Guards) = g.clone().into_iter().partition(|(p, x)| want.contains(p) && (i.by_you || (x.rest.is_none() && !healthy(x))));
     let mine: HashSet<String> = opps(i).flat_map(pages_of).collect();
     let mut s = String::new();
     if !keep.is_empty() {
@@ -502,10 +542,10 @@ pub async fn compare_live(domain: &str, pages: &[String], e: &Edits) -> Vec<Chan
 /// 这次不该动、却动了的页面
 #[derive(Default, Debug, PartialEq)]
 pub struct Hits {
-    /// 不是任务要改的，或者还在休整：先交回 AI 改回去
-    pub undo: Vec<String>,
-    /// 排名靠前、任务就是要改标题：改好等你确认
-    pub ask: Vec<String>,
+    /// 刚改过标题、还在休整的：交回 AI 改回去；改不回去就照常上线（复盘会看效果）
+    pub rest: Vec<String>,
+    /// 有流量、不该动的：交回 AI 改回去；改不回去才要你确认（这一页不是任务的主页面，复盘看不到）
+    pub top: Vec<String>,
 }
 
 pub fn hits(i: &QueueItem, changes: &[Change], g: &Guards, e: &Edits) -> Hits {
@@ -525,13 +565,21 @@ pub fn hits(i: &QueueItem, changes: &[Change], g: &Guards, e: &Edits) -> Hits {
         };
         let resting = c.titled() && x.rest.as_ref().is_some_and(|r| !back(r) && !(i.by_you && wanted));
         let restored = x.rest.as_ref().is_some_and(back);
-        if resting || (!x.top.is_empty() && !wanted && !restored) {
-            h.undo.push(line);
-        } else if !x.top.is_empty() {
-            h.ask.push(line);
+        // 有流量的：你点的、点击率偏低任务就是来改标题的，放行；效果由复盘看着，掉了自动回滚
+        let allowed = restored || (wanted && (i.by_you || x.low));
+        if !x.top.is_empty() && (resting || !allowed) {
+            h.top.push(line);
+        } else if resting {
+            h.rest.push(line);
         }
     }
     h
+}
+
+impl Hits {
+    pub fn undo(&self) -> Vec<String> {
+        self.top.iter().chain(&self.rest).cloned().collect()
+    }
 }
 
 pub fn undo_message(title: &str, undo: &[String]) -> String {
@@ -672,40 +720,46 @@ mod tests {
 
     #[test]
     fn guarded_pages_go_back_to_the_ai_or_wait_for_you() {
-        let rest = |was: &str| Guard { rest: Some(Rest { since: 5 * D, until: 33 * D, was: was.into() }), top: String::new() };
+        let rest = |was: &str| Guard { rest: Some(Rest { since: 5 * D, until: 33 * D, was: was.into() }), ..Default::default() };
         let top = "Bing 平均排名第 1.8，近 28 天 6 次点击";
-        let mut g: Guards = [("/x".to_string(), rest("")), ("/top".to_string(), Guard { rest: None, top: top.into() })].into();
+        let mut g: Guards = [("/x".to_string(), rest("")), ("/top".to_string(), Guard { top: top.into(), ..Default::default() })].into();
         let c = |p: &str| vec![Change { page: p.into(), what: "标题「a」→「b」".into(), was: "a".into() }];
         let e = Edits::of("-title: 现在的标题写法\n+title: 原来的标题写法\n");
         let content = item("plan", "content", "https://a.com/x", "working", 0);
-        assert_eq!(hits(&content, &c("/x"), &g, &e).undo.len(), 1);
-        assert_eq!(hits(&content, &c("/top"), &g, &e).undo.len(), 1);
+        assert_eq!(hits(&content, &c("/x"), &g, &e).rest.len(), 1);
+        assert_eq!(hits(&content, &c("/top"), &g, &e).top.len(), 1);
         assert_eq!(hits(&content, &c("/other"), &g, &e), Hits::default());
-        // 任务就是要改有流量页面的标题：等你确认，不改回去
-        let meta = item("low_ctr", "meta", "https://a.com/top", "working", 0);
-        let h = hits(&meta, &c("/top"), &g, &e);
-        assert!(h.undo.is_empty() && h.ask[0].contains("Bing 平均排名第 1.8"));
-        // 休整中的页面你自己点了「让 AI 改」：听你的；这页同时有流量的，还是等你确认
+        // 任务就是要改有流量页面的标题：点击正常的不动，偏低的、你点的放行，都不用确认
+        let mut meta = item("low_ctr", "meta", "https://a.com/top", "open", 0);
+        assert_eq!(hits(&meta, &c("/top"), &g, &e).top.len(), 1);
+        assert!(waits(&meta, &g) && needless(&meta.opp, &g) && wait_note(&meta, &g).contains("点击率也正常") && wait_until(&meta, &g).is_none());
+        g.get_mut("/top").unwrap().low = true;
+        assert_eq!(hits(&meta, &c("/top"), &g, &e), Hits::default());
+        assert_eq!(hits(&content, &c("/top"), &g, &e).top.len(), 1, "不是来改标题的，还是不能动");
+        assert!(!waits(&meta, &g) && !needless(&meta.opp, &g) && work_brief(&meta, &g).contains("【改标题要小心的页面】"));
+        g.get_mut("/top").unwrap().low = false;
+        meta.by_you = true;
+        assert_eq!(hits(&meta, &c("/top"), &g, &e), Hits::default());
+        // 休整中的页面你自己点了「让 AI 改」：听你的
         let mut mine = item("low_ctr", "meta", "https://a.com/x", "working", 0);
-        assert_eq!(hits(&mine, &c("/x"), &g, &e).undo.len(), 1);
+        assert_eq!(hits(&mine, &c("/x"), &g, &e).rest.len(), 1);
         mine.by_you = true;
         assert_eq!(hits(&mine, &c("/x"), &g, &e), Hits::default());
         assert!(work_brief(&mine, &g).contains("【改标题要小心的页面】"));
         assert!(work_brief(&content, &g).contains("- /x："));
         g.get_mut("/x").unwrap().top = top.into();
-        assert_eq!(hits(&mine, &c("/x"), &g, &e).ask.len(), 1);
-        // 改回上次改之前的标题：休整期内也不拦，有流量的等你确认
+        assert_eq!(hits(&mine, &c("/x"), &g, &e), Hits::default());
+        // 改回上次改之前的标题：休整期内也不拦，有流量的也一样
         g.insert("/x".into(), rest("原来的标题写法 | 站名"));
         assert_eq!(hits(&content, &c("/x"), &g, &e), Hits::default());
         assert!(work_brief(&content, &g).contains("可以改回它"));
         g.get_mut("/x").unwrap().top = top.into();
-        let h = hits(&content, &c("/x"), &g, &e);
-        assert_eq!((h.undo.len(), h.ask.len()), (0, 1));
+        assert_eq!(hits(&content, &c("/x"), &g, &e), Hits::default());
         g.insert("/x".into(), rest(""));
         // 只是正文换得多：休整的页面不管，有流量的管
         let b = |p: &str| vec![Change { page: p.into(), what: format!("{BODY} 60%"), was: String::new() }];
         assert_eq!(hits(&content, &b("/x"), &g, &e), Hits::default());
-        assert_eq!(hits(&content, &b("/top"), &g, &e).undo.len(), 1);
+        assert_eq!(hits(&content, &b("/top"), &g, &e).top.len(), 1);
         // 修上线问题的不拦
         assert_eq!(hits(&item("deploy_fix", "technical", "", "working", 0), &c("/x"), &g, &e), Hits::default());
     }
@@ -725,9 +779,17 @@ mod tests {
         assert_eq!(keys(&Rules::default()), ["/split", "/tail", "/top"]);
         assert_eq!(keys(&Rules { clicks: 0, ..Default::default() }), ["/top"]);
         assert_eq!(keys(&Rules { top: 0, ..Default::default() }), ["/split", "/tail"]);
+        // 曝光够、点击不到同排名常见的一半才算偏低
+        let low = |clicks: f64, impressions: f64| {
+            let t = Traffic { clicks, impressions, usual: impressions * 0.05, best: None };
+            guards(&Search { known: true, pages: [("/p".to_string(), t)].into() }, &[], &Rules::default(), D)["/p"].low
+        };
+        assert!(low(10.0, 500.0) && !low(20.0, 500.0) && !low(10.0, 90.0));
         // 曝光太少的不看点击率；没拉到过数据的不判断
         let known = Search { known: true, pages: s.pages };
-        assert!(known.too_few_for_ctr("https://a.com/new", &Rules::default()) && !known.too_few_for_ctr("https://a.com/few", &Rules::default()));
+        assert!(known.too_few_for_ctr("https://a.com/new", &Rules::default()) && !known.too_few_for_ctr("https://a.com/split", &Rules::default()));
+        assert_eq!(known.clicks("https://a.com/tail/"), Some((13.0, 26.0)));
+        assert_eq!(Search::default().clicks("https://a.com/tail/"), None);
         assert!(!Search::default().too_few_for_ctr("https://a.com/new", &Rules::default()));
     }
 
@@ -738,7 +800,7 @@ mod tests {
         let q = [i];
         let r = Rules::default();
         let b = plan_brief(&Guards::new(), &seen(&[]), &q, &r);
-        assert!(b.contains("不到 30 次") && b.contains("- /n/：已发现"), "{b}");
+        assert!(b.contains("不到 100 次") && b.contains("- /n/：已发现"), "{b}");
         assert!(!plan_brief(&Guards::new(), &seen(&["/n"]), &q, &r).contains("/n/"), "后来有曝光了，就是收录了");
         assert_eq!(plan_brief(&Guards::new(), &seen(&[]), &q, &Rules { on: false, ..r }), "");
     }
@@ -799,7 +861,9 @@ mod tests {
                 if !x.top.is_empty() {
                     top += 1;
                     clicks += search.pages[p].clicks;
-                    println!("LIVE 有流量 {domain}{p}：{}", x.top);
+                    if x.low {
+                        println!("LIVE 有流量但偏低 {domain}{p}：{}", x.top);
+                    }
                 }
             }
             for i in &q {
