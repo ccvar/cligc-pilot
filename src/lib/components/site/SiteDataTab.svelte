@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { aiName } from '$lib/aiNames';
   import { untrack } from 'svelte';
   import './site.css';
   import Icon from './Icon.svelte';
@@ -53,11 +54,6 @@
     }
     return { cur, prev, sources: [...by.entries()].sort((a, b) => b[1] - a[1]) };
   });
-  function aiName(src: string) {
-    const s = src.toLowerCase();
-    for (const [k, v] of [['chatgpt', 'ChatGPT'], ['openai', 'ChatGPT'], ['perplexity', 'Perplexity'], ['gemini', 'Gemini'], ['bard', 'Gemini'], ['copilot', 'Copilot'], ['claude', 'Claude'], ['deepseek', 'DeepSeek'], ['kimi', 'Kimi'], ['moonshot', 'Kimi'], ['doubao', '豆包'], ['yuanbao', '元宝'], ['tongyi', '通义'], ['qianwen', '通义'], ['metaso', '秘塔'], ['grok', 'Grok'], ['poe', 'Poe'], ['you.com', 'You.com'], ['phind', 'Phind'], ['meta.ai', 'Meta AI'], ['mistral', 'Mistral']]) if (s.includes(k)) return v;
-    return src;
-  }
 </script>
 
 <div class="dt">

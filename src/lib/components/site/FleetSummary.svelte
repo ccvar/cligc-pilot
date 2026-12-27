@@ -6,6 +6,7 @@
   import GaMark from '$lib/components/icons/GaMark.svelte';
   import type { FleetTotals, SiteRow, TotalMetric } from '$lib/types';
   import { fleet, summaryFold, setSummaryFold, change } from '$lib/state/fleet.svelte.js';
+  import { aiByName } from '$lib/aiNames';
   import { num } from './fmt';
 
   let { rows }: { rows: SiteRow[] } = $props();
@@ -27,14 +28,9 @@
   const growth = (m: TotalMetric) => { const d = m.base * 2 >= m.now ? change(m.base, m.prev) : null; return typeof d === 'number' && Math.abs(d) >= 0.005 ? d : null; };
   const gtext = (d: number) => `${d > 0 ? '↑' : '↓'}${Math.abs(d) >= 1 ? Math.round(Math.abs(d) * 100) : Math.abs(d * 100).toFixed(1)}%`;
 
-  const AI_NAME: [string, string][] = [['chatgpt', 'ChatGPT'], ['openai', 'ChatGPT'], ['perplexity', 'Perplexity'], ['gemini', 'Gemini'], ['copilot', 'Copilot'], ['claude', 'Claude'], ['deepseek', 'DeepSeek'], ['kimi', 'Kimi'], ['doubao', '豆包'], ['yuanbao', '元宝'], ['meta.ai', 'Meta AI'], ['grok', 'Grok']];
-  const aiName = (s: string) => AI_NAME.find(([k]) => s.toLowerCase().includes(k))?.[1] ?? s;
-  const aiBy = $derived.by(() => {
-    const m = new Map<string, number>();
-    for (const [s, v] of t?.ai_sources ?? []) m.set(aiName(s), (m.get(aiName(s)) ?? 0) + v);
-    return [...m].sort((a, b) => b[1] - a[1]);
-  });
+  const aiBy = $derived(aiByName(t?.ai_sources ?? []));
 
+  const aiList = $derived(aiBy.slice(0, 8).map(([n, v]) => `${n} ${num(v)}`).join(' · ') + (aiBy.length > 8 ? ' 等' : ''));
   const rate = (c: number, i: number) => (i > 0 ? `（点击率 ${((c / i) * 100).toFixed(1)}%）` : '');
   const cells = $derived(t ? [
     { k: 'users', l: '用户', m: t.users, end: t.ga_end, src: 'ga', color: '#7a6bd8',
@@ -46,19 +42,19 @@
       sub: t.impressions.now ? `点击率 ${((t.clicks.now / t.impressions.now) * 100).toFixed(1)}%` : 'Google + Bing', tip: `Google ${num(t.google_clicks)}${rate(t.google_clicks, t.google_impressions)}\nBing ${num(t.clicks.now - t.google_clicks)}${rate(t.clicks.now - t.google_clicks, t.impressions.now - t.google_impressions)}` },
     { k: 'ai', l: 'AI 带来的访问', m: t.ai, end: t.ga_end, src: 'ga', color: '#d1548a',
       sub: aiBy.length ? `主要来自 ${aiBy[0][0]}` : '还没有',
-      tip: `从 ChatGPT、Perplexity 等点进来的会话，不是 AI 回答里引用的次数${aiBy.length ? `\n${aiBy.slice(0, 5).map(([n, v]) => `${n} ${num(v)}`).join(' · ')}` : ''}` },
+      tip: `从 ChatGPT、Perplexity 等点进来的会话，不是 AI 回答里引用的次数${aiBy.length ? `\n${aiList}` : ''}` },
   ] : []);
   const cellTip = (c: (typeof cells)[number]) => `${c.tip}\n截至 ${c.end ? md(Date.parse(c.end)) : '—'}（各站数据到齐的那天）${growth(c.m) === null ? (c.m.now ? '\n前一段数据不够，先不显示涨跌' : '') : `\n涨跌和再往前 ${t!.days} 天比，只算两段都有数据的站点`}`;
 
   const CH: Record<string, { l: string; c: string }> = {
-    direct: { l: '直接访问', c: '#b9b4a9' }, search: { l: '自然搜索', c: '#2f7fd6' }, ai: { l: 'AI', c: '#d1548a' }, referral: { l: '其它网站', c: '#1a9a72' }, other: { l: '其它', c: '#e0a030' },
+    direct: { l: '直接访问', c: '#a99fe6' }, search: { l: '自然搜索', c: '#2f7fd6' }, ai: { l: 'AI', c: '#d1548a' }, referral: { l: '其它网站', c: '#1a9a72' }, other: { l: '其它', c: '#e0a030' },
   };
   const chTotal = $derived((t?.channels ?? []).reduce((n, c) => n + c.sessions, 0));
   // 半数以上站点有数才显示，不拿少数站代表全部
   const chOk = $derived(!!t && chTotal > 0 && t.channel_sites * 2 >= t.ga_sites);
   const chTip = (c: { key: string; sessions: number; engaged: number }) => {
     const e = c.sessions ? c.engaged / c.sessions : 0;
-    return `${CH[c.key].l}：${num(c.sessions)} 次会话，${pct(e)}% 有互动${c.key === 'direct' && c.sessions >= 100 && e < 0.2 ? '\n互动这么少，可能混有机器人或采集程序' : ''}`;
+    return `${CH[c.key].l}：${num(c.sessions)} 次会话，${pct(e)}% 有互动${c.key === 'direct' && c.sessions >= 100 && e < 0.2 ? '\n互动这么少，可能混有机器人或采集程序' : ''}${c.key === 'ai' && aiBy.length ? `\n${aiList}` : ''}`;
   };
 
   const H = 28;
@@ -135,8 +131,9 @@
   .fs-p svg { display: block; width: 100%; height: 28px; overflow: visible; }
   .fs-dot { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; box-shadow: 0 0 0 2px var(--card); pointer-events: none; }
   .fs-ch { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; padding: 9px 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--dim); }
-  .fs-bar { flex: 1 1 160px; display: flex; gap: 2px; height: 8px; }
-  .fs-bar i { min-width: 3px; border-radius: 2px; }
+  /* 一整条分段、两头小圆角、不用灰色：灰色圆头长条会被看成滚动条 */
+  .fs-bar { flex: 1 1 160px; display: flex; gap: 2px; height: 12px; border-radius: 3px; overflow: hidden; }
+  .fs-bar i { min-width: 3px; }
   .fs-lg { display: flex; flex-wrap: wrap; gap: 4px 14px; }
   .fs-lg span { white-space: nowrap; }
   .fs-lg i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }

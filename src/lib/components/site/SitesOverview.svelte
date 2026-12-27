@@ -12,7 +12,7 @@
   import { startDrag } from '$lib/state/ui.svelte.js';
   import { openSite, openSiteImport, pendingDeploys, loadPendingDeploys, deployAllPending } from '$lib/state/sites.svelte.js';
   import { openSiteCreate, isMaking } from '$lib/state/siteCreate.svelte.js';
-  import { fleet, inPicks, applyFilter, sortRows, change, searchCtr, engineTip, win, setDays, STAT_DAYS, syncAllData, checkAllHealth, loadPending, PAGE_SIZE, ISSUE_GROUPS, issueRows, ignoreIssues, dataErrors, noAccess, noAccessNames, type SiteSort } from '$lib/state/fleet.svelte.js';
+  import { fleet, inPicks, applyFilter, sortRows, change, searchCtr, engineTip, aiTip, win, setDays, STAT_DAYS, syncAllData, checkAllHealth, loadPending, PAGE_SIZE, ISSUE_GROUPS, issueRows, ignoreIssues, dataErrors, noAccess, noAccessNames, type SiteSort } from '$lib/state/fleet.svelte.js';
   import { STATUS_LABEL, KIND_LABEL } from '$lib/state/ops.svelte.js';
   import { AUTONOMY_LABEL, openManaged } from '$lib/state/managed.svelte.js';
   import { ago, full, num } from './fmt';
@@ -238,13 +238,14 @@
               <th><button class="th" onclick={() => sortBy('name')}>站点{arrow('name')}</button></th>
               <th class="c-lvl">托管</th>
               <th class="num"><button class="th" onclick={() => sortBy('users')} data-tip="GA4 近 {D} 天用户（按天加总），下面是和前 {D} 天比"><GaMark size={11} />用户{arrow('users')}</button></th>
+              <th class="num c-ai"><button class="th" onclick={() => sortBy('ai')} data-tip="近 {D} 天从 ChatGPT、Gemini 等 AI 点进来的会话（GA4），下面是和前 {D} 天比"><GaMark size={11} />AI 访问{arrow('ai')}</button></th>
               <th class="num"><button class="th" onclick={() => sortBy('clicks')} data-tip="Google + Bing 近 {D} 天搜索点击，下面是和前 {D} 天比"><GscMark size={11} /><BingMark size={11} />搜索点击{arrow('clicks')}</button></th>
               <th class="num c-impr"><button class="th" onclick={() => sortBy('impr')} data-tip="Google + Bing 近 {D} 天展示"><GscMark size={11} /><BingMark size={11} />展示{arrow('impr')}</button></th>
               <th class="num c-impr"><button class="th" onclick={() => sortBy('ctr')} data-tip="Google + Bing 近 {D} 天点击率"><GscMark size={11} /><BingMark size={11} />点击率{arrow('ctr')}</button></th>
               <th class="num c-idx"><button class="th" onclick={() => sortBy('indexed')} data-tip={'Google：近 28 天有展示的页面 / 站点地图提交的网址（Search Console 接口不再给收录数，用有展示的页面近似）\nBing：索引里的网址数'}><GscMark size={11} /><BingMark size={11} />已编入{arrow('indexed')}</button></th>
               <th class="c-trend"><span class="th-l"><GaMark size={11} />会话趋势</span></th>
               {#if showRev}<th class="num c-rev"><button class="th" onclick={() => sortBy('revenue')} data-tip="这个月的收益（AdSense + 手动记的，美元），下面是本月 AI 花费">本月收益{arrow('revenue')}</button></th>{/if}
-              <th class="c-when"><button class="th" onclick={() => sortBy('active')}>最近活动{arrow('active')}</button></th>
+              <th class="c-when"><button class="th" onclick={() => sortBy('updated')} data-tip={'网站内容最近一次变化：成功上线，或在别处改完提交到仓库、部署的\n改设置、聊天、上线失败都不算'}>最近更新{arrow('updated')}</button></th>
             </tr></thead>
             <tbody>
               {#each pageRows as r (r.id)}
@@ -259,6 +260,7 @@
                     {@const sm = r.summary}
                     {@const w = win(r)}
                     <td class="num"><span class="v">{n(w.users)}</span>{@render delta(w.users, w.users_prev)}</td>
+                    <td class="num c-ai"><span class="v" data-tip={aiTip(r)}>{n(w.ai)}</span>{#if w.ai}{@render delta(w.ai, w.ai_prev)}{/if}</td>
                     {#if r.has_gsc && !sm.gsc_days && !w.clicks && !w.impr}
                       <!-- 接了 Search Console 但一天数据都没有：多半是新验证的站，Google 还没出数据 -->
                       <td class="num nodata" data-tip="Search Console 还没出数据：新验证的站一般要等几天才有">Google 还没数据</td><td class="num c-impr nodata">—</td><td class="num c-impr nodata">—</td>
@@ -277,13 +279,13 @@
                       {:else if dataErrors(r).length}<span class="err-t" data-tip={dataErrors(r).join('\n')}>没拉到数据</span>
                       {:else if noAccess(r).length}<span data-tip={noAccess(r).join('\n')}>{noAccessNames(r).join('、')} 没接入</span>
                       {:else}<span data-tip="每天早上 7 点自动同步，也可以点右上角 ⋯ 立即同步">还没拉到数据</span>{/if}
-                    </td><td class="c-impr"></td><td class="c-impr"></td><td class="c-idx"></td><td class="c-trend"></td>
+                    </td><td class="c-ai"></td><td class="c-impr"></td><td class="c-impr"></td><td class="c-idx"></td><td class="c-trend"></td>
                   {/if}
                   {#if showRev}<td class="num c-rev">{#if r.money?.tracked}<span class="v" data-tip={revTip(r)}>{usd(r.money.month)}</span>{#if (r.cost_month_usd ?? 0) >= 0.01}<small class="ai">AI {usd(r.cost_month_usd ?? 0)}</small>{/if}{:else}<span class="faint">—</span>{/if}</td>{/if}
-                  <td class="faint when c-when"><span data-tip={full(r.active_at)}>{when(r.active_at)}</span></td>
+                  <td class="faint when c-when"><span data-tip={r.updated_at ? `${full(r.updated_at)}\n${r.updated_by}` : '还没有更新记录'}>{when(r.updated_at)}</span></td>
                 </tr>
               {:else}
-                <tr><td colspan={showRev ? 10 : 9} class="faint">没有符合条件的站点</td></tr>
+                <tr><td colspan={showRev ? 11 : 10} class="faint">没有符合条件的站点</td></tr>
               {/each}
             </tbody>
           </table>
@@ -477,15 +479,15 @@
   @keyframes sk { to { background-position: -200% 0; } }
   @media (prefers-reduced-motion: reduce) { .sk-row i { animation: none; } }
   @container page (max-width: 760px) {
-    .c-when { display: none; }
+    .c-when, .c-ai { display: none; }
   }
   @container page (max-width: 820px) {
     .c-rev { display: none; }
   }
-  @container page (max-width: 980px) {
+  @container page (max-width: 1080px) {
     .c-trend { display: none; }
   }
-  @container page (max-width: 880px) {
+  @container page (max-width: 960px) {
     .c-impr { display: none; }
   }
   @container page (max-width: 680px) {

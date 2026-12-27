@@ -179,7 +179,17 @@ pub async fn google_token(conns: &ConnStore, conn_id: &str, scopes: &[&str]) -> 
 }
 
 /// 算「AI 带来的访问」的来源（GA4 的 sessionSource，部分匹配、不分大小写）
-pub const AI_SOURCES: &str = "chatgpt|openai|perplexity|gemini\\.google|bard\\.google|copilot|claude\\.ai|deepseek|kimi|moonshot|doubao|yuanbao|tongyi|qianwen|metaso|you\\.com|phind|poe\\.com|meta\\.ai|grok|mistral";
+pub const AI_SOURCES: &str = "chatgpt|openai|perplexity|gemini\\.google|bard\\.google|copilot|claude\\.ai|deepseek|kimi|moonshot|doubao|yuanbao|tongyi|qianwen|metaso|you\\.com|phind|poe\\.com|meta\\.ai|grok|mistral|wenxin|yiyan|aisearch\\.sogou";
+
+/// 搜索引擎的域名：GA4 只认一部分引擎，cn.bing.com、搜狗、百度手机版这些会记成「引荐」，实际是搜索
+fn is_search_host(h: &str) -> bool {
+    const HOSTS: [&str; 17] = ["bing.com", "sogou.com", "so.com", "360.cn", "so.qq.com", "quark.cn", "sm.cn", "duckduckgo.com", "ecosia.org", "qwant.com", "search.brave.com", "kagi.com", "startpage.com", "search.naver.com", "petalsearch.com", "ya.ru", "metacrawler.com"];
+    let bare = h.strip_prefix("www.").or_else(|| h.strip_prefix("m.")).unwrap_or(h);
+    HOSTS.iter().any(|s| h == *s || h.strip_suffix(s).is_some_and(|p| p.ends_with('.')))
+        // 百度、Google、Yandex 还有很多不是搜索的子域名（贴吧、邮箱、Search Console），只认搜索首页
+        || bare == "baidu.com" || bare.starts_with("google.") || bare.starts_with("yandex.")
+        || h.starts_with("search.yahoo.") || h.contains(".search.yahoo.")
+}
 
 /// 一条来源（GA4 的 sessionSourceMedium，如「google / organic」）算哪个渠道：direct / search / ai / referral / other
 pub fn channel_of(source_medium: &str) -> &'static str {
@@ -189,7 +199,7 @@ pub fn channel_of(source_medium: &str) -> &'static str {
         "ai"
     } else if src == "(direct)" {
         "direct"
-    } else if medium == "organic" {
+    } else if medium == "organic" || (medium == "referral" && is_search_host(src)) {
         "search"
     } else if medium == "referral" {
         "referral"
@@ -692,6 +702,13 @@ pub struct Win {
     pub google_clicks: f64,
     #[serde(default)]
     pub google_impressions: f64,
+    /// 从 AI（ChatGPT、Gemini…）点进来的会话，和按来源的明细（多的在前）
+    #[serde(default)]
+    pub ai: f64,
+    #[serde(default)]
+    pub ai_prev: f64,
+    #[serde(default)]
+    pub ai_sources: Vec<(String, f64)>,
     #[serde(default)]
     pub trend: Vec<f64>,
 }
@@ -699,7 +716,7 @@ pub struct Win {
 /// 全部站点列表能选的统计时间段（天）
 pub const WIN_DAYS: [u32; 4] = [7, 14, 28, 90];
 
-pub const SUMMARY_V: u32 = 9;
+pub const SUMMARY_V: u32 = 10;
 
 /// 按天数据够不够覆盖「前一段」：最早一天要早于最新一天往前 2×days−1 天
 fn covers<T>(rows: &[T], date: impl Fn(&T) -> &str, days: i64) -> bool {
@@ -799,6 +816,7 @@ pub fn compute_summary(site_dir: &Path) -> Summary {
                 // 前一段没被按天数据盖住的来源不参与比较（刚改成拉 180 天、Bing 只给一个多月），免得拿半截数据算出假涨跌
                 let (gc, bc) = (covers(&gsd, |r| &r.key, d), covers(&bsd, |r| &r.key, d));
                 let (base, prev) = (if gc { g.0 } else { 0.0 } + if bc { b.0 } else { 0.0 }, if gc { g.1 } else { 0.0 } + if bc { b.1 } else { 0.0 });
+                let (ai, ai_prev, ai_sources) = ai_window(&ai_rows, gad.iter().map(|r| r.key.as_str()).max().unwrap_or_default(), d);
                 let w = Win {
                     users: u.0,
                     users_prev: if covers(&gad, |r| &r.key, d) { u.1 } else { 0.0 },
@@ -808,6 +826,10 @@ pub fn compute_summary(site_dir: &Path) -> Summary {
                     impressions: gi.0 + bi.0,
                     google_clicks: g.0,
                     google_impressions: gi.0,
+                    ai,
+                    // 明细只拉近 90 天：前一段落在外面、或站点那时还没有数据，就不比
+                    ai_prev: if d * 2 <= 80 && covers(&gad, |r| &r.key, d) { ai_prev } else { 0.0 },
+                    ai_sources,
                     trend: s.2.into_iter().map(|(_, v)| v).collect(),
                 };
                 (n, w)
@@ -818,6 +840,25 @@ pub fn compute_summary(site_dir: &Path) -> Summary {
         bing_end: bsd.iter().map(|r| r.key.clone()).max().unwrap_or_default(),
         gsc_days: gsd.len(),
     }
+}
+
+/// 截到 GA4 最新一天的近 days 天 AI 访问、前一段、按来源的明细。AI 访问不是每天都有，不能拿它自己最近的一天当终点
+fn ai_window(rows: &[GaRow], end: &str, days: i64) -> (f64, f64, Vec<(String, f64)>) {
+    let parse = |d: &str| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok();
+    let Some(end) = parse(end) else { return Default::default() };
+    let (mut cur, mut prev, mut by) = (0.0, 0.0, std::collections::BTreeMap::<String, f64>::new());
+    for r in rows {
+        let Some(ago) = parse(&r.key).map(|d| (end - d).num_days()) else { continue };
+        if (0..days).contains(&ago) {
+            cur += r.sessions;
+            *by.entry(r.key2.clone()).or_default() += r.sessions;
+        } else if (days..days * 2).contains(&ago) {
+            prev += r.sessions;
+        }
+    }
+    let mut by: Vec<_> = by.into_iter().collect();
+    by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    (cur, prev, by)
 }
 
 /// 近 28 天和前 28 天按天的点击，各去掉最高的两天再加总。按天数据是全部点击，不受隐去的搜索词影响。
@@ -1104,12 +1145,23 @@ mod failure_tests {
 mod tests {
     #[test]
     fn sources_map_to_channels() {
-        for (s, want) in [("(direct) / (none)", "direct"), ("google / organic", "search"), ("chatgpt.com / referral", "ai"), ("gemini.google.com / referral", "ai"), ("claude.ai / (not set)", "ai"), ("example.com / referral", "referral"), ("(not set) / (not set)", "other"), ("x / social", "other")] {
+        for (s, want) in [("(direct) / (none)", "direct"), ("google / organic", "search"), ("chatgpt.com / referral", "ai"), ("gemini.google.com / referral", "ai"), ("claude.ai / (not set)", "ai"), ("cn.bing.com / referral", "search"), ("m.sogou.com / referral", "search"), ("hk.search.yahoo.com / referral", "search"), ("m.baidu.com / referral", "search"), ("www.google.com.hk / referral", "search"), ("yandex.com.tr / referral", "search"), ("aisearch.sogou.com / referral", "ai"), ("wenxin.baidu.com / referral", "ai"), ("tieba.baidu.com / referral", "referral"), ("search.google.com / referral", "referral"), ("notbing.com / referral", "referral"), ("example.com / referral", "referral"), ("(not set) / (not set)", "other"), ("x / social", "other")] {
             assert_eq!(channel_of(s), want, "{s}");
         }
         let r = |k2: &str, n: f64| GaRow { key: "2026-12-01".into(), key2: k2.into(), sessions: n, ..Default::default() };
         let out = by_channel(vec![r("google / organic", 2.0), r("bing / organic", 3.0), r("(direct) / (none)", 1.0)]);
         assert_eq!(out.iter().map(|x| (x.key2.as_str(), x.sessions)).collect::<Vec<_>>(), [("direct", 1.0), ("search", 5.0)]);
+    }
+
+    #[test]
+    fn ai_visits_are_counted_up_to_the_latest_ga_day() {
+        let r = |k: &str, s: &str, n: f64| GaRow { key: k.into(), key2: s.into(), sessions: n, ..Default::default() };
+        let rows = [r("2026-12-20", "chatgpt.com", 3.0), r("2026-12-20", "gemini.google.com", 5.0), r("2026-12-10", "chatgpt.com", 2.0), r("2026-10-01", "chatgpt.com", 9.0)];
+        assert_eq!(ai_window(&rows, "2026-12-26", 7), (8.0, 0.0, vec![("gemini.google.com".into(), 5.0), ("chatgpt.com".into(), 3.0)]));
+        assert_eq!(ai_window(&rows, "2026-12-26", 14).1, 2.0);
+        // 最近没有 AI 访问的站就是 0，不拿很久以前的顶上
+        assert_eq!(ai_window(&rows[3..], "2026-12-26", 28).0, 0.0);
+        assert_eq!(ai_window(&rows, "", 28).0, 0.0);
     }
 
     #[test]

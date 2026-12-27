@@ -48,22 +48,32 @@ pub struct SiteRow {
     pub indexnow_stuck: String,
     /// 分发渠道（站点列表上显示图标）
     pub channels: Vec<crate::syndicate::ChannelBrief>,
-    /// 最近活动：会话、上线、站点设置里最晚的那个。
-    pub active_at: u64,
+    /// 最近更新：网站内容最近一次真的变化（成功上线，或不经 Pilot 的提交 / 部署），没有为 0；怎么更新的，悬停时说明
+    pub updated_at: u64,
+    pub updated_by: String,
     /// 收益（本月 / 上月）和本月 AI 花费（美元，能估出来的部分）
     pub money: crate::revenue::Money,
     pub cost_month_usd: f64,
 }
 
+/// 网站内容最近一次变化的时间和来由。改设置、对话、上线失败都不算
+fn last_update(deploys: &[crate::site_deploy::DeployRecord], queue: &[QueueItem], external: &[crate::external::ExternalChange]) -> (u64, String) {
+    let deploy = deploys.iter().filter(|d| d.ok).map(|d| (d.ts, if d.trigger == "rollback" { "回滚到之前的版本" } else { "Pilot 上线" }.to_string())).max_by_key(|x| x.0);
+    // 正文在线上数据库的站直接写入，不一定有上线记录
+    let item = queue.iter().filter(|i| i.deployed_at > 0).map(|i| (i.deployed_at, "Pilot 上线".to_string())).max_by_key(|x| x.0);
+    let ext = external
+        .iter()
+        .map(|c| {
+            let what = if c.kind == "deploy" { "在别处部署".to_string() } else { format!("{} 提交", c.author) };
+            (c.at, if c.message.is_empty() { what } else { format!("{what}：{}", c.message) })
+        })
+        .max_by_key(|x| x.0);
+    // 同一时间的按 Pilot 上线说
+    [ext, item, deploy].into_iter().flatten().max_by_key(|x| x.0).unwrap_or_default()
+}
+
 #[tauri::command]
 pub fn sites_overview(state: tauri::State<'_, AppState>) -> Vec<SiteRow> {
-    let mut last_conv: HashMap<String, u64> = HashMap::new();
-    for c in state.convos.list() {
-        if let Some(id) = c.conn_id.strip_prefix("site:") {
-            let e = last_conv.entry(id.to_string()).or_default();
-            *e = (*e).max(c.updated_at);
-        }
-    }
     let cfg = crate::managed::load(&state.data_dir);
     let ads = crate::revenue::load_cache(&state.data_dir);
     let month = crate::managed_cmds::month_start();
@@ -82,14 +92,17 @@ pub fn sites_overview(state: tauri::State<'_, AppState>) -> Vec<SiteRow> {
             let q = crate::site_ops::load_queue(&dir);
             let count = |st: &str| q.iter().filter(|i| i.status == st).count();
             // 你自己取消的上线不算失败：按最近一次没被取消的那次算
-            let last = crate::site_deploy::load_history(&dir).into_iter().find(|d| d.ok || !d.error.contains("已取消"));
+            let history = crate::site_deploy::load_history(&dir);
+            let (updated_at, updated_by) = last_update(&history, &q, &crate::external::load(&dir).changes);
+            let last = history.into_iter().find(|d| d.ok || !d.error.contains("已取消"));
             let job = state.site_jobs.snapshot(&s.id).filter(|j| j.status == "running").map(|j| j.title).unwrap_or_default();
             let last_ts = last.as_ref().map(|d| d.ts).unwrap_or(0);
             let mon = crate::monitor::load(&dir);
             SiteRow {
                 money: crate::revenue::site_money(&ads, &s, &dir),
                 cost_month_usd: crate::usage::site_cost(&dir, month).usd,
-                active_at: s.updated_at.max(last_ts).max(last_conv.get(&s.id).copied().unwrap_or(0)),
+                updated_at,
+                updated_by,
                 has_data: !s.data.gsc_site.is_empty() || !s.data.ga4_property.is_empty() || !s.data.bing_site.is_empty(),
                 has_gsc: !s.data.gsc_site.is_empty(),
                 summary: crate::site_data::summary(&dir),
@@ -808,6 +821,40 @@ mod tests {
         }
         for k in ["striking", "content_gap", "cannibal", "serp_gap", "low_rpm"] {
             assert!(!ai_ready(&opp(k, "content")), "{k}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod last_update_tests {
+    use super::*;
+    use crate::external::ExternalChange;
+    use crate::site_deploy::DeployRecord;
+
+    #[test]
+    fn last_update_is_when_the_site_content_changed() {
+        let dep = |ts: u64, ok: bool, trigger: &str| DeployRecord { ts, ok, trigger: trigger.into(), ..Default::default() };
+        let ext = |at: u64, kind: &str| ExternalChange { at, kind: kind.into(), author: "N".into(), message: "改首页".into(), ..Default::default() };
+        // 失败的上线不算
+        assert_eq!(last_update(&[dep(30, false, "ops"), dep(20, true, "ops")], &[], &[]), (20, "Pilot 上线".into()));
+        assert_eq!(last_update(&[dep(20, true, "rollback")], &[], &[ext(10, "")]).1, "回滚到之前的版本");
+        assert_eq!(last_update(&[dep(20, true, "ops")], &[], &[ext(25, "")]), (25, "N 提交：改首页".into()));
+        assert_eq!(last_update(&[], &[], &[ext(25, "deploy")]).1, "在别处部署：改首页");
+        assert_eq!(last_update(&[], &[QueueItem { deployed_at: 9, updated_at: 50, ..Default::default() }], &[]).0, 9);
+        assert_eq!(last_update(&[], &[], &[]), (0, String::new()));
+    }
+
+    /// 用真实数据核对：PILOT_DATA=…/com.cligc.pilot cargo test real_last_update -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_last_update() {
+        let root = std::path::PathBuf::from(std::env::var("PILOT_DATA").unwrap());
+        let sites: Vec<Site> = serde_json::from_slice(&std::fs::read(root.join("sites.json")).unwrap()).unwrap();
+        for s in sites {
+            let dir = root.join("sites").join(&s.id);
+            let queue: Vec<QueueItem> = std::fs::read(dir.join("queue.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let (at, by) = last_update(&crate::site_deploy::load_history(&dir), &queue, &crate::external::load(&dir).changes);
+            println!("SITE\t{}\t{at}\t{by}", s.name);
         }
     }
 }

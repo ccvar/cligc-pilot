@@ -49,6 +49,10 @@ fn log_site(state: &AppState, site_id: &str, kind: &str, title: String) {
 
 /// 站点的执行档位跟着所在方案的自主程度走；没托管（你自己运营）＝第 1 档：照常同步数据、找机会、体检，不自动改代码。
 fn set_level(state: &AppState, site_id: &str, level: u8) {
+    // 档位没变就不写：不然保存一次方案，里面几十个站点都算「改过设置」
+    if state.sites.get(site_id).is_ok_and(|s| s.ops.level == level) {
+        return;
+    }
     let _ = state.sites.update(site_id, crate::now_secs(), |s| {
         s.ops.level = level;
         Ok(())

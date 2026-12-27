@@ -8,10 +8,11 @@ import { brainLabel, brainTitle, modelIcon } from './models.js';
 import { launcher } from './launcher.svelte.js';
 import { effortLabel } from '$lib/effortStops';
 import { isNoAccess } from '$lib/friendlyError';
+import { aiByName } from '$lib/aiNames';
 import { num } from '$lib/components/site/fmt';
 
 export type SiteFilter = 'all' | 'attention' | 'unsafe' | 'offline' | 'expiry' | 'failed' | 'links' | 'indexnow' | 'dataerr' | 'down' | 'proposed' | 'nodata';
-export type SiteSort = 'name' | 'active' | 'clicks' | 'change' | 'pending' | 'users' | 'impr' | 'ctr' | 'indexed' | 'revenue';
+export type SiteSort = 'name' | 'updated' | 'clicks' | 'change' | 'pending' | 'users' | 'ai' | 'impr' | 'ctr' | 'indexed' | 'revenue';
 
 /** 点击比前 28 天跌了 20% 以上（且原来至少 20 次）算「流量下滑」。 */
 export function trafficDown(r: SiteRow): boolean {
@@ -28,8 +29,13 @@ export function win(r: SiteRow) {
   const s = r.summary;
   const w = s.wins?.[fleet.days];
   // clicks_base：算涨跌用的本段点击（只算前一段也有数据的来源）
-  if (w) return { users: w.users, users_prev: w.users_prev, clicks: w.clicks, clicks_prev: w.clicks_prev, clicks_base: w.clicks_base ?? w.clicks, impr: w.impressions, trend: w.trend };
-  return { users: s.users ?? 0, users_prev: s.users_prev ?? 0, clicks: s.search_clicks ?? s.gsc_clicks, clicks_prev: s.search_clicks_prev ?? s.gsc_clicks_prev, clicks_base: s.search_clicks ?? s.gsc_clicks, impr: s.search_impressions ?? s.gsc_impressions, trend: s.sessions_trend ?? [] };
+  if (w) return { users: w.users, users_prev: w.users_prev, clicks: w.clicks, clicks_prev: w.clicks_prev, clicks_base: w.clicks_base ?? w.clicks, impr: w.impressions, ai: w.ai ?? 0, ai_prev: w.ai_prev ?? 0, trend: w.trend };
+  return { users: s.users ?? 0, users_prev: s.users_prev ?? 0, clicks: s.search_clicks ?? s.gsc_clicks, clicks_prev: s.search_clicks_prev ?? s.gsc_clicks_prev, clicks_base: s.search_clicks ?? s.gsc_clicks, impr: s.search_impressions ?? s.gsc_impressions, ai: s.ai_sessions ?? 0, ai_prev: s.ai_sessions_prev ?? 0, trend: s.sessions_trend ?? [] };
+}
+/** 悬停说明：从哪几家 AI 来的 */
+export function aiTip(r: SiteRow): string {
+  const by = aiByName(r.summary.wins?.[fleet.days]?.ai_sources ?? []);
+  return by.length ? by.slice(0, 8).map(([k, v]) => `${k} ${num(v)}`).join('\n') : `近 ${fleet.days} 天没有从 AI 点进来的访问`;
 }
 /** 悬停说明：Google、Bing 各自多少（没接或没数据的写明） */
 export function engineTip(r: SiteRow, k: 'clicks' | 'impr' | 'ctr'): string | null {
@@ -240,10 +246,11 @@ function pruneIgnored(rows: SiteRow[]) {
 export function sortRows(rows: SiteRow[], sort: SiteSort, desc: boolean): SiteRow[] {
   const key = (r: SiteRow): number | string =>
     sort === 'name' ? r.name.toLowerCase()
-      : sort === 'active' ? -r.active_at
+      : sort === 'updated' ? -r.updated_at
         : sort === 'clicks' ? -win(r).clicks
           : sort === 'change' ? clicksChange(r)
             : sort === 'users' ? -win(r).users
+              : sort === 'ai' ? -win(r).ai
               : sort === 'impr' ? -win(r).impr
                 : sort === 'ctr' ? -searchCtr(r)
                   : sort === 'indexed' ? -(r.summary.google_pages ?? 0)
@@ -465,6 +472,8 @@ export function initFleet() {
     const un5 = listen('across-changed', soon);
     // 某个站点的数据拉完了（导入后、每天早上、⋯ 里立即同步）：列表上的数字跟着更新
     const un6 = listen('site-data', soon);
+    // 发现了不经 Pilot 的提交 / 部署：「最近更新」跟着变
+    const un8 = listen('external-changed', soon);
     const un7 = listen<Omit<DataSync, 'last_at'>>('site-data-sync', (e) => {
       const was = fleet.sync.queued.length + fleet.sync.running.length;
       fleet.sync = { ...fleet.sync, ...e.payload };
@@ -475,7 +484,7 @@ export function initFleet() {
     // 去终端 / Cloudflare 后台部署完切回来，顺手再找一次没配置的部署
     const onFocus = () => { if (fleet.loaded) void recheckDeploys(); };
     window.addEventListener('focus', onFocus);
-    return () => { for (const u of [un1, un2, un3, un4, un5, un6, un7]) void u.then((f) => f()); window.removeEventListener('focus', onFocus); };
+    return () => { for (const u of [un1, un2, un3, un4, un5, un6, un7, un8]) void u.then((f) => f()); window.removeEventListener('focus', onFocus); };
   });
 }
 
