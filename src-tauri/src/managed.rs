@@ -1629,6 +1629,12 @@ pub fn money_atoms(line: &str) -> Vec<String> {
             out.push(drop_tracking(t.trim_end_matches(['.', ';', ':', '!'])));
         }
     }
+    // 网址里没有推荐词、码写在路径里的邀请链接（https://www.okx.com/join/OK6669）
+    for u in join_links(line) {
+        if !out.contains(&u) {
+            out.push(u);
+        }
+    }
     // data-ref-code="binance" 这类属性：属性名加值
     for (i, _) in line.match_indices("data-ref") {
         let rest = &line[i..];
@@ -1713,15 +1719,13 @@ pub fn money_name_in(lines: &str, last: &str) -> bool {
 
 /// 一个链接是不是推荐链接（见 `money_atoms`），是就返回比较用的写法
 pub fn money_links(href: &str) -> Vec<String> {
-    let mut v: Vec<String> = money_atoms(href).into_iter().filter(|a| a.contains('/')).collect();
+    money_atoms(href).into_iter().filter(|a| a.contains('/')).collect()
+}
+
+/// 一行里的邀请链接（见 `join_link`）；JSON 里转义的引号、Markdown 的 * 也当分隔
+fn join_links(line: &str) -> Vec<String> {
     let seps = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '`' | ',' | '，' | '。' | '）' | '（' | '{' | '}' | '\\' | '*');
-    for t in href.split(seps).filter(|t| join_link(t)) {
-        let t = t.trim_end_matches(['.', ';', ':', '!']).to_string();
-        if !v.contains(&t) {
-            v.push(t);
-        }
-    }
-    v
+    line.split(seps).map(|t| t.trim_end_matches(['.', ';', ':', '!'])).filter(|t| join_link(t)).map(str::to_string).collect()
 }
 
 /// 网址里没有推荐词、码直接写在路径或参数里的邀请链接：`https://www.okx.com/join/OK6669`、`/signup/ABC123`、`?vipCode=abcd`
@@ -4713,6 +4717,23 @@ mod tests {
         assert_eq!(kinds(verdict(&new("去 [这里注册](https://www.okx.com/join?ref=STRANGER) 拿返佣"), &rules(&[]))), vec!["money"]);
         assert!(kinds(verdict(&new("去 [币安注册](/go/binance) 拿返佣"), &rules(known))).is_empty());
         assert!(added_money_atoms(&new("邀请码 ABCD1234 填这里")).iter().any(|a| a.contains("ABCD1234")), "新文件的推荐原子也要进 known 的计算");
+    }
+
+    #[test]
+    fn invite_links_without_a_referral_word_count_as_referrals() {
+        let rules = |k: &'static [String]| Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: k, generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let d = |file: &str, minus: &str, plus: &str| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-{minus}\n+{plus}\n");
+        let money = |diff: &str, k| verdict(diff, &rules(k)).iter().any(|b| b.kind == "money");
+        let (ours, theirs) = ("[注册](https://www.okx.com/join/OK6669)", "[注册](https://www.okx.com/join/THEIRS)");
+        assert!(money(&d("src/content/a.md", ours, theirs), &[]));
+        assert!(money(&d("src/data/a.json", "\"x\"", "\"html\": \"<a href=\\\"https://www.okx.com/join/THEIRS\\\">x</a>\""), &[]));
+        // 站里本来就有的、只改旁边的说法、普通注册页和费率页：不算
+        let known: &'static [String] = Box::leak(vec!["https://www.okx.com/join/OK6669".to_string()].into_boxed_slice());
+        assert!(!money(&d("src/content/a.md", "x", ours), known));
+        assert!(!money(&d("src/content/a.md", ours, &format!("去欧易{ours}")), &[]));
+        for u in ["https://accounts.binance.com/zh-CN/register/business", "https://www.okx.com/zh-hans/fees", "https://www.bybit.com/en/register", "https://example.com/a/b"] {
+            assert!(money_atoms(&format!("[x]({u})")).is_empty(), "{u}");
+        }
     }
 
     #[test]
