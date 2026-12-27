@@ -13,7 +13,12 @@ fn ctx(app: &tauri::AppHandle) -> Ctx {
 #[tauri::command]
 pub fn site_queue(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<QueueItem>, String> {
     state.sites.get(&id)?;
-    Ok(site_ops::load_queue(&state.sites.data_dir(&id)))
+    let mut q = site_ops::load_queue(&state.sites.data_dir(&id));
+    let rest = crate::page_guard::resting(&q, crate::now_secs());
+    for i in q.iter_mut() {
+        i.waiting = crate::page_guard::wait_note(i, &rest);
+    }
+    Ok(q)
 }
 
 /// 手动把一个机会放进待处理队列（驳回过的也可以重新放进来）。

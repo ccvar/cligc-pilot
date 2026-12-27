@@ -319,6 +319,7 @@
         {#each splitEvidence(i.opp.evidence) as part, n (n)}<dt>{part.k}</dt><dd>{part.v}</dd>{/each}
       </dl>
       {#if i.opp.evidence.length > 90}<button class="link-btn ev-more" onclick={() => flipEv(i.id)}>{openEv.has(i.id) ? '收起' : '展开全文'}</button>{/if}
+      {#if i.waiting}<p class="it-expect"><Icon name="clock" size={11} />{i.waiting}<span class="faint">（想现在改可以手动点）</span></p>{/if}
       {#if i.opp.expect_note}<p class="it-expect"><Icon name="target" size={11} />预期：{i.opp.expect_note}<span class="faint">（上线 4 周后按数据对比）</span></p>{/if}
       {#if i.ai_summary || i.files?.length}
         <button class="how-t" class:open={openWhy.has(i.id)} onclick={() => toggleWhy(i.id)} aria-expanded={openWhy.has(i.id)}>

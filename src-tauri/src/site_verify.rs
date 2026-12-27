@@ -415,7 +415,7 @@ fn lower_find(hay: &str, needle: &str, from: usize) -> Option<usize> {
     hay.get(from..)?.to_ascii_lowercase().find(needle).map(|i| i + from)
 }
 
-fn html_title(html: &str) -> String {
+pub(crate) fn html_title(html: &str) -> String {
     let Some(a) = lower_find(html, "<title", 0) else { return String::new() };
     let Some(gt) = html[a..].find('>') else { return String::new() };
     let start = a + gt + 1;
@@ -672,7 +672,7 @@ fn gunzip_text(b: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn decode(s: &str) -> String {
+pub(crate) fn decode(s: &str) -> String {
     let s = s
         .replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ")
         .replace("&#8217;", "'").replace("&rsquo;", "'").replace("&#8216;", "'").replace("&lsquo;", "'")
@@ -783,7 +783,7 @@ pub fn page_sig(html: &str) -> u64 {
 }
 
 /// 一段文字够不够当对照：够长（8 个汉字，或 5 个词以上的外文）、不是网址。
-fn distinctive(cut: &str) -> bool {
+pub(crate) fn distinctive(cut: &str) -> bool {
     let cjk = cut.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).count();
     let words = cut.split_whitespace().count();
     // 带 @ 的不要：Cloudflare 的邮箱保护会把页面上的邮箱地址换成别的字
@@ -848,7 +848,7 @@ pub fn snippets_from_build(pages: &[(String, String, bool)], added: &str) -> Vec
 }
 
 /// 页面拆成一句一句：标题、描述、每个块里的文字按标点断开。太长的只取开头一截（对照时是在页面文字里找这一截）。
-fn sentences(html: &str) -> Vec<String> {
+pub(crate) fn sentences(html: &str) -> Vec<String> {
     format!("{}\n{}\n{}", html_title(html), meta_content(html, "description"), html_text(html, true))
         .split(|c: char| c == '\n' || "，。；：！？,.;:!?（）()「」“”\"".contains(c))
         .map(|seg| seg.trim().chars().take(40).collect::<String>().trim().to_string())

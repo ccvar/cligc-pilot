@@ -408,6 +408,8 @@ export interface OpsItem {
   also?: Opportunity[];
   /** open | working | proposed | merged | deployed | dismissed | rolled_back | failed */
   status: string;
+  /** 这一页的标题或主题刚改过，要等一阵才做：说明等到哪天（空＝不用等） */
+  waiting?: string;
   created_at: number;
   updated_at: number;
   conv_id: string;

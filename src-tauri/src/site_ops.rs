@@ -761,6 +761,21 @@ pub struct QueueItem {
     /// 你点「没问题」清掉提醒后，靠它不再挂回来
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub index_warned: String,
+    /// 这次上线让哪些页面的标题、描述、H1 或主题变了（路径，见 page_guard）：这些页面 28 天内不再改这些
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub core_pages: Vec<String>,
+    /// `core_pages` 比过了（早先上线的没有，按任务类型推断）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub core_checked: bool,
+    /// 动到了不该动的标题，已经交回 AI 改回去过一次（只改一次）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub core_fixed: bool,
+    /// 你自己点「让 AI 改」的：还在休整的页面也照你说的改
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_you: bool,
+    /// 还要等一阵才做的原因，只在给界面时现算（ops_cmds::site_queue），不存
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waiting: String,
     /// 上次失败的原因，重做时交给 AI。
     #[serde(default)]
     pub retry_note: String,
