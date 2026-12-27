@@ -207,9 +207,9 @@ pub fn to_blame(i: &QueueItem, q: &[QueueItem]) -> bool {
     near.is_empty() || (titled_on(i, &page) && !near.iter().any(|o| titled_on(o, &page)))
 }
 
-/// 修上线问题的任务不受限制
+/// 修上线问题的、你自己写的任务不受限制（你说要改就改）
 pub fn exempt(i: &QueueItem) -> bool {
-    matches!(i.opp.kind.as_str(), "followup" | "deploy_fix")
+    matches!(i.opp.kind.as_str(), "followup" | "deploy_fix") || i.opp.source == "manual"
 }
 
 /// 这条改动最近一次让标题变的时间：上线；上线超过一天才回滚的，回滚又变了一次，从回滚算。
@@ -289,7 +289,7 @@ pub fn wait_until(i: &QueueItem, g: &Guards) -> Option<u64> {
 }
 
 fn wait(i: &QueueItem, g: &Guards) -> Option<(u64, u64)> {
-    if i.status != "open" || !opps(i).all(retitles) {
+    if i.status != "open" || exempt(i) || !opps(i).all(retitles) {
         return None;
     }
     let rest: Option<Vec<(u64, u64)>> = intended(i).iter().map(|p| g.get(p)?.rest.as_ref().map(|r| (r.since, r.until))).collect();
@@ -304,7 +304,7 @@ fn healthy(g: &Guard) -> bool {
 /// 只改标题的任务，要改的页面现在都不该动（休整，或点击正常）：先不做
 pub fn waits(i: &QueueItem, g: &Guards) -> bool {
     let want = intended(i);
-    i.status == "open" && opps(i).all(retitles) && !want.is_empty() && want.iter().all(|p| g.get(p).is_some_and(|x| x.rest.is_some() || healthy(x)))
+    i.status == "open" && !exempt(i) && opps(i).all(retitles) && !want.is_empty() && want.iter().all(|p| g.get(p).is_some_and(|x| x.rest.is_some() || healthy(x)))
 }
 
 /// 这个机会只是改一个点击正常的页面的标题：不用排
@@ -813,6 +813,10 @@ mod tests {
         let b = |p: &str| vec![Change { page: p.into(), what: format!("{BODY} 60%"), was: String::new(), guess: false }];
         assert_eq!(hits(&content, &b("/x"), &g, &e), Hits::default());
         assert_eq!(hits(&content, &b("/top"), &g, &e).top.len(), 1);
+        // 你自己写的任务：说改就改，不拦也不往后排
+        let mut own = item("plan", "meta", "https://a.com/top", "open", 0);
+        own.opp.source = "manual".into();
+        assert!(hits(&own, &c("/top"), &g, &e) == Hits::default() && !waits(&own, &g));
         // 没比出来、按任务猜的：不当成动了，也不记成改过；这次允许改的才记
         let guess = vec![Change { guess: true, ..c("/x").remove(0) }, Change { guess: true, ..c("/free").remove(0) }];
         assert_eq!(hits(&content, &guess, &g, &e), Hits::default());

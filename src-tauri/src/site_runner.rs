@@ -2668,10 +2668,12 @@ async fn content_apply(ctx: &Ctx, site: &Site, job: &Job, item_id: &str) -> Resu
     let (applied, ok) = content_runs(&cs, &repo, &wt, &docs, &item.head_sha, true, job).await;
     let written: Vec<String> = applied.iter().filter(|r| r.ok).map(|r| r.file.clone()).collect();
     runs.extend(applied);
+    let snapshot = data_before(&site_dir, site, &item);
     site_ops::update_item(&site_dir, item_id, now(), |i| {
         i.content_runs = runs.clone();
         if ok {
             i.content_applied_at = now();
+            snapshot(i);
         }
     })?;
     ctx.emit_queue(&site.id);
@@ -4592,20 +4594,28 @@ fn stopped_before_upload(e: &str) -> bool {
     ["安装依赖失败", "构建失败", "检查没通过"].iter().any(|p| e.starts_with(p))
 }
 
+/// 这一页上线前的搜索数据，记到条目上，4 周后复盘时比
+fn data_before(site_dir: &Path, site: &Site, item: &QueueItem) -> impl Fn(&mut QueueItem) {
+    let (page, query) = (&item.opp.page, &item.opp.expect_query);
+    let clicks = (!page.is_empty()).then(|| crate::page_guard::Search::load(site_dir, &site.domain).clicks(page));
+    let (before, before_query, before_site) = (page_snapshot(site_dir, page), query_snapshot(site_dir, query, page), site_snapshot(site_dir));
+    move |i| {
+        i.before = before.clone();
+        i.before_query = before_query.clone();
+        i.before_site = Some(before_site.clone());
+        i.before_clicks = clicks;
+    }
+}
+
 /// 合并完记下合并提交和上线前的数据快照（之后对比效果用）。
 fn mark_merged(ctx: &Ctx, site: &Site, item: &QueueItem, merge_sha: &str, auto: bool) -> Result<(), String> {
     let site_dir = ctx.site_dir(&site.id);
-    let before = page_snapshot(&site_dir, &item.opp.page);
-    let before_clicks = (!item.opp.page.is_empty()).then(|| crate::page_guard::Search::load(&site_dir, &site.domain).clicks(&item.opp.page));
-    let (before_query, before_site) = (query_snapshot(&site_dir, &item.opp.expect_query, &item.opp.page), Some(site_snapshot(&site_dir)));
+    let snapshot = data_before(&site_dir, site, item);
     site_ops::update_item(&site_dir, &item.id, now(), |i| {
         i.status = "merged".into();
         i.merge_sha = merge_sha.to_string();
         i.auto = auto;
-        i.before = before.clone();
-        i.before_query = before_query.clone();
-        i.before_site = before_site.clone();
-        i.before_clicks = before_clicks;
+        snapshot(i);
     })?;
     Ok(())
 }
@@ -5216,7 +5226,6 @@ async fn report(ctx: &Ctx, site: &Site, job: &Job) -> Result<String, String> {
     Ok("周报已生成".into())
 }
 
-/// 复盘结论：点击或点击率提升 ≥10% 为正面，点击下降 ≥15% 为负面。
 /// 复盘的输入：这条改动上线时和 4 周后的数据。
 pub struct ReviewInput<'a> {
     /// 看哪个指标：ctr / position / impressions / clicks / health
@@ -5254,8 +5263,6 @@ fn pct(v: f64) -> String {
     if p == 0.0 { "持平".into() } else { format!("{}{p:.0}%", if p > 0.0 { "+" } else { "" }) }
 }
 
-/// 按这条改动的预期指标复盘，返回（结论 positive / neutral / negative，给人看的说明）。
-/// 底线：页面点击扣掉站里其它页面的变化后明显下跌（见 `click_drop`），不管看什么都是负面。
 /// 点击明显掉了：返回按站里其它页面的走势本来该有的点击。
 /// 至少跌 15%，而且超出正常波动（两倍标准差：10 次要掉到 3 次以下，20 次掉到 11 次，100 次掉到 80 次），
 /// 不然 5 → 4、14 → 9 这种波动也会被当成下跌而回滚。改动前不到 10 次点击的看不出来
@@ -5269,6 +5276,8 @@ fn click_drop([before, after]: [(f64, f64); 2]) -> Option<f64> {
     (usual - after.0 >= (usual * 0.15).max(2.0 * usual.sqrt())).then_some(usual)
 }
 
+/// 按这条改动的预期指标复盘，返回（结论 positive / neutral / negative，给人看的说明）。
+/// 底线：页面点击扣掉站里其它页面的变化后明显下跌（见 `click_drop`），不管看什么都是负面。
 pub fn judge_expect(r: &ReviewInput) -> (&'static str, String) {
     let site_clicks = r.site_before.map(|s| rel(r.site_after.clicks, s.clicks)).unwrap_or(0.0);
     let site_impr = r.site_before.map(|s| rel(r.site_after.impressions, s.impressions)).unwrap_or(0.0);
