@@ -21,6 +21,7 @@
   import HistoryBoard from './HistoryBoard.svelte';
   import SitePicker from './SitePicker.svelte';
   import DeployMark from './DeployMark.svelte';
+  import { privacy, setPrivacy } from '$lib/state/privacy.svelte.js';
   import FleetSummary from './FleetSummary.svelte';
   import { usd } from '$lib/state/growth.svelte.js';
 
@@ -192,7 +193,7 @@
   <div class="tab-tools">
     <!-- 统计时间段和不常用的批量操作（立即同步数据、重新检查健康）都收在 ⋯ 里 -->
     <span class="pop-wrap">
-      <button class="ic-btn ic-more" class:on={moreOpen} onclick={() => (moreOpen = !moreOpen)} aria-label="更多操作" aria-haspopup="menu" aria-expanded={moreOpen} data-tip={moreOpen ? null : `统计时间段（现在近 ${D} 天）、立即同步数据、重新检查健康`}>{#if syncLeft || fleet.sync.health}<span class="spin"></span>{:else}<Icon name="more" size={16} />{/if}</button>
+      <button class="ic-btn ic-more" class:on={moreOpen} class:pv={privacy.on} onclick={() => (moreOpen = !moreOpen)} aria-label="更多操作" aria-haspopup="menu" aria-expanded={moreOpen} data-tip={moreOpen ? null : `统计时间段（现在近 ${D} 天）、脱敏显示${privacy.on ? '（开着）' : ''}、立即同步数据、重新检查健康`}>{#if syncLeft || fleet.sync.health}<span class="spin"></span>{:else}<Icon name="more" size={16} />{/if}</button>
       {#if moreOpen}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <span class="pop-mask" onclick={() => (moreOpen = false)}></span>
@@ -206,6 +207,9 @@
               <small data-tip={`${endsTip}\n各家数据出得有早有晚，Google 最近一两天的数字过后还会补上来；「已编入」不随时间段变`}>截至 {md(endLabel)}，涨跌和再往前 {D} 天比{#if partialPrev}；有的站再往前的数据不全，就先不显示涨跌{/if}</small>
             </span>
           {/if}
+          <button role="menuitemcheckbox" aria-checked={privacy.on} onclick={() => { moreOpen = false; setPrivacy(!privacy.on); }}>
+            <Icon name={privacy.on ? 'eye-off' : 'eye'} size={14} /><span><b>{privacy.on ? '关闭脱敏显示' : '脱敏显示'}</b><small>{privacy.on ? '正在遮住域名中间几位，点一下恢复' : '整个 Pilot 的域名只露头尾，方便截图分享；对话、代码、终端里的不遮'}</small></span>
+          </button>
           <button role="menuitem" disabled={syncLeft > 0} onclick={() => { moreOpen = false; void syncAllData(); }}>
             <Icon name="refresh" size={14} /><span><b>立即同步所有站点数据</b><small>{syncLeft ? `正在同步，还剩 ${syncLeft} 个站点` : `${fleet.sync.last_at ? `上次 ${ago(fleet.sync.last_at)}；` : ''}每天早上 7 点会自动同步`}</small></span>
           </button>
@@ -349,7 +353,7 @@
   .tab-tools { display: flex; align-items: center; gap: 4px; padding-bottom: 2px; }
   .pop-wrap { position: relative; display: inline-flex; }
   /* 低频入口：平时淡一点，悬停 / 打开时再深 */
-  .tab-tools .ic-more { width: 28px; height: 28px; margin-right: -8px; color: var(--faint); } /* 三个点贴齐右边，悬停底色照样左右对称 */
+  .tab-tools .ic-more { position: relative; width: 28px; height: 28px; margin-right: -8px; color: var(--faint); } /* 三个点贴齐右边，悬停底色照样左右对称 */
   .tab-tools .ic-more:hover:not(:disabled), .tab-tools .ic-more.on { color: var(--text); }
   /* ⋯ 菜单顶部：统计时间段（两段切换）+ 截至哪天，下面一条线再接批量操作 */
   .range-sec { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px 10px; margin-bottom: 2px; border-bottom: 1px solid var(--border); }
@@ -360,6 +364,8 @@
   .pop .rseg button.on { background: var(--card); color: var(--text); font-weight: 550; box-shadow: 0 1px 2px rgba(0, 0, 0, .08); }
   .range-sec small { font-size: 11px; color: var(--faint); }
   .ic-more.on { background: var(--su-hover); color: var(--text); }
+  /* 脱敏显示开着：⋯ 右上角一个小绿点 */
+  .ic-more.pv::after { content: ''; position: absolute; top: 4px; right: 3px; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
   .pop-mask { position: fixed; inset: 0; z-index: 30; }
   .pop { position: absolute; right: 0; top: calc(100% + 6px); z-index: 31; width: max-content; min-width: 200px; max-width: 280px; box-sizing: border-box; padding: 4px; border: 1px solid var(--border); border-radius: 12px; background: var(--card); box-shadow: 0 12px 32px rgba(0, 0, 0, .12); display: flex; flex-direction: column; gap: 2px; }
   .pop button { display: flex; align-items: flex-start; gap: 8px; padding: 7px 10px 7px 8px; border: none; border-radius: 8px; background: none; font: inherit; text-align: left; color: var(--text); cursor: pointer; }

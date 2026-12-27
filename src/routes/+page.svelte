@@ -37,6 +37,7 @@
   import ManagedConsole from '$lib/components/site/ManagedConsole.svelte';
   import { initManaged } from '$lib/state/managed.svelte.js';
   import { initBackground, initAppMenu } from '$lib/state/background.svelte.js';
+  import { initPrivacy } from '$lib/state/privacy.svelte.js';
   import { initGrowth } from '$lib/state/growth.svelte.js';
   import { phone, initPhone } from '$lib/state/phone.svelte.js';
   import { initSuggest } from '$lib/state/suggest.svelte.js';
@@ -100,6 +101,7 @@
   initManaged();
   initBackground();
   initGrowth();
+  initPrivacy();
   initNav();
   initAppMenu();
   initPhone();
@@ -429,6 +431,8 @@
   .upd-toast-bar > span { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width .2s ease; }
   /* ---- 主区 ---- */
   .main { flex: 1; position: relative; display: flex; flex-direction: column; min-width: 0; padding-top: 0; }
+  /* 脱敏显示：输入框里的域名显示成圆点 */
+  :global(.pv-hide) { -webkit-text-security: disc; }
   /* 吐司：pre-wrap 让「——详情——」多行错误可读；err 形态限高可滚动（安装失败输出末尾等） */
   .flash { position: fixed; top: 40px; left: 50%; transform: translateX(-50%); z-index: 1200; background: #14231a; color: #fff; padding: 9px 16px; border-radius: 10px; font-size: 13px; box-shadow: var(--shadow); max-width: 70%; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-app-region: no-drag; }
   .flash.err { max-height: 42vh; overflow-x: hidden; overflow-y: auto; }

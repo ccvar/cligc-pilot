@@ -43,7 +43,8 @@
 
 <svelte:window onkeydown={onKeydown} />
 
-<div class="confirm-layer" role="presentation">
+<!-- data-no-mask：脱敏显示时确认框照样写真实站点名，免得删错、断错 -->
+<div class="confirm-layer" role="presentation" data-no-mask>
   <button class="confirm-backdrop" type="button" aria-label="关闭确认框" onclick={onCancel}></button>
   <dialog open class="confirm-card" role="alertdialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
     <div class="confirm-head">

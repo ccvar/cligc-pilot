@@ -410,7 +410,7 @@
   {@const compact=(!draft || !grown[id||'main']) && !draft.includes('\n') && !attachments.length && !(queued && queued.convId===activeConvId) && !uploading}
   {@const dropKey=id||'main'}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="thread" use:paneScroll={scoped?id:''} onscroll={(e)=>{if(!scoped)onThreadScroll(e);}}
+  <div class="thread" data-no-mask use:paneScroll={scoped?id:''} onscroll={(e)=>{if(!scoped)onThreadScroll(e);}}
     ondragover={(e)=>dropOver(e,dropKey)} ondragleave={()=>dropLeave(dropKey)} ondrop={(e)=>dropFiles(e,dropKey,scoped,id)}>
     <div class="thread-inner" >
       {#each messages as m, i (messageKey[i])}
