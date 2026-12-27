@@ -3244,7 +3244,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 49;
+pub const RULES_V: u32 = 50;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3476,10 +3476,14 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
             changed += f.added.len() + f.removed.len() - article_lines;
             new_lines += article_lines;
         }
-        money_out.extend(f.removed.iter().filter(|r| touches_money(r)).map(|r| (file.clone(), r.clone())));
-        // 新文件里的推荐内容也要查（新文章最容易把别人的推荐码带出来）：站点本来就有的链接 / 码（known）不算
-        let fresh = |a: &String| touches_money(a) && (!f.new_file || money_atoms(a).iter().any(|at| !rules.known.contains(at)));
-        money_in.extend(f.added.iter().filter(|a| fresh(a)).map(|a| (file.clone(), a.clone())));
+        // 测试代码里的推荐链接是编来验证页面的（cexqa 的 https://mexc.example/r/ref），访客看不到；页面真换了推荐内容，会在页面 / 代码那个文件里查到
+        let hidden = test_source(file) && !is_page_file(file);
+        if !hidden {
+            money_out.extend(f.removed.iter().filter(|r| touches_money(r)).map(|r| (file.clone(), r.clone())));
+            // 新文件里的推荐内容也要查（新文章最容易把别人的推荐码带出来）：站点本来就有的链接 / 码（known）不算
+            let fresh = |a: &String| touches_money(a) && (!f.new_file || money_atoms(a).iter().any(|at| !rules.known.contains(at)));
+            money_in.extend(f.added.iter().filter(|a| fresh(a)).map(|a| (file.clone(), a.clone())));
+        }
         // .json 数据文件：不是页面也不算 data 文件，但字符串里的内部用语一样会上线
         let jsonish = file.ends_with(".json") && !data;
         let page = is_page_file(file) || data || jsonish;
@@ -4587,6 +4591,22 @@ mod tests {
         assert_eq!(kinds(verdict(&new("去 [这里注册](https://www.okx.com/join?ref=STRANGER) 拿返佣"), &rules(&[]))), vec!["money"]);
         assert!(kinds(verdict(&new("去 [币安注册](/go/binance) 拿返佣"), &rules(known))).is_empty());
         assert!(added_money_atoms(&new("邀请码 ABCD1234 填这里")).iter().any(|a| a.contains("ABCD1234")), "新文件的推荐原子也要进 known 的计算");
+    }
+
+    #[test]
+    fn made_up_referrals_in_tests_are_not_site_referrals() {
+        let rules = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let d = |file: &str, minus: &str, plus: &str| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-{minus}\n+{plus}\n");
+        let money = |diff: &str| verdict(diff, &rules).iter().any(|b| b.kind == "money");
+        let line = "\t\t\tex.ReferralURL = \"https://mexc.example/r/ref\"";
+        // cexqa 的 tradingfees_test.go：测试里编的推荐链接不拦；同一行写进页面代码、放在 test 目录下的页面里照样拦
+        assert!(!money(&d("internal/site/tradingfees_test.go", "\tx", line)));
+        assert!(!money(&d("src/lib/links.test.ts", "x", "const u = 'https://www.okx.com/join?ref=ABCD'")));
+        assert!(money(&d("internal/site/tradingfees.go", "\tx", line)));
+        assert!(money(&d("src/content/test/a.md", "x", "[注册](https://www.okx.com/join?ref=STRANGER)")));
+        // 页面里删掉的推荐链接，不能因为测试里写着同一个就当成只是挪了位置
+        let link = "<a href=\"https://www.okx.com/join?ref=ABCD\">注册</a>";
+        assert!(money(&(d("web/okx.html", link, "x") + &d("web/okx_test.go", "x", link))));
     }
 
     #[test]
