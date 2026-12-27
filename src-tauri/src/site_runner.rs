@@ -2328,7 +2328,7 @@ async fn core_changes(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, 
     // 标题是模板拼出来的，在源码里对不上：任务就是改标题的，按改了算
     for page in pg::intended(item).into_iter().filter(|p| !fresh.contains(p)) {
         if !got.iter().any(|c| c.page == page) {
-            got.push(pg::Change { page, what: "标题或描述".into(), was: String::new() });
+            got.push(pg::Change { page, what: "标题或描述".into(), was: String::new(), guess: true });
         }
     }
     got
@@ -3163,17 +3163,20 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     // 标题、主题改得太勤或动了排名靠前的页面（见 page_guard）：按结果比，不看任务怎么写的
     if built.is_ok() && !job.canceled() {
         let changes = core_changes(ctx, site, item, &out_dir, &diff).await;
-        let pages: Vec<String> = changes.iter().filter(|c| c.titled()).map(|c| c.page.clone()).take(500).collect();
+        let queue = site_ops::load_queue(&site_dir);
+        let guards = crate::page_guard::load(&ctx.state().data_dir, &site_dir, &site.domain, &queue, now());
+        // 「你自己点的」、改过几次都以队列里的为准
+        let current = queue.iter().find(|i| i.id == item.id).unwrap_or(item);
+        let pages = crate::page_guard::titled_pages(current, &changes, &guards);
         let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| {
             i.core_pages = pages.clone();
             i.core_was = changes.iter().filter(|c| !c.was.is_empty()).take(500).map(|c| (c.page.clone(), c.was.clone())).collect();
             i.core_checked = true;
         });
-        let guards = crate::page_guard::load(&ctx.state().data_dir, &site_dir, &site.domain, &site_ops::load_queue(&site_dir), now());
-        let hits = crate::page_guard::hits(item, &changes, &guards, &crate::page_guard::Edits::of(&diff));
+        let hits = crate::page_guard::hits(current, &changes, &guards, &crate::page_guard::Edits::of(&diff));
         let undo = hits.undo();
         let auto = level >= 5 && !hold;
-        if !undo.is_empty() && auto && item.core_fixes < 2 && !job.canceled() {
+        if !undo.is_empty() && auto && current.core_fixes < 2 && !job.canceled() {
             job.line(&format!("动到了先不该动的标题或主题，交回 AI 改回去：{}", undo.iter().take(3).cloned().collect::<Vec<_>>().join("；")));
             site_ops::update_item(&site_dir, &item.id, now(), |i| i.core_fixes += 1)?;
             fix_round(ctx, site, job, item, &wt, crate::page_guard::undo_message(&item.opp.title, &undo), "把标题改回去", "ops: keep titles").await?;
@@ -3183,7 +3186,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             if list.is_empty() {
                 continue;
             }
-            let tried = if item.core_fixes > 0 { "，AI 改过两次还有" } else { "" };
+            let tried = if current.core_fixes > 0 { format!("，AI 改过 {} 次还有", current.core_fixes) } else { String::new() };
             let more = if list.len() > 3 { format!(" 等 {} 页", list.len()) } else { String::new() };
             let text = format!("{why}：{}{more}{tried}", list.iter().take(3).cloned().collect::<Vec<_>>().join("；"));
             if auto && std::ptr::eq(list, &hits.rest) {
@@ -4593,7 +4596,7 @@ fn stopped_before_upload(e: &str) -> bool {
 fn mark_merged(ctx: &Ctx, site: &Site, item: &QueueItem, merge_sha: &str, auto: bool) -> Result<(), String> {
     let site_dir = ctx.site_dir(&site.id);
     let before = page_snapshot(&site_dir, &item.opp.page);
-    let before_clicks = crate::page_guard::Search::load(&site_dir, &site.domain).clicks(&item.opp.page).filter(|_| !item.opp.page.is_empty());
+    let before_clicks = (!item.opp.page.is_empty()).then(|| crate::page_guard::Search::load(&site_dir, &site.domain).clicks(&item.opp.page));
     let (before_query, before_site) = (query_snapshot(&site_dir, &item.opp.expect_query, &item.opp.page), Some(site_snapshot(&site_dir)));
     site_ops::update_item(&site_dir, &item.id, now(), |i| {
         i.status = "merged".into();
@@ -5261,7 +5264,7 @@ fn click_drop([before, after]: [(f64, f64); 2]) -> Option<f64> {
         return None;
     }
     // 其它页面也在跌才往下调；其它页面太少点击时走势不可信
-    let trend = if before.1 >= 20.0 { (after.1 / before.1).min(1.0) } else { 1.0 };
+    let trend = if before.1 >= 10.0 { (after.1 / before.1).min(1.0) } else { 1.0 };
     let usual = before.0 * trend;
     (usual - after.0 >= (usual * 0.15).max(2.0 * usual.sqrt())).then_some(usual)
 }
@@ -5282,11 +5285,16 @@ pub fn judge_expect(r: &ReviewInput) -> (&'static str, String) {
             ([(pb.clicks, site.0 - pb.clicks), (pa.clicks, site.1 - pa.clicks)], "Google")
         }
     };
-    if let Some(usual) = click_drop(clicks) {
+    // 整站一次点击都没有了：多半是数据断了，不当成这次改坏的
+    if let Some(usual) = click_drop(clicks).filter(|_| clicks[1].0 + clicks[1].1 > 0.0) {
         return ("negative", format!("{from}点击 {:.0} → {:.0}，按站里其它页面的走势应该有 {usual:.0} 次，明显下跌", clicks[0].0, clicks[1].0));
     }
     if r.metric == "health" {
         return ("neutral", format!("看体检：技术修复不按搜索流量判断，体检里这个问题没再出现就算修好（点击 {:.0} → {:.0}）", pb.clicks, pa.clicks));
+    }
+    if let (Some([b, a]), true) = (r.clicks, pb.impressions == 0.0) {
+        let up = a.0 - b.0 >= (b.0 * 0.15).max(2.0 * b.0.sqrt());
+        return (if up { "positive" } else { "neutral" }, format!("上线时在 Google 还没有展现，看 Google 和 Bing 合计点击：{:.0} → {:.0}", b.0, a.0));
     }
     let (b, a, label) = match (r.query_before, r.query_after) {
         (Some(qb), Some(qa)) if !r.query.is_empty() => (qb, qa, format!("查询词「{}」", r.query)),
@@ -5315,11 +5323,12 @@ async fn review(ctx: &Ctx, site: &Site, job: &Job) -> Result<String, String> {
     let qp: Vec<crate::site_data::Row> = crate::site_data::read_json(&cache, "gsc_query_page.json");
     let site_after = site_snapshot(&site_dir);
     let search = crate::page_guard::Search::load(&site_dir, &site.domain);
+    let queue = site_ops::load_queue(&site_dir);
     let t = now();
     // 上线满 28 天（近 28 天窗口全部落在上线之后）才复盘；60 天后不再补。新页面上线时没有数据，也复盘。
     let items: Vec<QueueItem> = site_ops::load_queue(&site_dir)
         .into_iter()
-        .filter(|i| i.status == "deployed" && i.review.is_empty() && (i.before.is_some() || !i.new_pages.is_empty() || i.opp.change == "new_content") && t.saturating_sub(i.deployed_at) >= 28 * DAY + 3 * DAY && t.saturating_sub(i.deployed_at) <= 60 * DAY)
+        .filter(|i| i.status == "deployed" && i.review.is_empty() && (crate::page_guard::had_data(i) || !i.new_pages.is_empty() || i.opp.change == "new_content") && t.saturating_sub(i.deployed_at) >= 28 * DAY + 3 * DAY && t.saturating_sub(i.deployed_at) <= 60 * DAY)
         .collect();
     let mut state = load_state(&site_dir);
     let mut lines = Vec::new();
@@ -5328,7 +5337,7 @@ async fn review(ctx: &Ctx, site: &Site, job: &Job) -> Result<String, String> {
     let mut downgraded_stamp = false;
     for i in &items {
         // 新页面按「有没有被搜到」判，不按点击涨跌；写新内容的任务就算填了已有页面网址也算新页面
-        let is_new = i.before.is_none() || !i.new_pages.is_empty() || i.opp.change == "new_content";
+        let is_new = !crate::page_guard::had_data(i) || !i.new_pages.is_empty() || i.opp.change == "new_content";
         let page = if i.opp.page.starts_with("https://") { i.opp.page.clone() } else { i.new_pages.first().cloned().unwrap_or_default() };
         let before = i.before.clone().unwrap_or_default();
         let after = by_page.get(page.as_str()).map(|r| (*r).clone()).unwrap_or_default();
@@ -5345,22 +5354,25 @@ async fn review(ctx: &Ctx, site: &Site, job: &Job) -> Result<String, String> {
             query_after: query_after.as_ref(),
             site_before: i.before_site.as_ref(),
             site_after: &site_after,
-            clicks: i.before_clicks.zip(search.clicks(&page)).map(|(b, a)| [b, a]),
+            clicks: i.before_clicks.as_ref().map(|b| crate::page_guard::both(b, &search.clicks(&page)).unwrap_or_default()),
             new_queries: qp.iter().filter(|r| r.key2 == page).count(),
         });
+        // 前后一个月里这一页还改过别的，分不清是哪次的：不回滚、不算到这一类改动头上
+        let blame = verdict != "negative" || crate::page_guard::to_blame(i, &queue);
+        let note = if blame { note } else { format!("{note}；这一页前后 28 天还有别的改动，分不清是哪次造成的，没有自动回滚") };
         let note = if i.opp.expect_note.is_empty() { note } else { format!("{note}（预期：{}）", i.opp.expect_note) };
         facts.push(format!("- {}｜{}｜{}", i.opp.title, match verdict { "positive" => "有效", "negative" => "负面", _ => "持平" }, note));
         // 降档按任务的改动类型记（和自动上线判定用的是同一套词：meta / content / new_content…）
         let kind = i.opp.change.clone();
         let neg = state.negatives.entry(kind.clone()).or_insert(0);
-        if verdict == "negative" {
+        if verdict == "negative" && blame {
             *neg += 1;
             if *neg >= 2 && !kind.is_empty() && !downgraded.contains(&kind) {
                 downgraded.push(kind.clone());
                 downgraded_stamp = true;
                 lines.push(format!("「{}」类改动连续负面，已在该站自动降到第 3 档", crate::site_ops::kind_label(&kind)));
             }
-        } else {
+        } else if verdict != "negative" {
             *neg = 0;
         }
         site_ops::update_item(&site_dir, &i.id, t, |x| {
@@ -5372,7 +5384,7 @@ async fn review(ctx: &Ctx, site: &Site, job: &Job) -> Result<String, String> {
         lines.push(format!("{}：{}（{note}）", i.opp.title, match verdict { "positive" => "正面", "negative" => "负面", _ => "持平" }));
         // 全托管：效果负面的自动改动直接回滚，并记一笔。
         // 新页面不自动回滚：回滚等于把已经收录的页面删掉（404、没有跳转），比流量没涨糟得多
-        if verdict == "negative" && site.ops.level >= 5 && i.auto && !is_new {
+        if verdict == "negative" && blame && site.ops.level >= 5 && i.auto && !is_new {
             match rollback(ctx, site, job, &i.id).await {
                 Ok(_) => log_item(ctx, site, "rolled_back", i, &format!("效果复盘负面（{note}），已自动回滚")),
                 Err(e) => log_item(ctx, site, "failed", i, &format!("效果负面，自动回滚失败：{e}")),
@@ -7219,6 +7231,7 @@ mod tests {
         // Google 上没点击、点击都来自 Bing 的页面也看得出掉没掉
         let drop = |c| judge_expect(&ReviewInput { clicks: Some(c), ..base("ctr") }).0 == "negative";
         assert!(drop([(12.0, 100.0), (3.0, 100.0)]) && drop([(40.0, 5.0), (20.0, 1.0)]));
+        assert!(!drop([(12.0, 100.0), (0.0, 0.0)]), "整站归零是数据断了");
         // 正常波动、基数太小、全站一起跌：不算
         assert!(!drop([(14.0, 100.0), (9.0, 100.0)]) && !drop([(8.0, 100.0), (0.0, 100.0)]) && !drop([(40.0, 100.0), (20.0, 50.0)]));
         // 目标查询词：两头都有数据时看查询词

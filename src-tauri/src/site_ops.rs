@@ -805,9 +805,9 @@ pub struct QueueItem {
     pub before_query: Option<Row>,
     #[serde(default)]
     pub before_site: Option<Row>,
-    /// 上线时 Google 和 Bing 合计的点击：(这一页, 站里其它页面)
+    /// 上线时 Google 和 Bing 各自的点击：(这一页, 站里其它页面)
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before_clicks: Option<(f64, f64)>,
+    pub before_clicks: Option<crate::page_guard::Clicks>,
     /// 复盘看的是哪个指标（ctr / position / impressions / clicks / health）。
     #[serde(default)]
     pub review_metric: String,

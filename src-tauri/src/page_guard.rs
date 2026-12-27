@@ -68,12 +68,28 @@ pub struct Traffic {
     /// 按各搜索引擎的平均排名，常见的点击次数
     usual: f64,
     best: Option<(f64, &'static str)>,
+    /// 分开的点击：[Google, Bing]
+    by: [f64; 2],
+}
+
+/// [Google, Bing] 各自的（这一页的点击, 站里其它页面的点击）；没有新鲜数据的那家是 None
+pub type Clicks = [Option<(f64, f64)>; 2];
+
+/// 两个时候都有数据的搜索引擎合起来：[当时, 现在]。整站归零的那家多半是数据断了（掉绑、接口没给），不拿来比
+pub fn both(before: &Clicks, after: &Clicks) -> Option<[(f64, f64); 2]> {
+    let ok = |c: &(f64, f64)| c.0 + c.1 > 0.0;
+    before.iter().zip(after).filter_map(|(b, a)| Some((b.filter(ok)?, a.filter(ok)?))).fold(None, |sum, (b, a)| {
+        let [x, y] = sum.unwrap_or_default();
+        Some([(x.0 + b.0, x.1 + b.1), (y.0 + a.0, y.1 + a.1)])
+    })
 }
 
 /// 站点各页面的搜索数据。`known`：拉到过数据；没接数据源的站不能把「没数据」当成「没曝光」
 #[derive(Default, Debug)]
 pub struct Search {
     known: bool,
+    /// [Google, Bing] 的数据是不是新鲜的（最近拉成功过、没报错）
+    fresh: [bool; 2],
     pages: BTreeMap<String, Traffic>,
 }
 
@@ -82,7 +98,8 @@ impl Search {
         let bare = |h: &str| h.trim().trim_start_matches("www.").to_ascii_lowercase();
         let meta = crate::site_data::load_meta(site_dir);
         let mut out = Search { known: meta.gsc.fetched_at > 0 || meta.bing.fetched_at > 0, ..Default::default() };
-        for (file, engine) in [("gsc_pages.json", "Google"), ("bing_pages.json", "Bing")] {
+        out.fresh = [&meta.gsc, &meta.bing].map(|m| m.error.is_empty() && m.fetched_at + 3 * DAY > crate::now_secs());
+        for (n, (file, engine)) in [("gsc_pages.json", "Google"), ("bing_pages.json", "Bing")].into_iter().enumerate() {
             // 同一页的 http / www / 带不带斜杠是分开记的，先合起来，排名按曝光加权
             let mut m: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
             for r in read_json::<Vec<Row>>(&cache_dir(site_dir), file) {
@@ -96,6 +113,7 @@ impl Search {
             for (p, (clicks, impressions, weighted)) in m {
                 let t = out.pages.entry(p).or_default();
                 t.clicks += clicks;
+                t.by[n] += clicks;
                 t.impressions += impressions;
                 let pos = if impressions > 0.0 { weighted / impressions } else { 0.0 };
                 t.usual += if pos > 0.0 { impressions * crate::site_ops::expected_ctr(pos) } else { 0.0 };
@@ -107,10 +125,10 @@ impl Search {
         out
     }
 
-    /// (这一页的点击, 站里其它页面的点击)：上线时记下来，复盘时比
-    pub fn clicks(&self, page: &str) -> Option<(f64, f64)> {
-        let mine = self.pages.get(&key(page)).map_or(0.0, |t| t.clicks);
-        self.known.then(|| (mine, self.pages.values().map(|t| t.clicks).sum::<f64>() - mine))
+    /// 上线时记下来，复盘时比
+    pub fn clicks(&self, page: &str) -> Clicks {
+        let mine = self.pages.get(&key(page)).map_or([0.0; 2], |t| t.by);
+        [0, 1].map(|n| self.fresh[n].then(|| (mine[n], self.pages.values().map(|t| t.by[n]).sum::<f64>() - mine[n])))
     }
 
     /// 曝光太少，点击率说明不了标题好坏
@@ -168,6 +186,27 @@ fn inferred(i: &QueueItem) -> Vec<String> {
     opps(i).filter(|o| retitles(o) || (o.change == "content" && ["标题", "描述"].iter().any(|w| o.title.contains(w)))).flat_map(pages_of).collect()
 }
 
+/// 这条改动动过这一页的标题
+fn titled_on(i: &QueueItem, page: &str) -> bool {
+    if i.core_checked { i.core_pages.iter().any(|p| p == page) } else { inferred(i).iter().any(|p| p == page) }
+}
+
+/// 改之前就有搜索数据、能比前后的
+pub fn had_data(i: &QueueItem) -> bool {
+    i.before.is_some() || i.before_clicks.iter().flatten().flatten().any(|c| c.0 > 0.0)
+}
+
+/// 这一页点击掉了，能不能算到这条改动头上：前后 28 天里只改过这一次，或者只有这次动了标题
+pub fn to_blame(i: &QueueItem, q: &[QueueItem]) -> bool {
+    let page = key(&i.opp.page);
+    let near: Vec<&QueueItem> = q
+        .iter()
+        .filter(|o| o.id != i.id && o.status == "deployed" && o.deployed_at.abs_diff(i.deployed_at) < 28 * DAY)
+        .filter(|o| opps(o).any(|x| pages_of(x).contains(&page)) || o.core_pages.contains(&page))
+        .collect();
+    near.is_empty() || (titled_on(i, &page) && !near.iter().any(|o| titled_on(o, &page)))
+}
+
 /// 修上线问题的任务不受限制
 pub fn exempt(i: &QueueItem) -> bool {
     matches!(i.opp.kind.as_str(), "followup" | "deploy_fix")
@@ -194,7 +233,7 @@ fn resting(q: &[QueueItem], search: &Search, r: &Rules, now: u64) -> BTreeMap<St
             let seen = !search.known || search.pages.get(&p).is_some_and(|t| t.impressions > 0.0);
             let days = if seen { r.rest_days } else { r.quiet_days } as u64;
             // 有数据可复盘、还没复盘的：等复盘出来，不然分不清是哪次改动的效果
-            let reviewing = seen && live && days >= 28 && i.review.is_empty() && i.before.is_some() && key(&i.opp.page) == p;
+            let reviewing = seen && live && days >= 28 && i.review.is_empty() && had_data(i) && key(&i.opp.page) == p;
             let until = since + days * DAY + if reviewing { REVIEW_WAIT } else { 0 };
             if days == 0 || now >= until || out.get(&p).is_some_and(|x| x.since >= since) {
                 continue;
@@ -226,6 +265,12 @@ pub fn guards(search: &Search, q: &[QueueItem], r: &Rules, now: u64) -> Guards {
             let g = out.entry(p.clone()).or_default();
             g.low = t.impressions >= r.ctr_impressions as f64 && t.clicks < t.usual * 0.5;
             g.top = top;
+        }
+    }
+    // 试过改标题、点击掉了又回滚的：说明原来的标题更好，不反复试
+    for i in q.iter().filter(|i| i.status == "rolled_back" && i.review == "negative") {
+        for (_, g) in out.iter_mut().filter(|(p, _)| titled_on(i, p)) {
+            g.low = false;
         }
     }
     for (p, rest) in resting(q, search, r, now) {
@@ -374,6 +419,8 @@ pub struct Change {
     pub what: String,
     /// 标题变了的，原来的标题
     pub was: String,
+    /// 没比出来，只是按任务猜的
+    pub guess: bool,
 }
 
 const BODY: &str = "正文换掉了约";
@@ -518,7 +565,7 @@ pub fn compare_builds(prev: &Path, out: &Path, files: &[String], focus: &HashSet
         }
         let what = core_change(&a, Some(&b), e, focus.contains(&page));
         if !what.is_empty() {
-            v.push(Change { page, what, was: old_title(&a, Some(&b), e) });
+            v.push(Change { page, what, was: old_title(&a, Some(&b), e), guess: false });
         }
     }
     v
@@ -533,10 +580,16 @@ pub async fn compare_live(domain: &str, pages: &[String], e: &Edits) -> Vec<Chan
         let Some(html) = get.await else { continue };
         let what = core_change(&html, None, e, true);
         if !what.is_empty() {
-            v.push(Change { page: page.clone(), what, was: old_title(&html, None, e) });
+            v.push(Change { page: page.clone(), what, was: old_title(&html, None, e), guess: false });
         }
     }
     v
+}
+
+/// 记到这条改动上的：标题变了的页面。猜的只算这次允许改的——不该动的页面 AI 多半照说的没动
+pub fn titled_pages(i: &QueueItem, changes: &[Change], g: &Guards) -> Vec<String> {
+    let free = |p: &str| i.by_you || g.get(p).is_none_or(|x| x.rest.is_none() && !healthy(x));
+    changes.iter().filter(|c| c.titled() && (!c.guess || free(&c.page))).map(|c| c.page.clone()).take(500).collect()
 }
 
 /// 这次不该动、却动了的页面
@@ -554,7 +607,7 @@ pub fn hits(i: &QueueItem, changes: &[Change], g: &Guards, e: &Edits) -> Hits {
         return h;
     }
     let want = intended(i);
-    for c in changes {
+    for c in changes.iter().filter(|c| !c.guess) {
         let Some(x) = g.get(&c.page) else { continue };
         let line = format!("{}：{}（{}）", c.page, c.what, describe(x));
         let wanted = want.contains(&c.page);
@@ -603,7 +656,7 @@ mod tests {
 
     /// 有曝光的页面
     fn seen(pages: &[&str]) -> Search {
-        Search { known: true, pages: pages.iter().map(|p| (p.to_string(), Traffic { impressions: 40.0, ..Default::default() })).collect() }
+        Search { known: true, fresh: [true; 2], pages: pages.iter().map(|p| (p.to_string(), Traffic { impressions: 40.0, ..Default::default() })).collect() }
     }
 
     #[test]
@@ -723,7 +776,7 @@ mod tests {
         let rest = |was: &str| Guard { rest: Some(Rest { since: 5 * D, until: 33 * D, was: was.into() }), ..Default::default() };
         let top = "Bing 平均排名第 1.8，近 28 天 6 次点击";
         let mut g: Guards = [("/x".to_string(), rest("")), ("/top".to_string(), Guard { top: top.into(), ..Default::default() })].into();
-        let c = |p: &str| vec![Change { page: p.into(), what: "标题「a」→「b」".into(), was: "a".into() }];
+        let c = |p: &str| vec![Change { page: p.into(), what: "标题「a」→「b」".into(), was: "a".into(), guess: false }];
         let e = Edits::of("-title: 现在的标题写法\n+title: 原来的标题写法\n");
         let content = item("plan", "content", "https://a.com/x", "working", 0);
         assert_eq!(hits(&content, &c("/x"), &g, &e).rest.len(), 1);
@@ -757,9 +810,13 @@ mod tests {
         assert_eq!(hits(&content, &c("/x"), &g, &e), Hits::default());
         g.insert("/x".into(), rest(""));
         // 只是正文换得多：休整的页面不管，有流量的管
-        let b = |p: &str| vec![Change { page: p.into(), what: format!("{BODY} 60%"), was: String::new() }];
+        let b = |p: &str| vec![Change { page: p.into(), what: format!("{BODY} 60%"), was: String::new(), guess: false }];
         assert_eq!(hits(&content, &b("/x"), &g, &e), Hits::default());
         assert_eq!(hits(&content, &b("/top"), &g, &e).top.len(), 1);
+        // 没比出来、按任务猜的：不当成动了，也不记成改过；这次允许改的才记
+        let guess = vec![Change { guess: true, ..c("/x").remove(0) }, Change { guess: true, ..c("/free").remove(0) }];
+        assert_eq!(hits(&content, &guess, &g, &e), Hits::default());
+        assert_eq!(titled_pages(&content, &guess, &g), ["/free"]);
         // 修上线问题的不拦
         assert_eq!(hits(&item("deploy_fix", "technical", "", "working", 0), &c("/x"), &g, &e), Hits::default());
     }
@@ -781,16 +838,45 @@ mod tests {
         assert_eq!(keys(&Rules { top: 0, ..Default::default() }), ["/split", "/tail"]);
         // 曝光够、点击不到同排名常见的一半才算偏低
         let low = |clicks: f64, impressions: f64| {
-            let t = Traffic { clicks, impressions, usual: impressions * 0.05, best: None };
-            guards(&Search { known: true, pages: [("/p".to_string(), t)].into() }, &[], &Rules::default(), D)["/p"].low
+            let t = Traffic { clicks, impressions, usual: impressions * 0.05, ..Default::default() };
+            guards(&Search { known: true, fresh: [true; 2], pages: [("/p".to_string(), t)].into() }, &[], &Rules::default(), D)["/p"].low
         };
         assert!(low(10.0, 500.0) && !low(20.0, 500.0) && !low(10.0, 90.0));
         // 曝光太少的不看点击率；没拉到过数据的不判断
-        let known = Search { known: true, pages: s.pages };
+        let known = Search { known: true, fresh: [false; 2], pages: s.pages };
         assert!(known.too_few_for_ctr("https://a.com/new", &Rules::default()) && !known.too_few_for_ctr("https://a.com/split", &Rules::default()));
-        assert_eq!(known.clicks("https://a.com/tail/"), Some((13.0, 26.0)));
-        assert_eq!(Search::default().clicks("https://a.com/tail/"), None);
+        let c = Search { fresh: [true, true], ..known };
+        assert_eq!(c.clicks("https://a.com/tail/"), [Some((9.0, 17.0)), Some((4.0, 9.0))]);
+        assert_eq!(Search { fresh: [true, false], ..c }.clicks("https://a.com/tail/")[1], None);
         assert!(!Search::default().too_few_for_ctr("https://a.com/new", &Rules::default()));
+    }
+
+    #[test]
+    fn a_source_that_went_dark_is_not_a_drop() {
+        let c = |g: (f64, f64), b: (f64, f64)| [Some(g), Some(b)];
+        // Bing 整站归零：只比 Google
+        assert_eq!(both(&c((2.0, 10.0), (12.0, 30.0)), &c((2.0, 9.0), (0.0, 0.0))), Some([(2.0, 10.0), (2.0, 9.0)]));
+        assert_eq!(both(&c((2.0, 10.0), (12.0, 30.0)), &c((1.0, 9.0), (3.0, 30.0))), Some([(14.0, 40.0), (4.0, 39.0)]));
+        // 后来才绑的、这次没拉成功的：不比
+        assert_eq!(both(&[None, Some((12.0, 30.0))], &[Some((2.0, 9.0)), None]), None);
+    }
+
+    #[test]
+    fn a_drop_is_pinned_on_one_change_and_not_retried() {
+        let mk = |id: &str, change: &str, day: u64| QueueItem { id: id.into(), ..item("plan", change, "https://a.com/x", "deployed", day * D) };
+        let (t, c, c2, old) = (mk("t", "meta", 60), mk("c", "content", 70), mk("c2", "content", 65), mk("o", "meta", 20));
+        assert!(to_blame(&t, &[t.clone(), old.clone()]) && to_blame(&t, &[t.clone(), c.clone()]));
+        assert!(!to_blame(&c, &[t.clone(), c.clone()]) && !to_blame(&c, &[c.clone(), c2]));
+        // 只有 Bing 数据的页面也能复盘
+        let mut b = c.clone();
+        assert!(!had_data(&b));
+        b.before_clicks = Some([None, Some((12.0, 30.0))]);
+        assert!(had_data(&b));
+        // 试过、掉了、回滚了的：点击率再低也不再试
+        let s = Search { known: true, fresh: [true; 2], pages: [("/x".to_string(), Traffic { clicks: 10.0, impressions: 500.0, usual: 25.0, ..Default::default() })].into() };
+        assert!(guards(&s, &[], &Rules::default(), 200 * D)["/x"].low);
+        let bad = QueueItem { status: "rolled_back".into(), review: "negative".into(), rolled_back_at: 95 * D, ..t };
+        assert!(!guards(&s, &[bad], &Rules::default(), 200 * D)["/x"].low);
     }
 
     #[test]
