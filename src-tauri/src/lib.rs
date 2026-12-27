@@ -2,6 +2,7 @@ mod acp;
 mod store_file;
 mod typesafe;
 mod jev_checks;
+mod layout_check;
 mod link_check;
 mod monitor;
 mod external;

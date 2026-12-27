@@ -2307,6 +2307,7 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
         i.build_fixed = false;
         i.links_fixed = false;
         i.dead_links_fixed = false;
+        i.layout_fixed = false;
         i.facts_fixed = false;
         i.unverified.clear();
         i.jev_rewritten = false;
@@ -3073,6 +3074,27 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             reasons.push(format!("新加的站内链接打不开：{show}{}，留给你确认", if item.dead_links_fixed { "，AI 改过一次还是不对" } else { "" }));
         } else if !links.is_empty() {
             job.line(&format!("新加的 {} 个站内链接在构建出来的网站里都打得开", links.len()));
+        }
+    }
+    // 用浏览器看一眼改到的页面排版有没有坏（见 layout_check）：线上没有的新问题交回 AI 改一次，还有就留给你确认；没法看就跳过
+    if built.is_ok() && !job.canceled() {
+        match crate::layout_check::run(&ctx.state().data_dir, site, &wt, &out_dir, &item.pages, &item.new_pages, job).await {
+            Err(e) => job.line(&format!("看排版：没法看（{e}），跳过")),
+            Ok(r) if r.problems.is_empty() => {
+                if r.pages > 0 {
+                    job.line(&format!("看排版：{} 个页面在桌面和手机宽度下都没有新问题", r.pages));
+                }
+            }
+            Ok(r) if level >= 5 && !hold && !item.layout_fixed && !job.canceled() => {
+                job.line(&format!("排版有问题，交回 AI 改：{}", r.problems.join("；")));
+                site_ops::update_item(&site_dir, &item.id, now(), |i| i.layout_fixed = true)?;
+                fix_round(ctx, site, job, item, &wt, crate::layout_check::fix_message(&item.opp.title, &r.problems), "改排版", "ops: fix layout").await?;
+                return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
+            }
+            Ok(r) => {
+                shadow.ask.push(format!("排版有问题：{}", r.problems.join("；")));
+                reasons.push(format!("排版有问题：{}{}，留给你确认", r.problems.iter().take(3).cloned().collect::<Vec<_>>().join("；"), if item.layout_fixed { "，AI 改过一次还是不对" } else { "" }));
+            }
         }
     }
     // 没核实的内容（AI 自己报的）、没联网却写成当天核对过：先交回 AI 改一次，还有就写在卡片上留给你确认

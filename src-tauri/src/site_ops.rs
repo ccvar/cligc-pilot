@@ -739,6 +739,9 @@ pub struct QueueItem {
     /// 全托管时这次新加的站内链接在构建产物里打不开，已经交回 AI 改过一次（只改一次）。
     #[serde(default)]
     pub dead_links_fixed: bool,
+    /// 全托管时这次改动让页面排版出了问题（layout_check），已经交回 AI 改过一次（只改一次）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub layout_fixed: bool,
     /// AI 说写进了页面、但没核实的内容（回复里「未核实：…」那一行，见 site_runner::unverified_from）；空＝没有
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unverified: String,
