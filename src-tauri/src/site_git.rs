@@ -33,21 +33,46 @@ pub async fn push_origin(main: &Path, branch: &str) -> Result<bool, String> {
     }
 }
 
-/// 把 GitHub 上这个分支有、本地没有的提交合进本地（本地文件夹站点在合并、回退之前调）。
-/// 远端常有自己的提交（比如 GitHub Actions 每天把更新的数据提交回仓库），本地不跟上就推不上去，
-/// 而远端的自动部署又按远端的代码上线，会把 Pilot 刚上线的改动盖掉（cexgc 2026-11 连着四条被盖掉）。
-/// 返回合进来几个提交；没有 origin 返回 0。
-pub async fn sync_origin(main: &Path, branch: &str) -> Result<usize, SyncError> {
+/// 联网看一眼：GitHub 上这个分支有几个本地没有的提交。只更新 origin/<分支>，不动文件夹。
+/// 没有 origin、或 GitHub 上还没有这个分支，返回 0。
+pub async fn incoming(main: &Path, branch: &str) -> Result<usize, SyncError> {
     if !git(main, &["remote", "get-url", "origin"], "").await.map(|o| o.ok).unwrap_or(false) {
         return Ok(0);
     }
-    git_ok(main, &["-c", "core.sshCommand=ssh -o BatchMode=yes", "fetch", "-q", "origin", branch], "").await.map_err(SyncError::Offline)?;
-    let remote = format!("origin/{branch}");
-    let n = git_ok(main, &["rev-list", "--count", &format!("HEAD..{remote}")], "").await.map_err(SyncError::Offline)?.trim().parse::<usize>().unwrap_or(0);
+    let args = ["-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=15", "fetch", "-q", "origin", branch];
+    let mut r = git_ok(main, &args, "").await;
+    if r.as_ref().is_err_and(|e| !no_remote_branch(e)) {
+        // 网络抖一下，或正好和别的 fetch 撞上（锁住了引用）：隔几秒再试一次
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        r = git_ok(main, &args, "").await;
+    }
+    match r {
+        Ok(_) => {}
+        Err(e) if no_remote_branch(&e) => return Ok(0),
+        Err(e) => return Err(SyncError::Offline(e)),
+    }
+    let n = git_ok(main, &["rev-list", "--count", &format!("HEAD..origin/{branch}")], "").await.map_err(SyncError::Offline)?;
+    Ok(n.trim().parse().unwrap_or(0))
+}
+
+fn no_remote_branch(e: &str) -> bool {
+    e.contains("couldn't find remote ref")
+}
+
+/// 把 GitHub 上这个分支有、本地没有的提交合进本地（本地文件夹站点在 AI 开工、合并、上线、回退之前调）。
+/// 远端常有自己的提交（GitHub Actions 每天把更新的数据提交回仓库，或者你在别的电脑上改了推上来），本地不跟上就推不上去，
+/// 而远端的自动部署又按远端的代码上线，会把 Pilot 刚上线的改动盖掉（cexgc 2026-11 连着四条被盖掉）。
+/// 返回合进来几个提交；没有 origin 返回 0。文件夹里有没提交的改动时什么都不动。
+pub async fn sync_origin(main: &Path, branch: &str) -> Result<usize, SyncError> {
+    let n = incoming(main, branch).await?;
     if n == 0 {
         return Ok(0);
     }
-    if let Err(e) = git_commit_ok(main, &["merge", "--no-edit", "-q", &remote]).await {
+    // 下面合不进来时要恢复原样（reset --hard），有没提交的改动会被一起清掉
+    if !is_clean(main).await {
+        return Err(SyncError::Dirty(n));
+    }
+    if let Err(e) = git_commit_ok(main, &["merge", "--no-edit", "-q", &format!("origin/{branch}")]).await {
         let _ = git(main, &["merge", "--abort"], "").await;
         let _ = git(main, &["reset", "-q", "--hard", "HEAD"], "").await;
         return Err(SyncError::Conflict(e));
@@ -57,8 +82,10 @@ pub async fn sync_origin(main: &Path, branch: &str) -> Result<usize, SyncError> 
 
 #[derive(Debug)]
 pub enum SyncError {
-    /// 连不上 GitHub / 拿不到远端状态：不影响本地，照旧
+    /// 连不上 GitHub / 拿不到远端状态：没动本地
     Offline(String),
+    /// 远端有这么多个新提交，但文件夹里有没提交的改动：没动
+    Dirty(usize),
     /// 远端和本地改了同一处，合不进来：主分支已恢复原样
     Conflict(String),
 }
@@ -709,6 +736,15 @@ mod tests {
         assert_eq!(before, after);
         assert_eq!(std::fs::read_to_string(repo.join("page.md")).unwrap(), "local");
         assert!(is_clean(&repo).await);
+        // 有没提交的改动：不合并，也不能清掉它
+        std::fs::write(repo.join("fees.json"), "正在改").unwrap();
+        assert!(matches!(sync_origin(&repo, "main").await, Err(SyncError::Dirty(1))));
+        assert!(push_origin(&repo, "main").await.is_err());
+        assert_eq!(std::fs::read_to_string(repo.join("fees.json")).unwrap(), "正在改");
+        // GitHub 上还没有这个分支：不算连不上
+        assert_eq!(incoming(&repo, "nope").await.unwrap(), 0);
+        run(&repo, &["remote", "set-url", "origin", &t.path().join("gone.git").to_string_lossy()]);
+        assert!(matches!(incoming(&repo, "main").await, Err(SyncError::Offline(_))));
     }
 
     use super::*;

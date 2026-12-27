@@ -622,7 +622,17 @@ pub async fn run_deploy(
     job: Job,
     trigger: &str,
 ) -> Result<DeployRecord, String> {
-    let r = deploy_with(&site, &conns, &site_dir, &job, trigger, None, None).await;
+    // 别的电脑推到 GitHub 的先取下来，不然会用这边的旧代码盖掉。迁移中的站上的只是预览，不用
+    let fresh = match crate::site_git::code_dir(&site, None) {
+        Ok(main) if site.source == "local" && site.origin != "migrating" && main.join(".git").exists() => {
+            crate::site_runner::pull_latest(&site, &main, &job, crate::site_runner::Pull::Manual).await.inspect_err(|_| job.step("prepare", "failed", ""))
+        }
+        _ => Ok(()),
+    };
+    let r = match fresh {
+        Ok(()) => deploy_with(&site, &conns, &site_dir, &job, trigger, None, None).await,
+        Err(e) => Err(e),
+    };
     job.finish(&r.as_ref().map(|_| ()).map_err(|e| e.clone()));
     r
 }
@@ -778,6 +788,12 @@ pub async fn live_build(site: &Site, site_dir: &Path) -> Result<(BuildOutcome, D
         let main = crate::site_git::code_dir(site, None)?;
         if crate::site_git::head_sha(&main).await != last.commit {
             return Err("代码在上次上线后有新提交".into());
+        }
+        // 别的电脑可能已经上线过更新的代码：再传一遍上次的产物会把它盖掉
+        match crate::site_git::incoming(&main, &site.default_branch).await {
+            Ok(0) => {}
+            Ok(_) => return Err("GitHub 上有更新的提交".into()),
+            Err(_) => return Err("连不上 GitHub，没法确认代码是不是最新的".into()),
         }
         if !crate::site_git::is_clean(&main).await {
             return Err("代码有没提交的改动".into());

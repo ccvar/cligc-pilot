@@ -954,7 +954,7 @@ pub fn start_with_pick(ctx: Ctx, site_id: &str, task: &str, trigger: &str, item_
                     "plan" => plan(&ctx, &site, &job).await,
                     "cycle" => cycle(&ctx, &site, &job).await,
                     "watch" => watch(&ctx, &site, &job).await,
-                    "accept" => accept(&ctx, &site, &job, item_id.as_deref().unwrap_or_default(), false).await,
+                    "accept" => accept_with(&ctx, &site, &job, item_id.as_deref().unwrap_or_default(), false, if trigger == "schedule" { Pull::Auto } else { Pull::Manual }).await,
                     "accept_many" => accept_many(&ctx, &site, &job, item_id.as_deref().unwrap_or_default()).await,
                     "resolve" => resolve(&ctx, &site, &job, item_id.as_deref()).await,
                     "rollback" => rollback(&ctx, &site, &job, item_id.as_deref().unwrap_or_default()).await,
@@ -1167,6 +1167,15 @@ async fn work_queue(ctx: &Ctx, site: &Site, job: &Job, trigger: &str) -> (usize,
         let stuck = stuck_items.len();
         if stuck > 0 && !local_ready_now(site, stuck_items.first().map(|i| i.branch.as_str())).await {
             let why = format!("站点文件夹有你没提交的改动（或不在 {} 分支），已有 {stuck} 条改好的等着上线，这一轮先不让 AI 改新的", site.default_branch);
+            job.line(&why);
+            return (0, vec![why], None);
+        }
+    }
+    // 连不上 GitHub 也一样：改好的都在等，先不改新的（调度连上了会先把等着的接着上线）
+    if rules.is_some() && site.source == "local" {
+        let stuck = site_ops::load_queue(&site_dir).iter().filter(|i| waiting_for_github(i)).count();
+        if stuck > 0 && !github_reachable(site).await {
+            let why = format!("连不上 GitHub，已有 {stuck} 条改好的等着上线，这一轮先不让 AI 改新的");
             job.line(&why);
             return (0, vec![why], None);
         }
@@ -2192,6 +2201,8 @@ async fn code_base(ctx: &Ctx, site: &Site, job: &Job) -> Result<CodeBase, String
                     "站点文件夹是 git 仓库但还没有任何提交：第 3、4 档需要用分支隔离改动，请先提交一次".into()
                 });
             }
+            // 在别的电脑上改了推到 GitHub 的，先取下来，别让 AI 在旧代码上改
+            pull_latest(site, &main, job, Pull::Work).await?;
             Ok(CodeBase { main, token: String::new(), base_ref: site.default_branch.clone() })
         }
     }
@@ -3616,7 +3627,12 @@ pub async fn commit_and_publish(app: tauri::AppHandle, site: Site, job: Job) {
 
 async fn commit_and_ship(ctx: &Ctx, site: &Site, job: &Job) -> Result<(), String> {
     job.step("prepare", "running", "");
-    let head = commit_folder(site).await.inspect_err(|_| job.step("prepare", "failed", ""))?;
+    let mut head = commit_folder(site).await.inspect_err(|_| job.step("prepare", "failed", ""))?;
+    // 改动已经提交了，再把别的电脑推上去的合进来，不然推不上去
+    if let Ok(main) = crate::site_git::code_dir(site, None) {
+        pull_latest(site, &main, job, Pull::Manual).await.inspect_err(|_| job.step("prepare", "failed", ""))?;
+        head = crate::site_git::head_sha(&main).await;
+    }
     job.step("prepare", "ok", head.get(..7).unwrap_or_default());
     let spec = crate::site_verify::Spec { domain: site.domain.clone(), ..Default::default() };
     ship(ctx, site, job, spec, &head, "manual").await.map(|_| ())
@@ -4070,6 +4086,11 @@ fn downgrade_if_repeated(ctx: &Ctx, site: &Site, change: &str) {
 
 /// 确认一条改动：GitHub 合并 PR（squash）、本地分支压缩合并进默认分支，然后上线。`auto`＝第 4 档自动执行。
 pub async fn accept(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: bool) -> Result<String, String> {
+    accept_with(ctx, site, job, item_id, auto, if auto { Pull::Auto } else { Pull::Manual }).await
+}
+
+/// `pull`：上线前取最新代码时连不上 GitHub 怎么办（调度自动重新上线记的是手动，但没人在场，也要等）
+async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: bool, pull: Pull) -> Result<String, String> {
     let site_dir = ctx.site_dir(&site.id);
     let item = site_ops::load_queue(&site_dir).into_iter().find(|i| i.id == item_id).ok_or("这条改动不存在")?;
     // 改的是线上数据库里的正文（content_skill）：合并发布不会让它生效，要先在卡片上试运行、写入线上
@@ -4082,8 +4103,11 @@ pub async fn accept(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: bool
         // 上线的是文件夹当前的样子：有改到一半的文件、不在主分支就先不上，不然会一起发到线上
         if site.source == "local" {
             let main = crate::site_git::code_dir(site, None)?;
-            if let Some(why) = local_not_ready(site, &main, &site_dir).await {
-                let e = format!("{why}。{FOLDER_WAIT}");
+            let blocked = match local_not_ready(site, &main, &site_dir).await {
+                Some(why) => Some(format!("{why}。{FOLDER_WAIT}")),
+                None => pull_latest(site, &main, job, pull).await.err(),
+            };
+            if let Some(e) = blocked {
                 let note = unshipped_note(ctx, site, &e);
                 let _ = site_ops::update_item(&site_dir, item_id, now(), |x| x.note = note);
                 ctx.emit_queue(&site.id);
@@ -4135,7 +4159,7 @@ pub async fn accept(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: bool
         return Err(why);
     }
     job.step("merge", "running", &item.branch);
-    let merge_sha = match merge_item(ctx, site, job, &item).await {
+    let merge_sha = match merge_item(ctx, site, job, &item, pull).await {
         Ok(sha) => sha,
         Err(e) if e == ALREADY_IN_MAIN => {
             job.step("merge", "skipped", "主分支里都有了");
@@ -4221,7 +4245,7 @@ const ALREADY_IN_MAIN: &str = "这条的改动主分支里都有了，不用再�
 
 /// 把一条改动合并进主分支：GitHub 合并 PR（squash），本地分支压缩合并进默认分支。返回合并提交。
 /// 本地合不进去（和主分支上的改动冲突）时把主分支恢复原样，分支和工作目录留着，可以让 AI 在最新代码上重改。
-async fn merge_item(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem) -> Result<String, String> {
+async fn merge_item(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, pull: Pull) -> Result<String, String> {
     let site_dir = ctx.site_dir(&site.id);
     let title = format!("ops: improve {}", path_of(&item.opp.page));
     match site.source.as_str() {
@@ -4250,7 +4274,7 @@ async fn merge_item(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem) -> Resu
             if let Some(why) = local_not_ready(site, &main, &site_dir).await {
                 return Err(format!("{why}。{FOLDER_WAIT}"));
             }
-            sync_before_merge(site, &main, job).await?;
+            pull_latest(site, &main, job, pull).await?;
             if let Err(e) = crate::site_git::git_ok(&main, &["merge", "--squash", &item.branch], "").await {
                 // 上面确认过没有未提交的改动，这里恢复的只是这次合并带进来的内容
                 let _ = crate::site_git::git(&main, &["reset", "-q", "--hard", "HEAD"], "").await;
@@ -4273,7 +4297,7 @@ async fn merge_item(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem) -> Resu
 
 /// 合并了、上线没完成的条目写什么。网络问题写人话，托管中的站点会自己再试（见调度循环），不用你动手。
 fn unshipped_note(ctx: &Ctx, site: &Site, e: &str) -> String {
-    let retries = e.starts_with(crate::site_deploy::UPLOAD_NETWORK) && {
+    let retries = (e.starts_with(crate::site_deploy::UPLOAD_NETWORK) || e.starts_with(GITHUB_OFFLINE)) && {
         let cfg = crate::managed::load(&ctx.state().data_dir);
         !cfg.paused && cfg.group_of(&site.id).is_some_and(|g| g.active_for(&site.id))
     };
@@ -4399,25 +4423,69 @@ pub async fn push_after(site: &Site, main: &Path, job: &Job) {
     }
 }
 
-/// 本地文件夹站点合并 / 回退之前，先把 GitHub 上多出来的提交合进本地主分支（见 site_git::sync_origin）。
-/// 连不上 GitHub 照旧做；合并冲突就不做这次合并，不然推不上去，线上改动迟早被远端的自动部署盖掉。
-async fn sync_before_merge(site: &Site, main: &Path, job: &Job) -> Result<(), String> {
-    match crate::site_git::sync_origin(main, &site.default_branch).await {
-        Ok(0) => Ok(()),
-        Ok(n) => {
-            job.line(&format!("GitHub 上的 {} 有 {n} 个本地没有的提交，先合进本地（不然推不上去，GitHub 的自动部署会按旧代码把这次上线盖掉）", site.default_branch));
-            Ok(())
-        }
-        Err(crate::site_git::SyncError::Offline(e)) => {
-            job.line(&format!("没能读到 GitHub 上的最新提交，先按本地的代码做：{}", e.lines().last().unwrap_or(&e)));
-            Ok(())
-        }
-        Err(crate::site_git::SyncError::Conflict(e)) => Err(format!(
-            "GitHub 上的 {} 有本地没有的提交，和本地改到了同一处，合不进来（{}）。请先在站点文件夹里把 GitHub 上的提交合进本地主分支，再重新上线",
-            site.default_branch,
-            e.lines().last().unwrap_or(&e)
-        )),
+/// 自动上线时连不上 GitHub，原因以这个开头：调度靠它认出「等 GitHub 连得上」的条目
+pub const GITHUB_OFFLINE: &str = "连不上 GitHub，先不自动上线：";
+
+/// 取最新代码是为了做什么，决定取不到时怎么办
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pull {
+    /// AI 开工前：取不到就按本地的代码做，上线前还会再取一次
+    Work,
+    /// 你手动上线 / 合并 / 回滚：连不上 GitHub 照旧做
+    Manual,
+    /// 自动上线：连不上 GitHub 就先等，不然可能用旧代码盖掉你在别的电脑上上线的内容
+    Auto,
+}
+
+/// 本地文件夹站点在 AI 开工、合并、上线、回退之前，先把 GitHub 上多出来的提交合进本地主分支（见 site_git::sync_origin）。
+/// 文件夹里有你没提交的改动、或者不在主分支上，都不动它。合并冲突就不上线，不然推不上去，线上改动迟早被远端的自动部署盖掉。
+pub async fn pull_latest(site: &Site, main: &Path, job: &Job, why: Pull) -> Result<(), String> {
+    use crate::site_git::SyncError;
+    let branch = &site.default_branch;
+    if site.source == "github" || crate::site_git::current_branch(main).await != *branch {
+        return Ok(());
     }
+    let r = match crate::site_git::incoming(main, branch).await {
+        Ok(0) => return Ok(()),
+        // 只有构建脚本重写的数据文件有改动：还原（下次构建会再写），别的改动不动
+        Ok(n) if !settle_build_outputs(site, main).await => Err(SyncError::Dirty(n)),
+        Ok(_) => crate::site_git::sync_origin(main, branch).await,
+        Err(e) => Err(e),
+    };
+    let last = |e: &str| e.lines().last().unwrap_or(e).to_string();
+    let err = match r {
+        Ok(n) => {
+            job.line(&format!("GitHub 上的 {branch} 有 {n} 个本地没有的提交（多半是在别的电脑上改的），已经先合进本地"));
+            return Ok(());
+        }
+        Err(SyncError::Offline(e)) if why == Pull::Auto => format!("{GITHUB_OFFLINE}没法确认 GitHub 上有没有更新的代码，怕把别处上线的内容盖掉。连上以后 Pilot 会自己接着上线（{}）", last(&e)),
+        Err(SyncError::Offline(e)) => {
+            job.line(&format!("没能读到 GitHub 上的最新提交，先按本地的代码做：{}", last(&e)));
+            return Ok(());
+        }
+        Err(SyncError::Dirty(n)) => {
+            let files = dirty_files(site, main).await.map(|(f, _)| f).unwrap_or_default();
+            format!("{LOCAL_NOT_READY}GitHub 上的 {branch} 有 {n} 个本地没有的提交，但文件夹里有没提交的改动（{}），Pilot 没有动它。先提交这些改动，再上线", file_list(&files))
+        }
+        Err(SyncError::Conflict(e)) => format!("GitHub 上的 {branch} 有本地没有的提交，和本地改到了同一处，合不进来（{}）。请先在站点文件夹里把 GitHub 上的提交合进本地主分支，再重新上线", last(&e)),
+    };
+    if why == Pull::Work {
+        job.line(&format!("{err}。这次先按本地的代码改"));
+        return Ok(());
+    }
+    Err(err)
+}
+
+/// 自动上线时因为连不上 GitHub 停下的
+fn waiting_for_github(i: &QueueItem) -> bool {
+    i.status == "proposed" && !i.branch.is_empty() && i.verdict.strip_prefix("自动上线失败：").is_some_and(|v| v.starts_with(GITHUB_OFFLINE))
+}
+
+/// GitHub 现在连得上吗（调度用，不能等太久）
+async fn github_reachable(site: &Site) -> bool {
+    let Ok(main) = crate::site_git::code_dir(site, None) else { return false };
+    let args = ["-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10", "ls-remote", "-q", "origin", "HEAD"];
+    tokio::time::timeout(Duration::from_secs(15), crate::site_git::git(&main, &args, "")).await.is_ok_and(|r| r.is_ok_and(|o| o.ok))
 }
 
 /// 本地文件夹站点：回退上线成功后再推到 GitHub（revert_item 只提交不推）
@@ -4477,7 +4545,7 @@ pub async fn accept_many(ctx: &Ctx, site: &Site, job: &Job, ids: &str) -> Result
         }
         job.step("merge", "running", &format!("{}/{} · {}", n + 1, items.len(), item.opp.title));
         job.line(&format!("合并「{}」（{}）", item.opp.title, item.branch));
-        match merge_item(ctx, site, job, item).await {
+        match merge_item(ctx, site, job, item, Pull::Manual).await {
             Ok(sha) => {
                 mark_merged(ctx, site, item, &sha, false)?;
                 merged.push((item.clone(), sha));
@@ -4847,7 +4915,7 @@ async fn revert_item(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem) -> Res
             if let Some(why) = local_not_ready(site, &main, &ctx.site_dir(&site.id)).await {
                 return Err(format!("{why}。请先处理好再回滚"));
             }
-            sync_before_merge(site, &main, job).await?;
+            pull_latest(site, &main, job, Pull::Manual).await?;
             if let Err(e) = crate::site_git::git_commit_ok(&main, &["revert", "--no-edit", &item.merge_sha]).await {
                 // 回退冲突（这些文件后来又被别的改动改过）：把主分支恢复原样，不能留着冲突标记让之后每次合并都失败
                 let _ = crate::site_git::git(&main, &["revert", "--abort"], "").await;
@@ -6366,6 +6434,15 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                             }
                         }
                     }
+                    // 自动上线时连不上 GitHub 停下的：连上了就接着上线
+                    if let Some(it) = site_ops::load_queue(&dir).into_iter().find(waiting_for_github) {
+                        if let Ok(site) = st.sites.get(id) {
+                            if github_reachable(&site).await && start(ctx.clone(), id, "recheck", "schedule", Some(it.id.clone())).is_ok() {
+                                log_item(&ctx, &site, "planned", &it, "GitHub 连上了，自动接着上线");
+                                continue;
+                            }
+                        }
+                    }
                     // 合并了、上线没完成（上线途中 Pilot 退出，或上传失败）超过半小时的：自动再上线一次，不然改动已经在主分支里却没人管
                     if let Ok(site) = st.sites.get(id) {
                         if site.deploy.mode != "none" {
@@ -6591,6 +6668,84 @@ mod tests {
         // 网络、发布命令设置这类不交给 AI 修：只认上传前在本地停下的
         assert!(super::stopped_before_upload("检查没通过（make test），已停止上线：exit 1"));
         assert!(!super::stopped_before_upload(crate::site_deploy::UPLOAD_NETWORK));
+    }
+
+    /// 在别的电脑上改了推到 GitHub：AI 开工前、上线前都要先取下来；文件夹里没提交的改动不能动；连不上时自动的等、手动的照做
+    #[tokio::test]
+    async fn latest_code_is_pulled_before_work_and_launch() {
+        use super::{pull_latest, waiting_for_github, Pull, GITHUB_OFFLINE, LOCAL_NOT_READY};
+        let t = tempfile::tempdir().unwrap();
+        let (repo, bare, other) = (t.path().join("repo"), t.path().join("bare.git"), t.path().join("other"));
+        let run = |d: &std::path::Path, a: &[&str]| {
+            let o = std::process::Command::new("git").arg("-C").arg(d).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(a).output().unwrap();
+            assert!(o.status.success(), "{a:?} {}", String::from_utf8_lossy(&o.stderr));
+        };
+        let read = |f: &str| std::fs::read_to_string(repo.join(f)).unwrap();
+        let elsewhere = |f: &str, v: &str| {
+            std::fs::write(other.join(f), v).unwrap();
+            run(&other, &["commit", "-qam", "edit elsewhere"]);
+            run(&other, &["push", "-q", "origin", "main"]);
+        };
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.md"), "1").unwrap();
+        std::fs::write(repo.join("b.md"), "1").unwrap();
+        run(&repo, &["add", "-A"]);
+        run(&repo, &["commit", "-qm", "init"]);
+        run(t.path(), &["init", "-q", "--bare", "-b", "main", "bare.git"]);
+        run(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+        run(&repo, &["push", "-q", "origin", "main"]);
+        run(t.path(), &["clone", "-q", &bare.to_string_lossy(), "other"]);
+        let site: crate::sites::Site = serde_json::from_value(serde_json::json!({ "id": "s", "name": "s", "source": "local", "local_dir": repo, "default_branch": "main", "created_at": 0, "updated_at": 0 })).unwrap();
+        let jobs = crate::site_jobs::Jobs::default();
+        let job = jobs.start(None, "s", "ops:test", "测试", &[]).unwrap();
+
+        elsewhere("a.md", "2");
+        pull_latest(&site, &repo, &job, Pull::Work).await.unwrap();
+        assert_eq!(read("a.md"), "2", "开工前取到最新的");
+        elsewhere("a.md", "3");
+        pull_latest(&site, &repo, &job, Pull::Auto).await.unwrap();
+        assert_eq!(read("a.md"), "3", "上线前取到最新的");
+
+        // 有没提交的改动：不动，上线停下说明原因，开工照旧
+        elsewhere("a.md", "4");
+        std::fs::write(repo.join("b.md"), "正在改").unwrap();
+        for why in [Pull::Auto, Pull::Manual] {
+            let e = pull_latest(&site, &repo, &job, why).await.unwrap_err();
+            assert!(e.starts_with(LOCAL_NOT_READY) && e.contains("b.md"), "{e}");
+        }
+        pull_latest(&site, &repo, &job, Pull::Work).await.unwrap();
+        assert_eq!((read("a.md").as_str(), read("b.md").as_str()), ("3", "正在改"));
+        // 提交以后就能取了，两边的改动都在
+        run(&repo, &["commit", "-qam", "mine"]);
+        pull_latest(&site, &repo, &job, Pull::Auto).await.unwrap();
+        assert_eq!((read("a.md").as_str(), read("b.md").as_str()), ("4", "正在改"));
+
+        // 不在主分支：不动
+        elsewhere("a.md", "5");
+        run(&repo, &["checkout", "-q", "-b", "mywork"]);
+        pull_latest(&site, &repo, &job, Pull::Manual).await.unwrap();
+        assert_eq!(read("a.md"), "4");
+        run(&repo, &["checkout", "-q", "main"]);
+
+        // 改到同一处：停下，本地原样
+        std::fs::write(repo.join("a.md"), "mine").unwrap();
+        run(&repo, &["commit", "-qam", "mine too"]);
+        assert!(pull_latest(&site, &repo, &job, Pull::Auto).await.unwrap_err().contains("同一处"));
+        assert_eq!(read("a.md"), "mine");
+
+        // 连不上：自动的等，手动的照做
+        run(&repo, &["remote", "set-url", "origin", &t.path().join("gone.git").to_string_lossy()]);
+        let e = pull_latest(&site, &repo, &job, Pull::Auto).await.unwrap_err();
+        assert!(e.starts_with(GITHUB_OFFLINE), "{e}");
+        pull_latest(&site, &repo, &job, Pull::Manual).await.unwrap();
+        assert!(!super::github_reachable(&site).await);
+        let item = QueueItem { status: "proposed".into(), branch: "pilot/x".into(), verdict: format!("自动上线失败：{e}"), ..Default::default() };
+        assert!(waiting_for_github(&item));
+        assert!(!waiting_for_github(&QueueItem { verdict: "自动上线失败：和主分支上的改动冲突了，合不进去".into(), ..item }));
+        // 没有 GitHub 的站点：不受影响
+        run(&repo, &["remote", "remove", "origin"]);
+        pull_latest(&site, &repo, &job, Pull::Auto).await.unwrap();
     }
 
     #[test]
