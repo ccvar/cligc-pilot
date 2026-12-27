@@ -2720,6 +2720,22 @@ fn facts_message(title: &str, claims: &[String], unverified: &str) -> String {
     msg
 }
 
+/// 新判定跟着跑一遍，把两套结果记下来（见 gate）。只记录，不改判定；出什么错都不影响上线
+#[allow(clippy::too_many_arguments)]
+async fn shadow_gate(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, split: crate::gate::Split, old: &str, diff: &str, wt: &Path, base_sha: &str, head_sha: &str, out: &Path, money_ok: bool) {
+    let started = std::time::Instant::now();
+    let prev = crate::syndicate::built_out(&ctx.state(), site).ok().filter(|p| p != out && crate::gate::has_pages(p));
+    // 产物目录就是源码目录的站（Go）没有静态网页可比
+    let is_static = !matches!(site.build.out_dir.trim(), "" | "." | "./");
+    let case = crate::gate::Case { diff, wt, base_sha, head_sha, domain: &site.domain, money_ok, prev: prev.filter(|_| is_static), out: is_static.then(|| out.to_path_buf()) };
+    let (mode, why_source, ask, note) = crate::gate::compare(case, split).await;
+    if (old == "auto") != ask.is_empty() {
+        job.line(&format!("新判定（只在后台对比，不影响这次）：{}", if ask.is_empty() { "会自动上线".to_string() } else { format!("会等你确认：{}", ask.join("；")) }));
+    }
+    let rec = crate::gate::Record { ts: now(), item: item.id.clone(), title: item.opp.title.clone(), base: base_sha.into(), head: head_sha.into(), old: old.into(), ask, note, mode, why_source, ms: started.elapsed().as_millis() as u64 };
+    crate::gate::save(&ctx.site_dir(&site.id), &rec);
+}
+
 async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u8, cb: &CodeBase, wt: &Path, base_sha: &str, branch: &str) -> Result<String, String> {
     let site_dir = ctx.site_dir(&site.id);
     let (wt, base_sha, branch) = (wt.to_path_buf(), base_sha.to_string(), branch.to_string());
@@ -2966,12 +2982,15 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     if docs_auto {
         blocks.retain(|b| b.kind != "content_api");
     }
+    // 新判定（gate）：只在后台对比，下面 `shadow` 收集的东西不参与这次的判定
+    let mut shadow = crate::gate::Split::of(&blocks);
     // 能在卡片上点「这类以后不拦」的拦截类型
     let mut kinds: Vec<String> = blocks.iter().filter(|b| !b.kind.is_empty()).map(|b| b.kind.to_string()).collect();
     let mut reasons: Vec<String> = if level >= 5 { blocks.into_iter().map(|b| b.text).collect() } else { cls.reasons.clone() };
     // 正文在线上数据库、内容技能识别出来了但你还没确认：AI 取不到正文，只能另写脚本（blockvar 的 patch-*.py），
     // 上线也不会改变页面。拦下来时把真正的原因说清楚
     if !reasons.is_empty() && crate::content_skill::load(&site_dir).is_some_and(|c| c.external && !c.confirmed && !c.get.is_empty()) && !diff.contains(" b/.pilot/content/") {
+        shadow.ask.push("正文存在线上数据库里，内容技能还没确认".into());
         reasons.push("这个站的正文存在线上数据库里，站点设置里的「内容技能」还没确认，AI 改不到线上正文，这次的改动上线也不会改变页面。先到站点设置 → 内容技能点确认，再让这条重做".to_string());
     }
     // 新加的跳转规则对照构建产物：目标页面要存在、来源不能盖住已有页面。精确地址的旧网址加进验收页面，上线后真的打开一遍
@@ -2986,6 +3005,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
                 site_ops::update_item(&site_dir, &item.id, now(), |i| i.pages.extend(olds.clone()))?;
             }
         } else {
+            shadow.ask.extend(problems.iter().cloned());
             reasons.extend(problems.into_iter().map(|p| format!("{p}，留给你确认")));
         }
     }
@@ -3011,6 +3031,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         if !lonely.is_empty() && level >= 5 && rules.lets("orphan") {
             job.line(&format!("新页面 {} 还是没有站内链接指向它，方案的拦截等级放行这类，照样上线", lonely.join("、")));
         } else if !lonely.is_empty() {
+            shadow.note.push(format!("新页面 {} 没有任何站内链接指向它", lonely.join("、")));
             reasons.push(format!("新页面 {} 没有任何站内链接指向它（会成孤立页）{}，留给你确认", lonely.join("、"), if item.links_fixed { "，AI 补过一次还是没有" } else { "" }));
             kinds.push("orphan".into());
         }
@@ -3048,6 +3069,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
         }
         if !dead.is_empty() {
+            shadow.note.push(format!("新加的站内链接打不开：{show}"));
             reasons.push(format!("新加的站内链接打不开：{show}{}，留给你确认", if item.dead_links_fixed { "，AI 改过一次还是不对" } else { "" }));
         } else if !links.is_empty() {
             job.line(&format!("新加的 {} 个站内链接在构建出来的网站里都打得开", links.len()));
@@ -3066,11 +3088,23 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         }
         let tried = if item.facts_fixed { "，AI 改过一次还有" } else { "" };
         if !claims.is_empty() {
+            shadow.ask.push(format!("没联网却写成当天核对过（{show}）"));
             reasons.push(format!("这次没联网，页面却写成当天核对过（{show}）{tried}，留给你确认"));
         }
         if !item.unverified.is_empty() {
+            shadow.ask.push(format!("AI 说没核实：{}", item.unverified));
             reasons.push(format!("AI 说这些内容没核实：{}{tried}，留给你核对", item.unverified.trim_end_matches(['。', '；'])));
         }
+    }
+    // 方案不允许的动作、站点被标记危险：两套判定都等人
+    if !managed.allows(&item.opp.change) {
+        shadow.ask.push(format!("方案不允许「{}」这类改动", crate::managed::action_label(&item.opp.change)));
+    }
+    if !managed.allows("new_content") && !crate::managed::new_page_files(&diff).is_empty() {
+        shadow.ask.push("方案不允许写新页面".into());
+    }
+    if !crate::safety::load(&site_dir).summary().is_empty() {
+        shadow.ask.push("站点被标记为危险网站".into());
     }
     let mut verdict = if let Err(e) = &built {
         format!("检查没通过：{}", e.lines().next().unwrap_or(""))
@@ -3192,6 +3226,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
                     } else {
                         job.step("quality", "failed", &format!("没过：{why}"));
                         verdict = format!("内容质检没过（判断模型 Jev）{}：{why}，留给你确认", if item.jev_rewritten { "，AI 按原因重写过一次还是没过" } else { "" });
+                        shadow.note.push(format!("内容质检没过：{why}"));
                         kinds.push("jev".into());
                     }
                 }
@@ -3220,6 +3255,9 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         fix_round(ctx, site, job, item, &wt, msg, "质检没过后重写", &format!("ops: revise {} after quality check", path_of(&item.opp.page))).await?;
         // 再走一遍：构建、检查、规则、质检（这次 jev_rewritten 已经记上，不会再重写）
         return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
+    }
+    if checks_ok && level >= 5 && !job.canceled() {
+        shadow_gate(ctx, site, job, item, shadow, &verdict, &money_diff, &wt, &base_sha, &head_sha, &out_dir, rules.lets("money")).await;
     }
     // 推送 + 开 PR（GitHub）；本地来源留在本地分支。检查没通过的不推送。
     let mut pr = crate::site_github::Pr::default();

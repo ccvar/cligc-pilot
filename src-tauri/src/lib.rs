@@ -25,6 +25,7 @@ mod api_profiles;
 mod api_reasoning;
 mod editorial;
 mod fleet_cmds;
+mod gate;
 mod github;
 mod brains;
 mod conns;

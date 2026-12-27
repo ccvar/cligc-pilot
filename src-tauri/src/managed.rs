@@ -221,9 +221,29 @@ const OPEN_LETS: &[&str] = &["html", "package", "orphan", "jev"];
 pub struct Block {
     pub kind: &'static str,
     pub text: String,
+    /// 只给后台对比的新判定用（见 gate），原来的判定不看
+    pub weight: Weight,
+}
+
+/// 新判定（gate）里这条原因的轻重
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Weight {
+    /// 难挽回：等人确认
+    Ask,
+    /// 看构建出来的网页就知道有没有事；没有网页可比时等人
+    Page,
+    /// 只记一笔
+    Note,
+    /// 推荐内容：gate 自己重新算
+    Money,
 }
 fn block(kind: &'static str, text: String) -> Block {
-    Block { kind, text }
+    Block { kind, text, weight: if kind == "money" { Weight::Money } else { Weight::Note } }
+}
+
+/// 难挽回的（见 Weight::Ask）
+fn ask(kind: &'static str, text: String) -> Block {
+    Block { weight: Weight::Ask, ..block(kind, text) }
 }
 
 /// 自动上线判定用的方案规则（见 `ManagedGroup::rules`）。
@@ -1689,6 +1709,105 @@ pub fn money_name_in(lines: &str, last: &str) -> bool {
             name.trim_start_matches('$').rsplit('.').next() == Some(last) || value == last
         })
     })
+}
+
+/// 一个链接是不是推荐链接（见 `money_atoms`），是就返回比较用的写法
+pub fn money_links(href: &str) -> Vec<String> {
+    let mut v: Vec<String> = money_atoms(href).into_iter().filter(|a| a.contains('/')).collect();
+    let seps = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '`' | ',' | '，' | '。' | '）' | '（' | '{' | '}' | '\\' | '*');
+    for t in href.split(seps).filter(|t| join_link(t)) {
+        let t = t.trim_end_matches(['.', ';', ':', '!']).to_string();
+        if !v.contains(&t) {
+            v.push(t);
+        }
+    }
+    v
+}
+
+/// 网址里没有推荐词、码直接写在路径或参数里的邀请链接：`https://www.okx.com/join/OK6669`、`/signup/ABC123`、`?vipCode=abcd`
+fn join_link(u: &str) -> bool {
+    let Some((_, rest)) = u.split_once("://").filter(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https")) else { return false };
+    let (path, query) = rest.split(['#']).next().unwrap_or("").split_once('?').unwrap_or((rest.split('#').next().unwrap_or(""), ""));
+    let word = |s: &str| s.len() >= 3 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    let coded = |s: &str| word(s) && s.bytes().any(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let segs: Vec<&str> = path.split('/').skip(1).collect();
+    let in_path = segs.windows(2).any(|w| match w[0].to_ascii_lowercase().as_str() {
+        "join" => word(w[1]),
+        "a" | "r" | "i" | "register" | "signup" | "sign-up" | "partner" => coded(w[1]),
+        _ => false,
+    });
+    in_path || query.split('&').filter_map(|q| q.split_once('=')).any(|(k, v)| {
+        let k = k.to_ascii_lowercase();
+        (k.ends_with("code") || matches!(k.as_str(), "channelid" | "clickid")) && word(v)
+    })
+}
+
+/// 文字里写着的邀请码（「邀请码ABCD12」）
+pub fn written_codes(text: &str) -> Vec<String> {
+    text.lines().flat_map(money_atoms).filter(|a| ["邀请码", "推荐码", "优惠码", "返佣码"].iter().any(|k| a.starts_with(k))).collect()
+}
+
+/// 一行里真正有值的推荐内容：推荐链接、写着的码、推荐字段后面引号里的码或网址。只有名字的变量、模板拼出来的 `/go/` 不算
+fn money_literals(line: &str) -> Vec<String> {
+    let mut v: Vec<String> = money_links(line).into_iter().filter(|a| !a.ends_with("/go/")).collect();
+    // 写着的码按码本身找：原文多半是「邀请码 ABCD12」，中间有空格（见 money_grep）
+    v.extend(written_codes(line).iter().map(|a| a.trim_start_matches(['邀', '请', '推', '荐', '优', '惠', '返', '佣', '码']).to_string()));
+    let low = line.to_ascii_lowercase();
+    for w in MONEY_WORDS {
+        for (i, _) in low.match_indices(w) {
+            // 字段名剩下的部分、引号、空格、冒号或等号，后面是引号里的值
+            let rest = line[i + w.len()..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').trim_start_matches(['"', '\'']).trim_start();
+            let Some(rest) = rest.strip_prefix([':', '=']).map(|r| r.trim_start_matches(['=', ' ', '\t'])) else { continue };
+            let Some(q) = rest.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else { continue };
+            let Some(val) = rest[1..].split(q).next() else { continue };
+            let code = val.len() >= 4 && !val.contains(|c: char| c.is_whitespace() || matches!(c, '{' | '$' | '%')) && val.is_ascii() && (val.starts_with("http") || val.bytes().any(|b| b.is_ascii_digit()) || val.bytes().all(|b| b.is_ascii_uppercase()));
+            if code {
+                v.push(val.to_string());
+            }
+        }
+    }
+    v
+}
+
+/// 差异里加上 / 去掉的推荐值（文件，值），两边都有的抵掉；测试代码不看
+pub fn money_values(diff: &str) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let files: Vec<FileDiff> = split_diff(diff).into_iter().filter(|f| !test_source(&f.file) || is_page_file(&f.file)).collect();
+    let pick = |lines: fn(&FileDiff) -> &Vec<String>| {
+        let mut v: Vec<(String, String)> = files.iter().flat_map(|f| lines(f).iter().flat_map(|l| money_literals(l)).map(|a| (f.file.clone(), a)).collect::<Vec<_>>()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let (added, removed) = (pick(|f| &f.added), pick(|f| &f.removed));
+    let not_in = |v: &[(String, String)], o: &[(String, String)]| v.iter().filter(|(_, a)| !o.iter().any(|(_, b)| a == b)).cloned().collect::<Vec<_>>();
+    (not_in(&added, &removed), not_in(&removed, &added))
+}
+
+/// 新加的外部脚本 / 嵌入页面（文件，地址）；同一份差异里删掉过同一个地址的不算。没有网页可比的站点用
+pub fn added_externals(diff: &str) -> Vec<(String, String)> {
+    let urls = |l: &str| {
+        let low = l.to_ascii_lowercase();
+        ["script", "iframe", "embed", "object"]
+            .iter()
+            .flat_map(|t| crate::site_make::tags(l, &low, t))
+            .filter_map(|t| crate::site_make::attr(t, " src").or_else(|| crate::site_make::attr(t, " data")))
+            .filter(|u| u.starts_with("http") || u.starts_with("//"))
+            .collect::<Vec<_>>()
+    };
+    let files: Vec<FileDiff> = split_diff(diff).into_iter().filter(|f| !test_source(&f.file) || is_page_file(&f.file)).collect();
+    let gone: Vec<String> = files.iter().flat_map(|f| f.removed.iter().flat_map(|l| urls(l))).collect();
+    let mut v: Vec<(String, String)> = files.iter().flat_map(|f| f.added.iter().flat_map(|l| urls(l)).map(|u| (f.file.clone(), u)).collect::<Vec<_>>()).filter(|(_, u)| !gone.contains(u)).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// `_redirects` 里的来源管不管得到这个旧页面（`/a`、`/:lang/a`、`/旧目录/*`）
+pub fn redirect_covers(from: &str, page: &str) -> bool {
+    match from.strip_suffix("/*") {
+        Some(dir) => page == dir || page.starts_with(&format!("{}/", dir.trim_end_matches('/'))),
+        None => redirect_hits(from, page) || from.strip_suffix(".html").is_some_and(|f| redirect_hits(f, page)),
+    }
 }
 
 /// 指向本站自己的完整网址换成站内相对链接（https://iepto.com/en/guides/x → /en/guides/x），推荐判定前用：
@@ -3329,7 +3448,7 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
     // 都过了就自动试运行、写入、验收，验收没过把原文写回去
     let docs: Vec<String> = split_diff(diff).into_iter().filter(|f| !f.deleted && content_doc(&f.file)).map(|f| f.file).collect();
     if !docs.is_empty() {
-        reasons.push(block("content_api", format!("{}：改的是线上数据库里的正文，上线不会改变线上内容；要你在卡片上「试运行」通过后「写入线上」", docs.join("、"))));
+        reasons.push(ask("content_api", format!("{}：改的是线上数据库里的正文，上线不会改变线上内容；要你在卡片上「试运行」通过后「写入线上」", docs.join("、"))));
     }
     let content_ext = ["md", "mdx", "markdown", "html", "htm", "tmpl", "gohtml", "astro", "njk", "liquid", "hbs", "vue", "svelte", "json", "svg", "xml", "png", "jpg", "jpeg", "webp", "avif"];
     let (mut changed, mut new_lines) = (0usize, 0usize);
@@ -3385,18 +3504,18 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
             } else {
                 "依赖、构建 / 部署配置、服务端代码不自动改"
             };
-            reasons.push(block("", format!("{file}：{why}")));
+            reasons.push(Block { weight: if idle && !in_build_chain { Weight::Note } else { Weight::Ask }, ..block("", format!("{file}：{why}")) });
         } else if redirect_file(file) {
             // 跳转文件：只加站内精确地址的 301 这类按内容算（目标存不存在、盖不盖住已有页面，构建完再对照产物查，见 redirect_problems）
             if let Err(why) = redirect_rules(&f) {
-                reasons.push(block("", format!("{file}：{why}，跳转规则留给你确认")));
+                reasons.push(ask("", format!("{file}：{why}，跳转规则留给你确认")));
             }
         } else if is_code {
             code_files += 1;
             code_lines += f.added.len() + f.removed.len() - article_lines;
             if code == "review" {
                 let line = f.added.iter().chain(&f.removed).find(|l| !data_line(l)).map(|l| l.trim().chars().take(60).collect::<String>()).unwrap_or_default();
-                reasons.push(block("", format!("{file}：改了代码（比如「{line}」），这个方案的拦截等级是「稳妥」，代码改动留给你确认")));
+                reasons.push(ask("", format!("{file}：改了代码（比如「{line}」），这个方案的拦截等级是「稳妥」，代码改动留给你确认")));
             }
         } else if !data && !content_ext.iter().any(|e| file.ends_with(&format!(".{e}"))) {
             reasons.push(block("", format!("{file}：不是页面内容文件")));
@@ -3428,12 +3547,12 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
             let markdown = [".md", ".mdx", ".markdown"].iter().any(|e| file.ends_with(e));
             if markdown {
                 if let Some(key) = url_or_unpublish_change(&f.removed, &f.added) {
-                    reasons.push(block("", format!("{file}：改了 {key}（网址或发布状态），旧网址会失效或页面会消失，留给你确认")));
+                    reasons.push(Block { weight: Weight::Page, ..block("", format!("{file}：改了 {key}（网址或发布状态），旧网址会失效或页面会消失，留给你确认")) });
                 }
             }
             if doc {
                 if let Some(key) = doc_key_change(&f.removed, &f.added) {
-                    reasons.push(block("", format!("{file}：改了 {key}（网址、语言或发布状态），旧网址会失效或页面会消失，留给你确认")));
+                    reasons.push(ask("", format!("{file}：改了 {key}（网址、语言或发布状态），旧网址会失效或页面会消失，留给你确认")));
                 }
             }
         }
@@ -3455,17 +3574,20 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
                     continue;
                 }
                 seen.push(why);
-                reasons.push(block(kind, format!("{file}：新加的代码{why}（「{}」），留给你确认", l.trim().chars().take(60).collect::<String>())));
+                // 外部脚本由 gate 自己查（见 added_externals）；包没装构建就过不了，改依赖清单另外会拦
+                let weight = if matches!(kind, "html" | "package") || why == "引入外部脚本" { Weight::Note } else { Weight::Ask };
+                reasons.push(Block { weight, ..block(kind, format!("{file}：新加的代码{why}（「{}」），留给你确认", l.trim().chars().take(60).collect::<String>())) });
             }
         }
         if f.deleted {
-            reasons.push(block("", format!("{file}：删除文件不自动执行")));
+            let weight = if is_page_file(file) && !test_source(file) { Weight::Page } else { Weight::Note };
+            reasons.push(Block { weight, ..block("", format!("{file}：删除文件不自动执行")) });
             continue;
         }
         if f.new_file {
             new_lines += f.added.len();
             if !rules.new_content {
-                reasons.push(block("", format!("{file}：新内容需要运营人员确认后发布")));
+                reasons.push(ask("", format!("{file}：新内容需要运营人员确认后发布")));
             }
         } else if !is_code {
             // 已有的内容 / 数据文件里多出来的行是新写的内容（比如往文章列表里加一整篇），按新增内容的上限算；被替换的行才算改动
@@ -3520,7 +3642,7 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
     }
     reasons.extend(money_blocks(rules, &money_out, &money_in));
     if code == "small" && (code_lines > SMALL_CODE_LINES || code_files > SMALL_CODE_FILES) {
-        reasons.push(block("", format!("代码改动 {code_lines} 行、{code_files} 个文件，超过「小改动」的上限（{SMALL_CODE_LINES} 行、{SMALL_CODE_FILES} 个文件）")));
+        reasons.push(ask("", format!("代码改动 {code_lines} 行、{code_files} 个文件，超过「小改动」的上限（{SMALL_CODE_LINES} 行、{SMALL_CODE_FILES} 个文件）")));
     }
     let max = rules.max_changed();
     if changed > max {
