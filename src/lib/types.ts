@@ -473,7 +473,7 @@ export interface SiteSummary {
   /** AI 搜索 / 聊天带来的会话：近 28 天、前 28 天 */
   ai_sessions?: number; ai_sessions_prev?: number;
   /** 近 7 / 14 / 28 / 90 天（和前一段比）的用户、搜索点击、展示、每天会话；前一段数据不够时 *_prev 为 0 */
-  wins?: Record<string, { users: number; users_prev: number; clicks: number; clicks_prev: number; clicks_base?: number; impressions: number; trend: number[] }>;
+  wins?: Record<string, { users: number; users_prev: number; clicks: number; clicks_prev: number; clicks_base?: number; impressions: number; google_clicks?: number; google_impressions?: number; trend: number[] }>;
   /** 各数据源按天数据的最新一天（YYYY-MM-DD）；Search Console 有几天的数据 */
   ga4_end?: string; gsc_end?: string; bing_end?: string; gsc_days?: number;
 }
@@ -507,6 +507,25 @@ export interface LinkReport {
   scanned?: number;
   total?: number;
   links: LinkResult[];
+}
+/** 全部站点汇总里的一项：base / prev 只算前一段也有数据的站点，用来算涨跌 */
+export interface TotalMetric { now: number; base: number; prev: number; trend: number[] }
+export interface FleetTotals {
+  days: number;
+  ga_end: string;
+  search_end: string;
+  users: TotalMetric;
+  sessions: number;
+  engaged: number;
+  impressions: TotalMetric;
+  clicks: TotalMetric;
+  google_impressions: number;
+  google_clicks: number;
+  ai: TotalMetric;
+  ai_sources: [string, number][];
+  channels: { key: string; sessions: number; engaged: number }[];
+  ga_sites: number;
+  channel_sites: number;
 }
 export interface SiteRow {
   channels?: ChannelBrief[];

@@ -181,10 +181,41 @@ pub async fn google_token(conns: &ConnStore, conn_id: &str, scopes: &[&str]) -> 
 /// 算「AI 带来的访问」的来源（GA4 的 sessionSource，部分匹配、不分大小写）
 pub const AI_SOURCES: &str = "chatgpt|openai|perplexity|gemini\\.google|bard\\.google|copilot|claude\\.ai|deepseek|kimi|moonshot|doubao|yuanbao|tongyi|qianwen|metaso|you\\.com|phind|poe\\.com|meta\\.ai|grok|mistral";
 
-/// GA4：近 180 天按天（全部站点列表要算近 90 天和前 90 天）、近 28 天（和前 28 天）按页面、来源、事件。
+/// 一条来源（GA4 的 sessionSourceMedium，如「google / organic」）算哪个渠道：direct / search / ai / referral / other
+pub fn channel_of(source_medium: &str) -> &'static str {
+    let s = source_medium.to_lowercase();
+    let (src, medium) = s.split_once(" / ").unwrap_or((&s, ""));
+    if AI_SOURCES.split('|').any(|p| src.contains(&p.replace('\\', ""))) {
+        "ai"
+    } else if src == "(direct)" {
+        "direct"
+    } else if medium == "organic" {
+        "search"
+    } else if medium == "referral" {
+        "referral"
+    } else {
+        "other"
+    }
+}
+
+/// 按天 × 来源的明细合成按天 × 渠道（明细行太多，不留）
+fn by_channel(rows: Vec<GaRow>) -> Vec<GaRow> {
+    let mut m: std::collections::BTreeMap<(String, &'static str), GaRow> = Default::default();
+    for r in rows {
+        let ch = channel_of(&r.key2);
+        let e = m.entry((r.key.clone(), ch)).or_insert_with(|| GaRow { key: r.key.clone(), key2: ch.into(), ..Default::default() });
+        e.sessions += r.sessions;
+        e.users += r.users;
+        e.views += r.views;
+        e.engaged += r.engaged;
+    }
+    m.into_values().collect()
+}
+
+/// GA4：近 190 天按天（全部站点列表要算近 90 天和前 90 天，再留几天给出数晚的）、近 28 天（和前 28 天）按页面、来源、事件。
 async fn fetch_ga4(token: &str, property: &str, dir: &Path) -> Result<(String, String), String> {
     let (start90, end) = (day(90), day(1));
-    let start180 = day(180);
+    let start190 = day(190);
     let (start28, prev_start, prev_end) = (day(28), day(56), day(29));
     let gm = ["sessions", "totalUsers", "screenPageViews", "engagedSessions"];
     let to_ga = |rows: Vec<(Vec<String>, Vec<f64>)>| -> Vec<GaRow> {
@@ -199,7 +230,7 @@ async fn fetch_ga4(token: &str, property: &str, dir: &Path) -> Result<(String, S
             })
             .collect()
     };
-    let mut daily = to_ga(google::ga4_report(token, property, &start180, &end, &["date"], &gm, 400, None).await?);
+    let mut daily = to_ga(google::ga4_report(token, property, &start190, &end, &["date"], &gm, 400, None).await?);
     for r in daily.iter_mut() {
         // GA4 的 date 是 YYYYMMDD
         if r.key.len() == 8 {
@@ -229,6 +260,16 @@ async fn fetch_ga4(token: &str, property: &str, dir: &Path) -> Result<(String, S
             }
         }
         write_json(dir, "ga4_ai.json", &ai)?;
+    }
+    // 流量渠道：按天、按来源拉近 90 天，合成按天 × 渠道。拉不到不影响别的
+    if let Ok(rows) = google::ga4_report(token, property, &day(95), &end, &["date", "sessionSourceMedium"], &gm, 100_000, None).await {
+        let mut rows = to_ga(rows);
+        for r in rows.iter_mut() {
+            if r.key.len() == 8 {
+                r.key = format!("{}-{}-{}", &r.key[..4], &r.key[4..6], &r.key[6..]);
+            }
+        }
+        write_json(dir, "ga4_channels.json", &by_channel(rows))?;
     }
     // 事件：先按事件名，再按注册过的事件级自定义维度拆分（如 exchange / placement）。
     let standard = ["page_view", "session_start", "first_visit", "user_engagement", "scroll"];
@@ -265,9 +306,9 @@ async fn fetch_ga4(token: &str, property: &str, dir: &Path) -> Result<(String, S
     Ok((start90, end))
 }
 
-/// Search Console：近 180 天按天（全部站点列表要算近 90 天和前 90 天）；近 28 天与前 28 天的查询词、页面；查询词×页面；sitemap。
+/// Search Console：近 190 天按天（全部站点列表要算近 90 天和前 90 天，再留几天给出数晚的）；近 28 天与前 28 天的查询词、页面；查询词×页面；sitemap。
 async fn fetch_gsc(token: &str, site: &str, dir: &Path) -> Result<(String, String), String> {
-    let daily = search_rows(google::gsc_query(token, site, &day(183), &day(1), &["date"], 1000).await?);
+    let daily = search_rows(google::gsc_query(token, site, &day(190), &day(1), &["date"], 1000).await?);
     // 以最近一天有数据的日期为截止日。查询用的是 dataState=all，最近两天的数据还不完整：往前退两天，
     // 不然「近 28 天」末尾少算、「前 28 天」是完整的，页面会系统性地被判成下滑
     let end = daily.iter().map(|r| r.key.clone()).max().unwrap_or_else(|| day(3));
@@ -646,6 +687,11 @@ pub struct Win {
     #[serde(default)]
     pub clicks_base: f64,
     pub impressions: f64,
+    /// 其中 Google 的点击、展示（剩下的是 Bing）
+    #[serde(default)]
+    pub google_clicks: f64,
+    #[serde(default)]
+    pub google_impressions: f64,
     #[serde(default)]
     pub trend: Vec<f64>,
 }
@@ -653,7 +699,7 @@ pub struct Win {
 /// 全部站点列表能选的统计时间段（天）
 pub const WIN_DAYS: [u32; 4] = [7, 14, 28, 90];
 
-pub const SUMMARY_V: u32 = 8;
+pub const SUMMARY_V: u32 = 9;
 
 /// 按天数据够不够覆盖「前一段」：最早一天要早于最新一天往前 2×days−1 天
 fn covers<T>(rows: &[T], date: impl Fn(&T) -> &str, days: i64) -> bool {
@@ -760,6 +806,8 @@ pub fn compute_summary(site_dir: &Path) -> Summary {
                     clicks_prev: prev,
                     clicks_base: base,
                     impressions: gi.0 + bi.0,
+                    google_clicks: g.0,
+                    google_impressions: gi.0,
                     trend: s.2.into_iter().map(|(_, v)| v).collect(),
                 };
                 (n, w)
@@ -1054,6 +1102,16 @@ mod failure_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sources_map_to_channels() {
+        for (s, want) in [("(direct) / (none)", "direct"), ("google / organic", "search"), ("chatgpt.com / referral", "ai"), ("gemini.google.com / referral", "ai"), ("claude.ai / (not set)", "ai"), ("example.com / referral", "referral"), ("(not set) / (not set)", "other"), ("x / social", "other")] {
+            assert_eq!(channel_of(s), want, "{s}");
+        }
+        let r = |k2: &str, n: f64| GaRow { key: "2026-12-01".into(), key2: k2.into(), sessions: n, ..Default::default() };
+        let out = by_channel(vec![r("google / organic", 2.0), r("bing / organic", 3.0), r("(direct) / (none)", 1.0)]);
+        assert_eq!(out.iter().map(|x| (x.key2.as_str(), x.sessions)).collect::<Vec<_>>(), [("direct", 1.0), ("search", 5.0)]);
+    }
+
     #[test]
     fn a_one_or_two_day_spike_does_not_count_as_a_baseline() {
         let day = |offset: i64, clicks: f64| Row { key: (chrono::NaiveDate::from_ymd_opt(2026, 11, 3).unwrap() - chrono::Duration::days(offset)).format("%Y-%m-%d").to_string(), clicks, ..Default::default() };

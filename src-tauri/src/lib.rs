@@ -26,6 +26,7 @@ mod api_profiles;
 mod api_reasoning;
 mod editorial;
 mod fleet_cmds;
+mod fleet_totals;
 mod gate;
 mod page_guard;
 mod github;
@@ -5285,6 +5286,7 @@ pub fn run() {
             launch_cmds::gsc_setup_domain,
             launch_cmds::ga4_accounts,
             fleet_cmds::sites_overview,
+            fleet_totals::sites_totals,
             fleet_cmds::pending_across_sites,
             fleet_cmds::recent_ships,
             fleet_cmds::external_changes,

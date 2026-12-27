@@ -12,7 +12,7 @@
   import { startDrag } from '$lib/state/ui.svelte.js';
   import { openSite, openSiteImport, pendingDeploys, loadPendingDeploys, deployAllPending } from '$lib/state/sites.svelte.js';
   import { openSiteCreate, isMaking } from '$lib/state/siteCreate.svelte.js';
-  import { fleet, inPicks, applyFilter, sortRows, change, searchCtr, win, setDays, STAT_DAYS, syncAllData, checkAllHealth, loadPending, PAGE_SIZE, ISSUE_GROUPS, issueRows, ignoreIssues, dataErrors, noAccess, noAccessNames, type SiteSort } from '$lib/state/fleet.svelte.js';
+  import { fleet, inPicks, applyFilter, sortRows, change, searchCtr, engineTip, win, setDays, STAT_DAYS, syncAllData, checkAllHealth, loadPending, PAGE_SIZE, ISSUE_GROUPS, issueRows, ignoreIssues, dataErrors, noAccess, noAccessNames, type SiteSort } from '$lib/state/fleet.svelte.js';
   import { STATUS_LABEL, KIND_LABEL } from '$lib/state/ops.svelte.js';
   import { AUTONOMY_LABEL, openManaged } from '$lib/state/managed.svelte.js';
   import { ago, full, num } from './fmt';
@@ -21,6 +21,7 @@
   import HistoryBoard from './HistoryBoard.svelte';
   import SitePicker from './SitePicker.svelte';
   import DeployMark from './DeployMark.svelte';
+  import FleetSummary from './FleetSummary.svelte';
   import { usd } from '$lib/state/growth.svelte.js';
 
   // 制作中的站点在「站点制作」里，不进全部站点的列表和统计
@@ -230,6 +231,7 @@
       {:else if !all.length}
         <div class="card"><p class="hint">还没有站点。导入一个已有的站点，或到「站点制作」让 AI 从零做一个；做好并配置上线后会出现在这里。</p></div>
       {:else}
+        <FleetSummary rows={filtered} />
         <div class="card tbl-card sticky-card">
           <table class="tbl sticky-head">
             <thead><tr>
@@ -261,9 +263,9 @@
                       <!-- 接了 Search Console 但一天数据都没有：多半是新验证的站，Google 还没出数据 -->
                       <td class="num nodata" data-tip="Search Console 还没出数据：新验证的站一般要等几天才有">Google 还没数据</td><td class="num c-impr nodata">—</td><td class="num c-impr nodata">—</td>
                     {:else}
-                      <td class="num"><span class="v">{n(w.clicks)}</span>{@render delta(w.clicks_base, w.clicks_prev)}</td>
-                      <td class="num c-impr"><span class="v">{n(w.impr)}</span></td>
-                      <td class="num c-impr"><span class="v">{w.impr > 0 ? `${(searchCtr(r) * 100).toFixed(1)}%` : '—'}</span></td>
+                      <td class="num"><span class="v" data-tip={engineTip(r, 'clicks')}>{n(w.clicks)}</span>{@render delta(w.clicks_base, w.clicks_prev)}</td>
+                      <td class="num c-impr"><span class="v" data-tip={engineTip(r, 'impr')}>{n(w.impr)}</span></td>
+                      <td class="num c-impr"><span class="v" data-tip={engineTip(r, 'ctr')}>{w.impr > 0 ? `${(searchCtr(r) * 100).toFixed(1)}%` : '—'}</span></td>
                     {/if}
                     <td class="num c-idx"><span class="v">{sm.google_pages ?? 0}{#if sm.sitemap_urls}<span class="of">/{n(sm.sitemap_urls)}</span>{/if}</span>{#if sm.bing_indexed}<small class="bi"><BingMark size={10} />{n(sm.bing_indexed)}</small>{/if}</td>
                     <td class="c-trend">{@render spark(w.trend)}</td>

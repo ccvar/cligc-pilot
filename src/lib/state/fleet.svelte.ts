@@ -8,6 +8,7 @@ import { brainLabel, brainTitle, modelIcon } from './models.js';
 import { launcher } from './launcher.svelte.js';
 import { effortLabel } from '$lib/effortStops';
 import { isNoAccess } from '$lib/friendlyError';
+import { num } from '$lib/components/site/fmt';
 
 export type SiteFilter = 'all' | 'attention' | 'unsafe' | 'offline' | 'expiry' | 'failed' | 'links' | 'indexnow' | 'dataerr' | 'down' | 'proposed' | 'nodata';
 export type SiteSort = 'name' | 'active' | 'clicks' | 'change' | 'pending' | 'users' | 'impr' | 'ctr' | 'indexed' | 'revenue';
@@ -29,6 +30,15 @@ export function win(r: SiteRow) {
   // clicks_base：算涨跌用的本段点击（只算前一段也有数据的来源）
   if (w) return { users: w.users, users_prev: w.users_prev, clicks: w.clicks, clicks_prev: w.clicks_prev, clicks_base: w.clicks_base ?? w.clicks, impr: w.impressions, trend: w.trend };
   return { users: s.users ?? 0, users_prev: s.users_prev ?? 0, clicks: s.search_clicks ?? s.gsc_clicks, clicks_prev: s.search_clicks_prev ?? s.gsc_clicks_prev, clicks_base: s.search_clicks ?? s.gsc_clicks, impr: s.search_impressions ?? s.gsc_impressions, trend: s.sessions_trend ?? [] };
+}
+/** 悬停说明：Google、Bing 各自多少（没接或没数据的写明） */
+export function engineTip(r: SiteRow, k: 'clicks' | 'impr' | 'ctr'): string | null {
+  const w = r.summary.wins?.[fleet.days];
+  if (!w || w.google_clicks == null || w.google_impressions == null) return null;
+  const [gc, gi] = [w.google_clicks, w.google_impressions];
+  const [bc, bi] = [w.clicks - gc, w.impressions - gi];
+  const f = (c: number, i: number) => (k === 'ctr' ? (i > 0 ? `${((c / i) * 100).toFixed(1)}%（${num(c)} / ${num(i)}）` : '没有展示') : num(k === 'clicks' ? c : i));
+  return `Google ${r.summary.gsc_end ? f(gc, gi) : '没有数据'}\nBing ${r.summary.bing_end ? f(bc, bi) : '没有数据'}`;
 }
 /** 站点列表：Google + Bing 搜索点击率 */
 export function searchCtr(r: SiteRow): number {
@@ -85,6 +95,17 @@ function readDays(): StatDays {
 export function setDays(d: StatDays) {
   fleet.days = d;
   try { localStorage.setItem(DAYS_KEY, String(d)); } catch { /* */ }
+}
+
+const FOLD_KEY = 'cligc.pilot.summaryFold';
+/** 站点列表上面的汇总收没收起（记在本机） */
+export const summaryFold = $state({ on: readFold() });
+function readFold(): boolean {
+  try { return localStorage.getItem(FOLD_KEY) === '1'; } catch { return false; }
+}
+export function setSummaryFold(on: boolean) {
+  summaryFold.on = on;
+  try { localStorage.setItem(FOLD_KEY, on ? '1' : '0'); } catch { /* */ }
 }
 
 class FleetState {
