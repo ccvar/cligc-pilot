@@ -115,14 +115,35 @@ const DANGER: &[&str] = &[
     ".ssh/",
 ];
 
+/// 这些词后面接上这几种词尾就是普通英文词，不是命令：文章开头的 `published: 2026-12-28`、代码里的 routes.go、router。
+const PLAIN_ENDINGS: &[(&str, &[&str])] = &[("publish", &["ed", "er", "ers", "ing"]), ("route", &["s", "r", "rs", "d"]), ("deploy", &["ed"])];
+
+/// 只是在看文件、写文章时常见的词：命中的全是这些，才值得再看一眼是不是真要执行（见 acp::only_mentions_danger）。
+/// 删除、外发、连服务器、读密钥这些不在里面，命中就拦
+const COMMON_WORDS: &[&str] = &["deploy", "publish", " delete", "dns", "route", "purge"];
+
 /// 判定命令是否危险（小写子串匹配）。JS 钩子里有等价正则（由 `danger_js_regex` 生成的同一份清单）。
 /// 字母 / 数字开头的词要从词头开始匹配：`grep datePublished` 里的「published」、`redeployed` 这种不算，
 /// 不然结构化数据任务连 grep datePublished 都会被当成「发布」拦掉（无人值守时直接拒绝）。
 pub fn is_dangerous(cmd: &str) -> bool {
     let c = cmd.to_lowercase();
-    DANGER.iter().any(|p| {
-        let word = p.starts_with(|ch: char| ch.is_ascii_alphanumeric());
-        c.match_indices(p).any(|(i, _)| !word || !c[..i].ends_with(|ch: char| ch.is_ascii_alphanumeric()))
+    DANGER.iter().any(|p| hits(&c, p))
+}
+
+/// 命中的词全是 COMMON_WORDS 里的（至少命中一个）
+pub fn only_common_words(cmd: &str) -> bool {
+    let c = cmd.to_lowercase();
+    let mut found = DANGER.iter().filter(|p| hits(&c, p)).peekable();
+    found.peek().is_some() && found.all(|p| COMMON_WORDS.contains(p))
+}
+
+fn hits(lower: &str, p: &str) -> bool {
+    let word = p.starts_with(|ch: char| ch.is_ascii_alphanumeric());
+    let endings = PLAIN_ENDINGS.iter().find(|(w, _)| *w == p).map_or(&[][..], |(_, e)| *e);
+    lower.match_indices(p).any(|(i, _)| {
+        let tail = &lower[i + p.len()..];
+        let letters = &tail[..tail.find(|ch: char| !ch.is_ascii_alphanumeric()).unwrap_or(tail.len())];
+        (!word || !lower[..i].ends_with(|ch: char| ch.is_ascii_alphanumeric())) && !endings.contains(&letters)
     })
 }
 
@@ -302,7 +323,11 @@ fn js_regex_escape(s: &str) -> String {
 fn danger_js_regex() -> String {
     DANGER
         .iter()
-        .map(|p| if p.starts_with(|ch: char| ch.is_ascii_alphanumeric()) { format!("(?<![a-z0-9]){}", js_regex_escape(p)) } else { js_regex_escape(p) })
+        .map(|p| {
+            let end = PLAIN_ENDINGS.iter().find(|(w, _)| w == p).map(|(_, e)| format!("(?!(?:{})(?![a-z0-9]))", e.join("|"))).unwrap_or_default();
+            let start = if p.starts_with(|ch: char| ch.is_ascii_alphanumeric()) { "(?<![a-z0-9])" } else { "" };
+            format!("{start}{}{end}", js_regex_escape(p))
+        })
         .collect::<Vec<_>>()
         .join("|")
 }
@@ -376,12 +401,12 @@ process.stdin.on('end', () => {
   const deadline = Date.now() + 15 * 60 * 1000; // 15 分钟没人点＝拒绝
   const timer = setInterval(() => {
     if (fs.existsSync(respFile)) {
-      let ans = 'deny';
-      try { ans = (JSON.parse(fs.readFileSync(respFile, 'utf8')).decision || 'deny'); } catch (e) {}
+      let ans = 'deny', why = '';
+      try { const r = JSON.parse(fs.readFileSync(respFile, 'utf8')); ans = r.decision || 'deny'; why = r.reason || ''; } catch (e) {}
       try { fs.unlinkSync(respFile); } catch (e) {}
       try { fs.unlinkSync(reqFile); } catch (e) {}
       clearInterval(timer);
-      return ans === 'allow' ? out('allow', '用户批准') : out('deny', '用户拒绝');
+      return ans === 'allow' ? out('allow', '用户批准') : out('deny', why || '用户拒绝');
     }
     if (Date.now() > deadline) {
       clearInterval(timer);
@@ -516,13 +541,42 @@ pub fn list_pending(pending_dir: &Path) -> Vec<PendingPermit> {
 
 /// 应答一条待批请求：写 `<id>.resp.json`，钩子轮询到即放行/拒绝。
 pub fn respond(pending_dir: &Path, id: &str, allow: bool) -> Result<(), String> {
+    write_response(pending_dir, id, allow, "")
+}
+
+/// 无人值守的运营任务：只读联网放行，其余拒绝并写明原因。只回「用户拒绝」的话，AI 会以为你不让它查资料：
+/// bnvar 那次用 curl 开官方页面被拒，就放弃核对、把查过的事实报成没核实。
+pub fn respond_unattended(pending_dir: &Path, p: &PendingPermit) -> Result<(), String> {
+    // 命令里只是提到 deploy、route 这类词（看文件、写文章、提交说明），没有真要执行：和托管的 Gemini 同一套判断
+    let allow = unattended_web_ok(p) || (p.tool == "Bash" && p.mode == "auto" && crate::acp::only_mentions_danger(&p.cmd));
+    write_response(pending_dir, &p.id, allow, if allow { "" } else { unattended_denial(p) })
+}
+
+fn unattended_denial(p: &PendingPermit) -> &'static str {
+    let cmd = p.cmd.to_ascii_lowercase();
+    if p.tool == "WebFetch" {
+        "无人值守任务里只能打开公网的 http(s) 网页，本机、内网地址不行。"
+    } else if cmd.contains("curl ") || cmd.contains("wget ") {
+        "无人值守任务里不能用 curl、wget，整条命令都没有执行。查资料是允许的：用 WebFetch 打开公网网页（没有这个工具就交给 web-fetch 子智能体），用 WebSearch 搜索；要看本机构建的结果，直接读构建出来的文件。这条命令里的其他步骤单独再跑。"
+    } else {
+        "无人值守任务里不执行这类命令（推送、部署、删除、改线上数据等），整条命令都没有执行。真要做这类操作的，不要换写法绕过，在最后的说明里写清楚。只是读文件、搜代码、改文件、构建，碰巧带了敏感字眼的：改用 Read、Grep、Edit、Write 工具，或把命令拆开单独跑。自己建的临时文件不用整个目录删，留着别提交就行。"
+    }
+}
+
+fn write_response(pending_dir: &Path, id: &str, allow: bool, reason: &str) -> Result<(), String> {
     if !safe_id(id) {
         return Err("非法的请求 id".into());
     }
     let resp = pending_dir.join(format!("{id}.resp.json"));
-    let body = serde_json::json!({ "decision": if allow { "allow" } else { "deny" } });
-    std::fs::write(&resp, serde_json::to_vec(&body).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("写应答失败: {e}"))
+    let body = serde_json::json!({ "decision": if allow { "allow" } else { "deny" }, "reason": reason });
+    // 先写临时文件再改名：直接写的话，钩子可能正好读到写了一半的，解析不了就当成拒绝
+    let tmp = pending_dir.join(format!("{id}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&tmp, serde_json::to_vec(&body).map_err(|e| e.to_string())?)
+        .and_then(|_| std::fs::rename(&tmp, &resp))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("写应答失败: {e}")
+        })
 }
 
 /// 这一轮是按「询问」档启动的，运行中切到了「自动」：这张卡在「自动」档下本来就不会弹，可以就地放行。
@@ -598,6 +652,40 @@ mod tests {
             assert!(!unattended_web_ok(&p("WebFetch", bad)), "{bad}");
         }
         assert!(!unattended_web_ok(&p("Bash", "git push")));
+        // 拒绝时说清楚：查资料换网页工具，推送这类不要绕
+        let why = |cmd: &str| unattended_denial(&PendingPermit { tool: "Bash".into(), cmd: cmd.into(), ..Default::default() });
+        assert!(why("cd x; curl -sL https://www.okx.com/fees").contains("WebFetch"));
+        assert!(why("git push origin main").contains("不要换写法绕过") && !why("git push").contains("WebFetch"));
+        assert!(unattended_denial(&p("WebFetch", "http://localhost:1/")).contains("公网"));
+    }
+
+    /// 真跑一遍钩子：无人值守时 curl 被拒，AI 收到的是「改用网页工具」，不是「用户拒绝」
+    #[test]
+    fn unattended_denial_reaches_the_model() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let pend = d.path().join("pending");
+        claude_flags(PermMode::Auto, "cv", d.path(), &pend, Path::new("/d/tools/ssh.js"), false).unwrap();
+        for (id, input, unattended, want) in [
+            ("a1", r#""tool_name":"Bash","tool_input":{"command":"curl -sL https://www.okx.com/fees"}"#, true, ["\"deny\"", "WebFetch"]),
+            ("a2", r#""tool_name":"WebFetch","tool_input":{"url":"https://www.okx.com/fees"}"#, true, ["\"allow\"", "用户批准"]),
+            ("a3", r#""tool_name":"Bash","tool_input":{"command":"git push"}"#, false, ["\"deny\"", "用户拒绝"]),
+        ] {
+            let mut child = Command::new("node").arg(d.path().join("permit-hook.js")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(format!("{{{input},\"tool_use_id\":\"{id}\"}}").as_bytes()).unwrap();
+            let p = (0..100).find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                list_pending(&pend).into_iter().find(|p| p.id == id)
+            }).expect("应写下待批请求");
+            if unattended { respond_unattended(&pend, &p).unwrap() } else { respond(&pend, &p.id, false).unwrap() }
+            let out = child.wait_with_output().unwrap();
+            let s = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(want.iter().all(|w| s.contains(w)), "{id}: {s}");
+        }
     }
 
     use super::*;
@@ -659,6 +747,25 @@ mod tests {
         assert!(!is_dangerous("rg -n 'datePublished|dateModified' src"));
         assert!(!is_dangerous("grep -rn redeployed docs"));
         assert!(is_dangerous("grep x a && npx wrangler deploy"));
+        // 文章开头的 published:、代码里的 routes.go 也不是命令；发布脚本、改路由照旧算
+        for ok in ["sed -i '' 's/^published: 2026/published: 2027/' a.md", "sed -n 1,140p internal/web/routes.go", "node -e 'x.publisher_fees'", "go test ./internal/router"] {
+            assert!(!is_dangerous(ok), "{ok}");
+        }
+        for bad in ["npm publish", "npm run publish:prod", "./publish.sh", "sudo route add x", "cloudflared tunnel route dns a b", "npm run deploy:prod", "./deploy.sh", "wrangler deployments list", "deployctl x"] {
+            assert!(is_dangerous(bad), "{bad}");
+        }
+        assert!(only_common_words("grep deploy a") && !only_common_words("ls") && !only_common_words("grep deploy a; curl x") && !only_common_words("cat ~/.ssh/deploy"));
+    }
+
+    /// 钩子脚本里的正则和 Rust 判断必须一致（两边不一样＝一边静默放行）
+    #[test]
+    fn hook_regex_agrees_with_rust() {
+        let cases = ["npm publish", "published: 2026", "publisher", "publishers x", "publishing a", "publish_it", "publish-x.sh", "republish", "routes.go", "router", "routed x", "route", "routex", "route add",
+            "deployed", "deployment", "deploy", "redeploy", "deploys", "a delete", "x-delete", "rm -rf a", "PUBLISH", "Published:", "curl x", "cat .ssh/a", "ls"];
+        let js = format!("const r=/{}/i;process.stdout.write(JSON.parse(process.argv[1]).map(x=>r.test(x)?1:0).join(''))", danger_js_regex());
+        let Ok(out) = std::process::Command::new("node").args(["-e", &js, &serde_json::to_string(&cases).unwrap()]).output() else { return };
+        let want: String = cases.iter().map(|c| if is_dangerous(c) { '1' } else { '0' }).collect();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]

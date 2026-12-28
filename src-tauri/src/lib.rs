@@ -28,6 +28,7 @@ mod api_reasoning;
 mod editorial;
 mod fleet_cmds;
 mod fleet_totals;
+mod fact_sources;
 mod gate;
 mod page_guard;
 mod github;
@@ -3622,8 +3623,7 @@ fn list_pending_permits(state: tauri::State<'_, AppState>) -> Vec<permit::Pendin
     let (unattended, all): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| site_runner::is_unattended(&p.conv) || !state.runs.is_running(&p.conv));
     for p in &unattended {
         // 正在跑的无人值守会话：只读联网放行（见 permit::unattended_web_ok），其余拒绝；没在跑的进程发来的一律拒绝
-        let allow = site_runner::is_unattended(&p.conv) && permit::unattended_web_ok(p);
-        let _ = permit::respond(&dir, &p.id, allow);
+        let _ = if site_runner::is_unattended(&p.conv) { permit::respond_unattended(&dir, p) } else { permit::respond(&dir, &p.id, false) };
     }
     let (auto, show): (Vec<_>, Vec<_>) = all
         .into_iter()

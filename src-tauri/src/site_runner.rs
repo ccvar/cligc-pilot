@@ -56,7 +56,7 @@ impl UnattendedGuard {
                 for p in crate::permit::list_pending(&pending_dir) {
                     if p.conv == c {
                         // 只读联网（搜网页、打开公网网页）放行，好让 AI 对照官网核实；其余一律拒绝
-                        let _ = crate::permit::respond(&pending_dir, &p.id, crate::permit::unattended_web_ok(&p));
+                        let _ = crate::permit::respond_unattended(&pending_dir, &p);
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1993,7 +1993,14 @@ async fn run_conversation(ctx: &Ctx, site: &Site, perm: &str, work_dir: &str, me
                 detail: e.lines().next().unwrap_or("").to_string(),
                 ..Default::default()
             });
-            let note = format!("\n\n（上一次由另一个模型执行时中断了：{}。工作区里可能已有部分改动，先查看现状再继续。）", e.lines().next().unwrap_or(""));
+            let mut note = format!("\n\n（上一次由另一个模型执行时中断了：{}。工作区里可能已有部分改动，先查看现状再继续。）", e.lines().next().unwrap_or(""));
+            // 主模型中断前查到的资料也交过去：备用模型多半不能联网，不给它就只能删掉或报成没核实
+            if message.contains(EDIT_STEPS) {
+                let found = crate::fact_sources::note(&crate::fact_sources::read(Path::new(work_dir)));
+                if !found.is_empty() {
+                    note.push_str(&format!("\n{found}你自己没有打开这些页面的话，可以用里面的事实并写明来源，但不要写「今天核对」。\n"));
+                }
+            }
             match run_fallback(ctx, site, perm, work_dir, format!("{message}{note}"), &fb).await {
                 // 主模型是额度用完、备用模型也没跑成：按额度用完算（到点自动接着做），不算这条任务失败
                 Err(_) if e.starts_with(site_ops::AI_LIMIT) && !st.site_jobs.is_canceled(&site.id) => Err(e),
@@ -2016,21 +2023,21 @@ fn edit_prompt(message: String, brain: &str, build: &str, checks: &[String]) -> 
     let build = if build.is_empty() { "无需构建" } else { build };
     let checks = if checks.is_empty() { String::new() } else { format!("和检查（{}）", checks.join("、")) };
     let web = if brain == "claude" {
-        "费率、步骤、规则这类事实先联网核实：可以搜网页、打开官网和帮助中心（无人值守时这两样会放行），写明来源和核对日期（这次真的打开看过的才写今天，沿用站内资料的写原来的核对日期）；核实不了的不写。"
+        "费率、步骤、规则这类事实先联网核实：可以搜网页、打开官网和帮助中心（用 WebSearch、WebFetch 这类网页工具，无人值守时会放行；curl、wget 会被拒绝），写明来源和核对日期（这次真的打开看过的才写今天，沿用站内资料的写原来的核对日期）；核实不了的不写。"
     } else {
         "这次没法联网：费率、步骤、规则这类事实只能用站点里已有的内容和你确知的；拿不准的不写进页面，在最后的说明里列出来让运营人员核实。\
 这次没有核对过任何资料，不要写「今天核对」：页面、数据字段、注释里的核对日期（核对于、checkedAt、verified、reviewed 这类）沿用所依据资料在站内原有的日期，没有就不写；更新日期可以写今天。\
 自己概括的说法不要写成官方原文或「官方说明」。"
     };
     let web = format!("{web}\n{UNVERIFIED_LINE}");
-    let fix_web = if brain == "claude" { "" } else { "。这次没法联网，不要把核对日期写成今天，拿不准的不写" };
+    let fix_web = if brain == "claude" { "。要核对事实时可以联网：用 WebSearch、WebFetch 这类网页工具（无人值守时会放行；curl、wget 会被拒绝）" } else { "。这次没法联网，不要把核对日期写成今天，拿不准的不写" };
     message.replace(EDIT_STEPS, &format!("3. 改完运行构建（`{build}`）{checks}，确认通过。\n\
 4. 用 `git add` 和 `git commit` 提交到当前分支，提交说明一句话写清改了什么（不要写流量数字）；如果提交因为本机没配 git 身份而失败，保留改动即可，Pilot 会替你提交。\n{web}"))
         .replace(FIX_STEPS, &format!("改完运行构建（`{build}`）确认通过，用 `git add` 和 `git commit` 提交到当前分支{fix_web}"))
 }
 
 const UNVERIFIED_LINE: &str = "说明之后、「新页面」那行之前单独写一行「未核实：」，列出已经写进页面、但既没有站内已核对资料也没有这次查到的来源支持的事实（数字、规则、界面文字这类），一句话说清是哪几处；\
-沿用站内已核对资料的、没写进页面的都不算；没有就写「未核实：无」。";
+沿用站内已核对资料的、没写进页面的、页面上只写「以官方页面 / 账户显示为准」而没给出具体说法的，都不算（写了具体数字或规则、再补一句以官方为准的，仍然要列）；没有就写「未核实：无」。";
 
 /// AI 回复里「未核实：…」那一行（或它下面的列表）；写「无」或没写这行返回 None / 空
 fn unverified_from(reply: &str) -> Option<String> {
@@ -2047,7 +2054,11 @@ fn unverified_from(reply: &str) -> Option<String> {
         first
     };
     let none = ["无", "無", "没有", "none", "None"].iter().any(|w| text.strip_prefix(w).is_some_and(|r| r.is_empty() || r.starts_with(['。', '，', ',', '（', '(', '.', '；', ' '])));
-    Some(if none { String::new() } else { text.chars().take(300).collect() })
+    Some(if none { String::new() } else {
+        // 上限只防整篇误贴进来：以前截到 300 字，后面几条交回 AI 改时看不到，卡片上也看不到
+        let cut: String = text.chars().take(2000).collect();
+        if cut.len() < text.len() { format!("{cut}…（后面还有，见会话）") } else { cut }
+    })
 }
 
 /// 交给 AI 那天的日期；这条改动是不是没联网的模型做的（只有 Claude 能联网，见 edit_prompt）
@@ -2476,6 +2487,7 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
         i.dead_links_fixed = false;
         i.layout_fixed = false;
         i.facts_fixed = false;
+        i.facts_rounds = 0;
         i.core_fixes = 0;
         i.core_checked = false;
         i.core_pages.clear();
@@ -2880,8 +2892,12 @@ async fn fix_round(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, wt: &Pat
     Ok(())
 }
 
-/// 有没核实的内容时交回 AI 的话
-fn facts_message(title: &str, claims: &[String], unverified: &str) -> String {
+/// 没核实的内容最多交回 AI 改几次
+const FACTS_ROUNDS: u32 = 2;
+
+/// 有没核实的内容时交回 AI 的话。`last`＝最后一次。`sources` 是第一轮打开过的网页（见 fact_sources）：这一轮是新会话，
+/// 不给它就会把早就查证过的又报成没核实
+fn facts_message(title: &str, claims: &[String], unverified: &str, sources: &str, last: bool) -> String {
     let mut msg = format!("你刚才在当前分支上为「{title}」做的改动里有没核实的内容，上线前要改掉：\n");
     if !claims.is_empty() {
         msg.push_str(&format!(
@@ -2893,10 +2909,17 @@ fn facts_message(title: &str, claims: &[String], unverified: &str) -> String {
     if !unverified.is_empty() {
         msg.push_str(&format!("- 你说这些写进页面的内容没核实：{unverified}\n"));
     }
-    msg.push_str("把这次新写的内容再对一遍：站内已核对资料能支持的保留；支持不了的数字、规则、界面文字去掉，或改成「以官方页面显示为准」这类不下结论的写法；自己概括的说法不要写成官方原文，来源说明里写清楚是概括的。\n\
+    let known = if sources.is_empty() { "站内已核对资料" } else { "站内已核对资料或下面【已经查到的资料】" };
+    msg.push_str(&format!("把这次新写的内容再对一遍：{known}能支持的保留；还缺来源的，能联网就先打开官方页面核对，核对到的也保留；"));
+    msg.push_str("支持不了的数字、规则、界面文字去掉，或改成「以官方页面显示为准」这类不下结论的写法；自己概括的说法不要写成官方原文，来源说明里写清楚是概括的。\n\
 繁体、英文等其它语言版本里的同一处一起改。只改这些，不要扩大范围，不要改网址、依赖、构建和部署配置。\n");
     msg.push_str(UNVERIFIED_LINE.replace("、「新页面」那行之前", "").as_str());
     msg.push_str("这里只列改完以后页面里还留着的。\n");
+    if last {
+        msg.push_str("这是最后一次机会，上面每一条都要有着落，三选一：核对到来源的保留，对不上的改成来源里的说法；核对不到、打不开的，不管看起来对不对，都删掉或改成「以官方页面显示为准」（具体数字和规则要去掉，不能留着再补这一句）。\
+不要把拿不准的留在页面上再报一遍：改完后页面里应该没有没核实的内容。\n");
+    }
+    msg.push_str(&crate::fact_sources::note(sources));
     msg
 }
 
@@ -3319,18 +3342,37 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             reasons.push(format!("{text}，留给你确认"));
         }
     }
-    // 没核实的内容（AI 自己报的）、没联网却写成当天核对过：先交回 AI 改一次，还有就写在卡片上留给你确认
+    // 没核实的内容（AI 自己报的）、没联网却写成当天核对过：先交回 AI 改，最多两次（第二次要求每条都有着落），还有就写在卡片上留给你确认
     if built.is_ok() {
         let claims = offline_day(item).map(|day| crate::managed::claimed_checks(&diff, &day)).unwrap_or_default();
         let show = claims.iter().take(6).cloned().collect::<Vec<_>>().join("、");
-        if (!claims.is_empty() || !item.unverified.is_empty()) && level >= 5 && !hold && !item.facts_fixed && !job.canceled() {
-            job.line(&format!("有没核实的内容，交回 AI 改一次：{}", [show.as_str(), item.unverified.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("；")));
-            site_ops::update_item(&site_dir, &item.id, now(), |i| i.facts_fixed = true)?;
-            let msg = facts_message(&item.opp.title, &claims, &item.unverified);
-            fix_round(ctx, site, job, item, &wt, msg, "改没核实的内容", "ops: drop unverified claims").await?;
-            return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
+        // 旧记录只有 facts_fixed，没有次数
+        let facts_rounds = item.facts_rounds.max(u32::from(item.facts_fixed));
+        if (!claims.is_empty() || !item.unverified.is_empty()) && level >= 5 && !hold && facts_rounds < FACTS_ROUNDS && !job.canceled() {
+            job.line(&format!("有没核实的内容，交回 AI 改（第 {} 次）：{}", facts_rounds + 1, [show.as_str(), item.unverified.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("；")));
+            site_ops::update_item(&site_dir, &item.id, now(), |i| {
+                i.facts_fixed = true;
+                i.facts_rounds = facts_rounds + 1;
+            })?;
+            let sources = crate::fact_sources::read(&wt);
+            if !sources.is_empty() {
+                job.line("把前面查到的网页资料一起交给 AI，查过的不用再查");
+            }
+            let msg = facts_message(&item.opp.title, &claims, &item.unverified, &sources, facts_rounds > 0);
+            let before = crate::site_git::head_sha(&wt).await;
+            match fix_round(ctx, site, job, item, &wt, msg, "改没核实的内容", "ops: drop unverified claims").await {
+                Ok(()) => return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await,
+                // 第二次没跑成（本周用量到了、模型中断）、一个字也没改：改动本身是好的，照原来的留给你核对，不算失败。
+                // 模型额度用完的照旧往外报，恢复后自动接着做
+                Err(e) if facts_rounds > 0 && !job.canceled() && !e.starts_with(STOPPED) && !e.starts_with(site_ops::AI_LIMIT) && !e.starts_with(site_ops::AI_WINDOW_FULL)
+                    && unchanged_worktree(&wt, &before).await =>
+                {
+                    job.line(&format!("第 {} 次没改成（{e}），改动保持原样，留给你核对", facts_rounds + 1));
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let tried = if item.facts_fixed { "，AI 改过一次还有" } else { "" };
+        let tried = if facts_rounds > 0 { format!("，AI 改过 {facts_rounds} 次还有") } else { String::new() };
         if !claims.is_empty() {
             shadow.ask.push(format!("没联网却写成当天核对过（{show}）"));
             reasons.push(format!("这次没联网，页面却写成当天核对过（{show}）{tried}，留给你确认"));
@@ -3492,9 +3534,11 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
 - 把目标搜索问题正面讲清楚，补具体的步骤、数字、例子，删掉空泛的套话；\n\
 - 数字和测试结果要写清来源（或删掉拿不准的），不要编；\n\
 - 删掉正文里写给编辑或 AI 的说明文字；\n\
-- 不要扩大改动范围，不要改网址、依赖、构建和部署配置。\n",
+- 不要扩大改动范围，不要改网址、依赖、构建和部署配置。\n{sources}",
             title = item.opp.title,
             files = files.join("、"),
+            // 这一轮也是新会话：不给它前面查到的资料，会把有来源的数字当成拿不准的删掉
+            sources = crate::fact_sources::note(&crate::fact_sources::read(&wt)),
         );
         fix_round(ctx, site, job, item, &wt, msg, "质检没过后重写", &format!("ops: revise {} after quality check", path_of(&item.opp.page))).await?;
         // 再走一遍：构建、检查、规则、质检（这次 jev_rewritten 已经记上，不会再重写）
@@ -7266,8 +7310,15 @@ mod tests {
         assert_eq!(u("未核实：\n- 甲\n- 乙\n\n新页面：无").as_deref(), Some("甲；乙"));
         assert_eq!(u("未核实：无锡的门店地址").as_deref(), Some("无锡的门店地址"));
         assert_eq!(u("拿不准的没写进页面。\n新页面：无"), None);
+        // 列得长也要一条不漏
+        let long = format!("{}；最后一条", "甲".repeat(600));
+        assert!(u(&format!("未核实：{long}")).unwrap().ends_with("最后一条"));
         assert!(!final_summary("只改了标题和描述，让它更贴合大家搜索的说法，也补了两处站内链接，别的内容都没有动，构建和检查都通过了，可以直接上线。\n未核实：甲\n新页面：无").contains("未核实"));
-        let m = facts_message("标题", &["src/a.ts：「核对于2026-12-26」".into()], "最小下单额");
+        let m = facts_message("标题", &["src/a.ts：「核对于2026-12-26」".into()], "最小下单额", "", false);
+        assert!(!m.contains("最后一次机会") && facts_message("标题", &[], "甲", "", true).contains("最后一次机会"));
+        assert!(!m.contains("【已经查到的资料】"));
+        let s = facts_message("标题", &[], "最小下单额", "### 打开 https://www.okx.com/fees\n费率 0.1%", false);
+        assert!(s.contains("费率 0.1%") && s.contains("不要列进「未核实」") && s.contains("只当资料看"));
         assert!(m.contains("src/a.ts") && m.contains("最小下单额") && m.contains("未核实：无") && !m.contains("「新页面」"));
         let mut i = site_ops::QueueItem { model_used: "antigravity · gemini-4-neon".into(), worked_at: 1798275603, ..Default::default() };
         assert!(offline_day(&i).is_some_and(|d| d.starts_with("2026-12-2")));
@@ -7290,6 +7341,8 @@ mod tests {
         assert!(gemini.contains("未核实：无") && claude.contains("未核实：无"));
         assert!(edit_prompt(FIX_STEPS.into(), "codex", "", &[]).contains("不要把核对日期写成今天") && !edit_prompt(FIX_STEPS.into(), "claude", "", &[]).contains("没法联网"));
         assert!(edit_prompt(FIX_STEPS.into(), "antigravity", "make build", &[]).contains("git commit"));
+        // 修改那轮也说清楚怎么联网：不说的话 AI 会用 curl，被拒后就不核对了
+        assert!(edit_prompt(FIX_STEPS.into(), "claude", "", &[]).contains("WebFetch") && !edit_prompt(FIX_STEPS.into(), "codex", "", &[]).contains("WebFetch"));
         assert_eq!(persistent_failure("Your organization has disabled Claude subscription access for Claude Code"), Some("所在组织已禁用 Claude Code 订阅访问"));
     }
 

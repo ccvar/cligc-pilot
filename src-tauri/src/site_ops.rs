@@ -760,6 +760,9 @@ pub struct QueueItem {
     /// 全托管时没核实的内容、没核对却写成当天核对，已经交回 AI 改过一次（只改一次）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub facts_fixed: bool,
+    /// 交回去改了几次（最多两次：第二次要求每条都有着落，见 site_runner::facts_message）
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub facts_rounds: u32,
     /// 新页面有没有被 Google 编入索引（上线 3 天后开始用 URL 检查查，见 index_check）：
     /// 空＝还没查 | indexed | not_indexed（查过、还没编入）| error（查不了，比如没接 Search Console）
     #[serde(default)]

@@ -279,6 +279,12 @@ fn chain_parts(cmd: &str) -> Option<Vec<String>> {
             (Some(open), _) if c == open => { q = None; cur.push(c); }
             (Some('"'), '\\') | (None, '\\') => { cur.push(c); if let Some(n) = chars.next() { cur.push(n); } }
             (Some(_), _) => cur.push(c),
+            // $'…' 里 \' 不是结尾，和普通引号对不上：不认
+            (None, '$') if chars.peek() == Some(&'\'') => return None,
+            // 注释到行尾为止：里面的撇号（don't）不是引号，不跳过的话会把后面几行当成引号里的文字
+            (None, '#') if cur.is_empty() || cur.ends_with([' ', '\t']) => {
+                while chars.peek().is_some_and(|n| *n != '\n') { chars.next(); }
+            }
             (None, '"' | '\'') => { q = Some(c); cur.push(c); }
             (None, ';' | '\n') => parts.push(std::mem::take(&mut cur)),
             (None, '&') if chars.peek() == Some(&'&') => { chars.next(); parts.push(std::mem::take(&mut cur)); }
@@ -373,7 +379,7 @@ fn read_only_command(cmd: &str) -> bool {
         let p = p.as_str();
         // for f in a b c / do <命令> / done
         if p == "done" { return true }
-        if let Some(rest) = p.strip_prefix("for ") { return rest.split_whitespace().nth(1) == Some("in") }
+        if let Some(rest) = p.strip_prefix("for ") { return rest.split_whitespace().nth(1) == Some("in") && !rest.contains("$(") && !rest.contains(['`', '<', '>', '|', '&', '(']) }
         let p = p.strip_prefix("do ").unwrap_or(p);
         plain_echo(p) || read_only_pipeline(p)
     })
@@ -391,15 +397,47 @@ fn read_only_segment(seg: &str) -> bool {
     let has = |f: &str| args.iter().any(|a| *a == f || a.starts_with(&format!("{f}=")));
     match first {
         "find" => !["-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"].iter().any(|f| has(f)),
-        "sort" => !has("-o") && !has("--output"),
+        // 长参数可以缩写（--comp=…）：--o… 写文件、--co… 会跑别的程序
+        "sort" => !args.iter().any(|a| a.starts_with("-o") || a.starts_with("--o") || a.starts_with("--co")),
         "uniq" => args.iter().all(|a| a.starts_with('-')),
-        // awk 程序里的 | 多半是正则（/^(a|b):/）：只拦写文件（> "f"、>> f）、接命令（| "sh"）和 system / getline
-        "awk" => { let c: String = seg.chars().filter(|c| !c.is_whitespace()).collect(); !c.contains(">\"") && !c.contains(">>") && !c.contains("|\"") && !c.contains("system") && !c.contains("getline") }
-        "git" => ["log", "show", "diff", "status", "ls-files", "grep", "blame", "rev-parse", "shortlog"].contains(&args.first().copied().unwrap_or("")) && !seg.contains("--output"),
-        "ls" | "grep" | "rg" | "cat" | "head" | "tail" | "wc" | "jq" | "cut" | "paste" | "tr" | "column" | "printf" | "echo"
+        "awk" => awk_only_prints(seg, &args),
+        "git" => ["log", "show", "diff", "status", "ls-files", "grep", "blame", "rev-parse", "shortlog"].contains(&args.first().copied().unwrap_or("")) && !seg.contains("--output")
+            // 这几个会跑外部程序
+            && !args.iter().any(|a| a.starts_with("-O") || a.starts_with("--op") || a.starts_with("--ext") || a.starts_with("--textconv")),
+        "rg" => !args.iter().any(|a| { let a = a.trim_matches(|c| c == '"' || c == '\''); a.starts_with("--pre") || a.starts_with("--hostname-bin") }),
+"sed" => sed_prints_lines(&args),
+        "ls" | "grep" | "cat" | "head" | "tail" | "wc" | "jq" | "cut" | "paste" | "tr" | "column" | "printf" | "echo"
         | "test" | "[" | "basename" | "dirname" | "stat" | "du" | "pwd" | "date" | "diff" | "nl" | "true" | "realpath" => true,
         _ => false,
     }
+}
+
+/// awk 只打印、不写文件（print > f）也不接命令（print | c、"c" | getline、system）。
+/// 正则里的 |（/^(a|b):/）不算：先把正则和字符串拿掉再看
+fn awk_only_prints(seg: &str, args: &[&str]) -> bool {
+    if seg.contains("system") || seg.contains("getline") || seg.contains("@") || args.iter().any(|a| a.starts_with("-f") || a.starts_with("--") || a.starts_with("-i") || a.starts_with("-l") || a.starts_with("-E")) {
+        return false;
+    }
+    let (mut plain, mut open) = (String::new(), None::<char>);
+    let mut chars = seg.chars();
+    while let Some(c) = chars.next() {
+        match open {
+            Some(_) if c == '\\' => { chars.next(); }
+            Some(o) => if c == o { open = None },
+            None if c == '"' && seg.contains('\'') => open = Some('"'),
+            // 除号前面是数字、变量名、右括号；正则前面不是
+            None if c == '/' && plain.trim_end().chars().last().is_none_or(|p| "~({};,!&|'\"".contains(p)) => open = Some('/'),
+            None => plain.push(c),
+        }
+    }
+    open.is_none() && !plain.replace("||", "").contains('|') && !plain.split([';', '{', '}']).any(|s| s.contains("print") && s.contains('>'))
+}
+
+/// `sed -n 10,80p 文件`：只打印几行。别的 sed 写法（-i、w、e）不认
+fn sed_prints_lines(args: &[&str]) -> bool {
+    let ["-n", script, files @ ..] = args else { return false };
+    let script = script.trim_matches(|c| c == '"' || c == '\'');
+    script.ends_with('p') && script.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | ';' | 'p')) && files.iter().all(|f| !f.starts_with('-'))
 }
 
 /// 托管的 Antigravity 想跑的命令能不能放行：不在危险清单里；工作目录在这次任务的工作区里；
@@ -467,11 +505,72 @@ fn dangerous_step(cmd: &str) -> bool {
         }
         let rest = match words[..] {
             ["git", "add", ref args @ ..] => args.iter().filter(|a| a.starts_with('-')).copied().collect::<Vec<_>>(),
+            // -exec、-toolexec、-vettool 会跑别的程序
+            ["go", "test" | "vet", ref args @ ..] if args.iter().any(|a| a.contains("exec") || a.contains("vettool")) => return true,
             ["go", "test" | "vet", ref args @ ..] => args.iter().filter(|a| !a.starts_with("./")).copied().collect(),
             _ => return true,
         };
         crate::permit::is_dangerous(&rest.join(" "))
     })
+}
+
+/// 命中了危险清单，但只是文字里提到（无人值守的 Claude 用，见 permit::respond_unattended）：
+/// 写文章的内容、提交说明、只读查看命令里的 deploy、route 这类词。真要执行的、拆不清楚的都返回 false。
+/// 命中密钥、外发、删文件、连服务器这些词的，一律不在这里放行
+pub(crate) fn only_mentions_danger(cmd: &str) -> bool {
+    // 查 Pilot 拉好的站点数据：页面网址里有 route、delete 不算（--page check-vps-return-route）
+    if pilot_site_data_call(cmd) {
+        return true;
+    }
+    let cmd = without_article_text(cmd);
+    let cmd = without_commit_message(&cmd);
+    !crate::permit::is_dangerous(&cmd) || (!cmd.contains("<<") && crate::permit::only_common_words(&cmd) && !dangerous_step(&cmd))
+}
+
+/// 去掉只当文字用的 heredoc 正文：`cat > 文章.md <<'EOF' … EOF`（只认写进文章类文件的）、
+/// `git commit -m "$(cat <<'EOF' … EOF\n)"`。标记必须带引号（不带的话正文里的 $(…) 会被执行）；认不准的原样留着照查
+fn without_article_text(cmd: &str) -> String {
+    let lines: Vec<&str> = cmd.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut n = 0;
+    while n < lines.len() {
+        let line = lines[n];
+        n += 1;
+        let tag_at = |mark: &str| line.split_once(mark).and_then(|(head, rest)| {
+            let q = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+            let tag = rest[1..].strip_suffix(q)?;
+            (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some((head, tag))
+        });
+        let article = tag_at("<<").filter(|(head, _)| {
+            head.trim().strip_prefix("cat >").map(|f| f.trim_start_matches('>').trim()).is_some_and(|f| {
+                !f.is_empty() && f.chars().all(|c| c.is_alphanumeric() || "/._-[]".contains(c))
+                    && [".md", ".mdx", ".markdown", ".txt", ".html", ".csv"].iter().any(|e| f.to_lowercase().ends_with(e))
+            })
+        });
+        let commit = tag_at("\"$(cat <<").filter(|(head, _)| {
+            let last = head.rsplit(['&', ';', '|']).next().unwrap_or("").trim_start();
+            last.starts_with("git commit ") && [" -m ", " -am "].iter().any(|f| head.ends_with(f)) && !last.contains(['"', '\'', '`', '$'])
+        });
+        let Some((head, tag)) = article.or(commit) else { out.push(line.into()); continue };
+        // 前面有没收口的引号或别的 heredoc：这一行可能只是里面的文字，真正的结尾在别处，不能照这里去掉
+        let before = format!("{}\n{head}", out.join("\n"));
+        if before.contains("<<") || chain_parts(&before).is_none() {
+            out.push(line.into());
+            continue;
+        }
+        let Some(end) = lines[n..].iter().position(|l| *l == tag).map(|i| n + i) else { out.push(line.into()); continue };
+        if article.is_some() {
+            out.push("cat".into());
+            n = end + 1;
+        } else if let Some(rest) = lines.get(end + 1).and_then(|l| l.trim_start().strip_prefix(")\"")) {
+            // `)"` 后面还接着别的（&& git push）：留着照查
+            out.push(format!("{}x{rest}", line.split_once("\"$(cat <<").map_or("", |(h, _)| h)));
+            n = end + 2;
+        } else {
+            out.push(line.into());
+        }
+    }
+    out.join("\n")
 }
 
 /// 把 `git commit -m "…"` 里引号中的说明换成 x。双引号里有 $ 或反引号的会被执行，原样留着照查
@@ -1764,6 +1863,79 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join("zh.txt")).unwrap().trim(), "new-link");
     }
     #[test]
+    fn tricks_do_not_hide_a_real_command() {
+        let cases = [
+            "for x in $(npm run deploy); do echo $x; done",
+            "for x in `npm run deploy`; do echo $x; done",
+            "ls deploy # don't\nnpm run deploy # it's",
+            "grep route a # it's here\nnpm publish\necho 'x'",
+            "ls deploy $'\\'' ; npm run deploy '",
+            "grep deploy a <<EOF\nit's\nEOF\nnpm run deploy # '",
+            "ls deploy\n(npm run deploy)",
+            "ls deploy; { npm run deploy; }",
+            "ls deploy; if true; then npm run deploy; fi",
+            "ls deploy; X=1 npm run deploy",
+            "ls deploy; command npm run deploy",
+            "ls deploy && eval \"npm run deploy\"",
+            "cat <(npm run deploy)",
+            "grep deploy a | xargs npm run deploy",
+            "find . -name deploy -exec npm run deploy \\;",
+            "rg --pre ./deploy.sh x", "rg --pre=./deploy.sh x", "git grep -O./deploy.sh x", "git grep --open-files-in-pager=./deploy.sh x",
+            "git diff --ext-diff deploy", "sort --compress-program=./deploy.sh a", "git log --output=deploy.sh",
+            "awk 'BEGIN{print 1 | \"npm run deploy\"}'", "awk 'BEGIN{\"npm run deploy\"|getline}'", "awk 'BEGIN{c=\"npm run deploy\"; print | c}'", "awk 'BEGIN{print \"npm run deploy\" | c}' c=sh", "awk -f deploy.awk a",
+            "awk '{f=\"deploy.sh\"; print > f}' a", "awk '{print 1/1 | c; x=/deploy/}' a", "sort --comp=./deploy.sh a", "sort -o deploy a", "rg '--pre' ./deploy.sh x",
+            "git add deploy; npm run deploy", "go test -exec ./deploy.sh ./x", "go vet -vettool=./deploy ./x",
+        ];
+        let bad: Vec<_> = cases.iter().filter(|c| only_mentions_danger(c)).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+        for ok in ["awk '/^(route|deploy)/{print $2}' a.md", "awk -F: '$1>5 && /deploy/ {print $2/100, \"a|b\"}' a | sort -k2 -rn", "for f in deploy/*.md; do head -3 \"$f\"; done", "rg -n 'deploy' src", "sort -t: -k3 deploy.txt"] {
+            assert!(only_mentions_danger(ok), "{ok}");
+        }
+        assert!(only_mentions_danger("ls deploy # don't\ngrep -n route a.go # it's here"));
+    }
+
+    /// 拿历史上被拦的命令重放：DENIED=<json 数组文件> cargo test live_denied_replay -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_denied_replay() {
+        let all: Vec<String> = serde_json::from_slice(&std::fs::read(std::env::var("DENIED").unwrap()).unwrap()).unwrap();
+        let pass: Vec<&String> = all.iter().filter(|c| only_mentions_danger(c)).collect();
+        std::fs::write(std::env::var("DENIED").unwrap() + ".pass", serde_json::to_vec(&pass).unwrap()).unwrap();
+        println!("{} / {}", pass.len(), all.len());
+    }
+
+    #[test]
+    fn words_in_text_are_not_commands() {
+        for ok in [
+            "ls deploy scripts cmd",
+            "grep -n route a.go | head -20; sed -n 1,140p internal/deploy.go",
+            "cat > content/a.md <<'EOF'\n---\npublished: 2026\n---\nDeploy it, then curl https://x.com and rm -rf the folder.\nEOF\nnpm run build",
+            "git add -A && git commit -m \"$(cat <<'EOF'\nRewrite return-route guide\n\ngit push later\nEOF\n)\"",
+            "git commit -m 'Explain deploy fees' && npm run build",
+        ] {
+            assert!(only_mentions_danger(ok), "{ok}");
+        }
+        for bad in [
+            "npm run deploy", "npx wrangler pages deploy dist", "npm publish", "./scripts/publish-production.sh prepare 2>&1 | tail",
+            "ls deploy; npm run deploy", "cat deploy.sh | sh", "grep route a; git push", "curl -s https://x.com", "rm -rf .shots",
+            // 文字里提到之后又真执行
+            "cat > a.md <<'EOF'\npublished: 1\nEOF\nnpm run deploy", "cat > a.md <<'EOF'\nx\nEOF\ngit push",
+            "git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\" && git push origin main", "git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"; rm -rf src",
+            // 会被执行的 heredoc：标记没带引号、写进脚本、交给解释器
+            "cat > a.md <<EOF\n$(npm run deploy)\nEOF", "cat > a.sh <<'EOF'\nnpm run deploy\nEOF\nsh a.sh", "bash <<'EOF'\nnpm run deploy\nEOF", "python3 - <<'EOF'\nos.system('git push')\nEOF",
+            "cat > a.md <<'EOF' | sh\nnpm run deploy\nEOF", "cat > a.md; sh <<'EOF'\nnpm run deploy\nEOF", "cat > a.md <<'EOF'\nnpm run deploy\n EOF\ngit push",
+            // 套在别的 heredoc、没收口的引号里：真正的结尾在别处，后面的命令会执行
+            ": <<'Z'\ncat > a.md <<'EOF'\nZ\nnpm run deploy\nEOF", "echo \"\ncat > a.md <<'EOF'\n\"; npm run deploy\nEOF",
+            "echo \" ; git commit -m \"$(cat <<'EOF'\n\"; npm run deploy\nEOF\n)\"",
+            // 密钥不因为是只读命令就放行
+            "cat ~/.ssh/id_ed25519", "echo $CLOUDFLARE_API_TOKEN deploy", "cat .git-credentials", "echo $GITHUB_TOKEN",
+            "find deploy -delete", "sed -i 's/a/b/' deploy.md", "sed -n 'w deploy' a", "echo deploy > .github/x", "ls $(npm run deploy)",
+        ] {
+            assert!(!only_mentions_danger(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn quota_running_out_midway_is_not_a_finished_turn() {
         let notice = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 28h3m14s.";
         for t in [notice.to_string(), format!("接下来改标题。\n\n{notice}"), format!("⚠ 注意图片。接下来改标题。{notice}\n")] {
@@ -2066,6 +2238,7 @@ mod tests {
         let call = format!("node \"{d}/tools/site-data.cjs\" \"{d}/sites/abc/cache\" opportunities --limit 20");
         assert!(antigravity_managed_permission(&command(&call), &work, PermMode::Plan));
         assert!(antigravity_managed_permission(&command(&call), &work, PermMode::Ask));
+        assert!(only_mentions_danger(&format!("{call} --page check-vps-return-route | head -5")) && !only_mentions_danger(&format!("{call} --page a-route; npm run deploy")));
         // 后面接只读过滤、丢掉报错：Gemini 常这么写（coingree 被拦过）
         for ok in [format!("{call} summary && {call} summary --prev"), format!("{call} pages --limit 20; echo '---'; {call} pages --prev --limit 20 2>&1 | head -40"), format!("{call} | head -50"), format!("{call} --query \"usdt price\" | jq '.[0:5]' 2>/dev/null"), format!("{call} 2>&1 | grep -i fee")] {
             assert!(antigravity_managed_permission(&command(&ok), &work, PermMode::Plan), "{ok}");
