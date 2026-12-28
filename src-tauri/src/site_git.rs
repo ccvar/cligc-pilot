@@ -474,7 +474,7 @@ pub fn share_node_modules(main: &Path, worktree: &Path) {
 const CONTENT_CACHES: [&str; 5] = [".astro/data-store.json", ".astro/vite-sync", ".vite", ".vite-temp", ".cache/wrangler"];
 
 /// 把 `src` 里的包一个个链进 `dst`：补上没有的，去掉指向已经不在的。缓存文件夹（点开头的）第一次克隆一份，之后各用各的
-/// （下载好的字体、处理过的图片带上，不用每次重来）；带 @ 的那层是文件夹套文件夹，往里再链一层，免得装包写进主检出。
+/// （下载好的字体、处理过的图片带上，不用每次重来）；带 @ 的、.bin 和 .pnpm 是文件夹套文件夹，往里再链一层，免得在工作树里装包时写进主检出。
 fn link_packages(src: &Path, dst: &Path) -> bool {
     for e in std::fs::read_dir(dst).into_iter().flatten().flatten() {
         let p = e.path();
@@ -489,7 +489,7 @@ fn link_packages(src: &Path, dst: &Path) -> bool {
         if [SHARED_MARK, LINKED_MARK].contains(&name.as_str()) {
             continue;
         }
-        if name.starts_with('@') && from.is_dir() {
+        if (name.starts_with('@') || matches!(name.as_str(), ".bin" | ".pnpm")) && from.is_dir() {
             if std::fs::create_dir_all(&to).is_err() || !link_packages(&from, &to) {
                 return false;
             }
@@ -498,10 +498,15 @@ fn link_packages(src: &Path, dst: &Path) -> bool {
         if std::fs::symlink_metadata(&to).is_ok() {
             continue;
         }
-        if name.starts_with('.') && !matches!(name.as_str(), ".bin" | ".pnpm") {
+        if name.starts_with('.') {
             // 缓存带不过来不要紧，构建会重新生成
             if clone_path(&from, &to) {
                 drop_content_caches(dst);
+            }
+        } else if std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+            // 单个文件复制一份：链过去的话，改它就是改主检出的
+            if std::fs::copy(&from, &to).is_err() {
+                return false;
             }
         } else if make_link(&from, &to).is_err() {
             return false;
@@ -882,7 +887,11 @@ mod tests {
         put(w.join(".astro/data-store.json"), "工作树的文章");
         put(w.join("@astrojs/new/index.js"), "x");
         put(w.join("newpkg/index.js"), "x");
+        put(w.join(".bin/astro"), "改过");
+        put(w.join(".bin/newpkg"), "x");
         assert_eq!(read(nm.join(".astro/data-store.json")).as_deref(), Some("主文件夹的文章"));
+        assert_eq!(read(nm.join(".bin/astro")).as_deref(), Some("bin"));
+        assert!(!nm.join(".bin/newpkg").exists());
         assert!(!nm.join("@astrojs/new").exists() && !nm.join("newpkg").exists());
         // 再挂一次：补上新装的，去掉没了的，自己的缓存留着
         put(nm.join("added/index.js"), "added");
