@@ -8,7 +8,7 @@
   import Dropdown from '$lib/Dropdown.svelte';
   import { launcher } from '$lib/state/launcher.svelte.js';
   import { sites } from '$lib/state/sites.svelte.js';
-  import { managed, cadenceLabel, perWeek, saveGroup, deleteGroup, ACTIONS, GUIDELINE_TEMPLATE, GOAL_PRESETS, AUTONOMY, AUTONOMY_LABEL, suggestPreset, TIERS, TIER_COMMON, tierOf, BLOCK_KIND_LABEL } from '$lib/state/managed.svelte.js';
+  import { managed, cadenceLabel, perWeek, saveGroup, deleteGroup, ACTIONS, GUIDELINE_TEMPLATE, GOAL_PRESETS, AUTONOMY, AUTONOMY_LABEL, suggestPreset, TIERS, TIER_COMMON, tierOf, defaultMaxLines, BLOCK_KIND_LABEL } from '$lib/state/managed.svelte.js';
   import { fleet } from '$lib/state/fleet.svelte.js';
   import { jev, loadJev } from '$lib/state/typesafe.svelte.js';
   import { openConnectionSetup } from '$lib/state/settings.svelte.js';
@@ -265,6 +265,7 @@
       </div>
       <div class="grid2">
         <div class="field"><label for="ge-minp">新页面正文下限（字）<InfoTip label="新页面正文下限" text="低于它的新页面不自动上线，转进「需要你」由你判断（术语解释这类短页可以直接放行）。0＝不检查。" /></label><input id="ge-minp" class="tin" type="number" min="0" max="10000" step="100" bind:value={g.min_page_chars} /></div>
+        <div class="field"><label for="ge-maxl">单次替换上限（行）<InfoTip label="单次替换上限" text={'一次改动替换或删掉的已有内容超过这么多行，就转进「需要你」由你看一眼再上线，防止 AI 没人看着就把已有页面大面积改写或删掉。\n换掉一行算一行；新写的文章和段落不算在内。\n留空＝跟着拦截等级（稳妥、标准 400 行，放开 1500 行），0＝不限。\n改了以后，已经等你确认的改动点「重新检查」按新上限判断。'} /></label>{#if g.allow_kinds?.includes('size')}<input id="ge-maxl" class="tin" type="text" disabled value="" placeholder="不限（上面已单独放行）" />{:else}<input id="ge-maxl" class="tin" type="number" min="0" max="100000" step="100" placeholder={`默认 ${defaultMaxLines(tier)}`} bind:value={g.max_changed_lines} />{/if}</div>
         <div class="field"><label for="ge-tok">每站每周模型用量上限（token）<InfoTip label="模型用量上限" text="用完就暂停这个站点到下周并通知你。0＝不限。" /></label><input id="ge-tok" class="tin" type="number" min="0" step="100000" bind:value={g.tokens_per_week} /></div>
       </div>
       <div class="field"><span class="lbl"><TypeSafeMark size={13} />上线前内容质检<InfoTip label="上线前内容质检" text={'判断模型（TypeSafe）。规则都过了、马上要自动上线时，再看一眼新页面和大改的页面：要讲清楚目标搜索问题、信息够具体、和站点定位相关、没有没来源的数字和遗留的说明文字。\n有一项不过：选「先让 AI 重写一次」就把原因交回 AI 改一遍、重新构建和质检，过了照常自动上线，还不过才留给你确认；选「直接留给你」就不重写。分数记在待处理条目上。'} /></span>

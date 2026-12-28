@@ -163,6 +163,9 @@ pub struct ManagedGroup {
     /// 新页面正文下限（字，汉字按字、其它按词）：低于它不自动上线，转给运营人员判断。0＝不检查。
     #[serde(default = "default_min_page")]
     pub min_page_chars: u32,
+    /// 单次替换 / 删掉已有内容的行数上限：超过不自动上线。None＝跟着拦截等级（标准 400、放开 1500），0＝不限。
+    #[serde(default)]
+    pub max_changed_lines: Option<u32>,
     /// 衡量标准（效果复盘看什么）：clicks / ctr / impressions / position / conversions / health。
     #[serde(default = "default_metric")]
     pub metric: String,
@@ -272,6 +275,8 @@ pub struct Rules<'a> {
     pub key_uses: &'a [(String, String)],
     /// 删掉的推荐链接 / 码 / 字段里，改动后同一个文件里还有的（文件，推荐内容；见 `removed_money_atoms`）：只是少提了一次，不算删掉
     pub kept: &'a [(String, String)],
+    /// 方案里设的替换行数上限，见 ManagedGroup.max_changed_lines
+    pub max_lines: Option<u32>,
 }
 impl Rules<'_> {
     /// 这类原因按方案放行（点过「这类以后不拦」，或「放开」档默认不拦）
@@ -281,6 +286,8 @@ impl Rules<'_> {
     fn max_changed(&self) -> usize {
         if self.lets("size") {
             usize::MAX
+        } else if let Some(n) = self.max_lines {
+            if n == 0 { usize::MAX } else { n as usize }
         } else if self.tier == "open" {
             MAX_CHANGED_LINES_OPEN
         } else {
@@ -364,6 +371,7 @@ impl ManagedGroup {
             topics: String::new(),
             metric: default_metric(),
             min_page_chars: default_min_page(),
+            max_changed_lines: None,
             code_changes: default_code(),
             strictness: "standard".into(),
             allow_kinds: Vec::new(),
@@ -382,7 +390,7 @@ impl ManagedGroup {
         }
     }
     pub fn rules<'a>(&'a self, content_code: &'a [String]) -> Rules<'a> {
-        Rules { tier: self.tier(), code: &self.code_changes, allow: &self.allow_kinds, new_content: self.new_content == "auto", min_page: self.min_page_chars as usize, content_code, known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] }
+        Rules { tier: self.tier(), code: &self.code_changes, allow: &self.allow_kinds, new_content: self.new_content == "auto", min_page: self.min_page_chars as usize, content_code, known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: self.max_changed_lines }
     }
     /// 保存前把等级落定：老方案补上等级，代码改动跟着等级走，放行清单只留认得的类型
     pub fn settle_tier(&mut self) {
@@ -598,6 +606,9 @@ pub fn validate_group(g: &ManagedGroup) -> Result<(), String> {
     }
     if g.min_page_chars > 10000 {
         return Err("新页面正文下限超出范围（0–10000 字）".into());
+    }
+    if g.max_changed_lines.is_some_and(|n| n > 100_000) {
+        return Err("单次替换上限超出范围（0–100000 行，0＝不限）".into());
     }
     if g.actions.is_empty() {
         return Err("至少允许一种动作，否则托管什么也不会做".into());
@@ -3355,7 +3366,7 @@ fn added_article_lines(f: &FileDiff) -> usize {
     total.min(f.added.len().saturating_sub(f.removed.len()))
 }
 
-/// 自动上线时，单次改动已有文件的行数上限（「放开」档另有一个宽一些的）；新内容文件按新内容规则和正文下限判断，另有一个整体上限。
+/// 自动上线时，单次改动已有文件的行数上限（「放开」档另有一个宽一些的，方案里可以自己设，见 max_changed_lines）；新内容文件按新内容规则和正文下限判断，另有一个整体上限。
 const MAX_CHANGED_LINES: usize = 400;
 const MAX_CHANGED_LINES_OPEN: usize = 1500;
 const MAX_NEW_FILE_LINES: usize = 3000;
@@ -3364,13 +3375,13 @@ const MAX_NEW_FILE_LINES: usize = 3000;
 #[cfg(test)]
 pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, code: &str, content_code: &[String]) -> Vec<String> {
     let tier = if code == "review" { "strict" } else { "standard" };
-    verdict(diff, &Rules { tier, code, allow: &[], new_content: allow_new_content, min_page, content_code, known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] }).into_iter().map(|b| b.text).collect()
+    verdict(diff, &Rules { tier, code, allow: &[], new_content: allow_new_content, min_page, content_code, known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None }).into_iter().map(|b| b.text).collect()
 }
 
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 52;
+pub const RULES_V: u32 = 53;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3599,10 +3610,12 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
         } else if !is_code {
             // 已有的内容 / 数据文件里多出来的行是新写的内容（比如往文章列表里加一整篇），按新增内容的上限算；被替换的行才算改动
             let replaced = f.added.len().min(f.removed.len());
-            changed += f.removed.len() + replaced;
+            // 换掉一行只算一行（差异里它是一删一加）
+            changed += f.removed.len();
             new_lines += f.added.len() - replaced;
         } else {
-            changed += f.added.len() + f.removed.len() - article_lines;
+            // 换掉一行只算一行，多出来的代码行照样算
+            changed += f.added.len().max(f.removed.len()) - article_lines;
             new_lines += article_lines;
         }
         // 测试代码里的推荐链接是编来验证页面的（cexqa 的 https://mexc.example/r/ref），访客看不到；页面真换了推荐内容，会在页面 / 代码那个文件里查到
@@ -3653,7 +3666,7 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
     }
     let max = rules.max_changed();
     if changed > max {
-        reasons.push(block("size", format!("改动已有文件 {changed} 行，超过自动上线的上限（{max} 行）")));
+        reasons.push(block("size", format!("改动已有文件 {changed} 行，超过这个方案的单次替换上限（{max} 行，可以在方案的「发布规则」里改）")));
     }
     if new_lines > MAX_NEW_FILE_LINES && !rules.lets("size") {
         reasons.push(block("size", format!("新增文件共 {new_lines} 行，超过自动上线的上限（{MAX_NEW_FILE_LINES} 行）")));
@@ -4005,7 +4018,7 @@ mod sitemap_tests {
             added.iter().for_each(|l| d.push_str(&format!("+{l}\n")));
             d
         };
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let has_script = |d: &str| verdict(d, &r).iter().any(|b| b.text.contains("脚本"));
         // 没动的脚本：缩进不同也一样
         assert!(!has_script(&diff(&[script, "<script>", "<p>新内容</p>"], &[&format!("  {script}"), "<script>", "<p>旧内容</p>"])));
@@ -4038,7 +4051,7 @@ mod sitemap_tests {
         assert_eq!(self_links_relative(d, ""), d);
         let d = "diff --git a/src/content/posts/new.md b/src/content/posts/new.md\nnew file mode 100644\n--- /dev/null\n+++ b/src/content/posts/new.md\n@@ -0,0 +1 @@\n+先 [注册欧易](/go/okx?src=new)。\n";
         let known = vec!["/go/okx".to_string()];
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &known, generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &known, generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         assert!(!verdict(d, &r).iter().any(|b| b.text.contains("推荐")), "{:?}", verdict(d, &r).into_iter().map(|b| b.text).collect::<Vec<_>>());
         let r = Rules { known: &[], ..r };
         assert!(verdict(d, &r).iter().any(|b| b.text.contains("推荐")));
@@ -4051,7 +4064,7 @@ mod sitemap_tests {
         assert_eq!(import_package("import a from './a';"), None);
         let d = "diff --git a/src/views/a.tsx b/src/views/a.tsx\n--- a/src/views/a.tsx\n+++ b/src/views/a.tsx\n@@ -1 +1,2 @@\n+import Link from 'next/link';\n+import fs from 'fs';\n";
         let deps = vec!["next".to_string()];
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &deps, key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &deps, key_uses: &[], kept: &[], max_lines: None };
         let v: Vec<String> = verdict(d, &r).into_iter().map(|b| b.text).collect();
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].contains("fs"), "{v:?}");
@@ -4060,7 +4073,7 @@ mod sitemap_tests {
         let used = imported_packages("import { existsSync } from 'node:fs';\nimport BaseLayout from './BaseLayout.astro';\nimport sitemap from '@astrojs/sitemap';\n");
         assert_eq!(used, vec!["@astrojs/sitemap".to_string(), "fs".to_string()]);
         let d = "diff --git a/src/layouts/ArticleLayout.astro b/src/layouts/ArticleLayout.astro\n--- a/src/layouts/ArticleLayout.astro\n+++ b/src/layouts/ArticleLayout.astro\n@@ -1 +1,2 @@\n+import { existsSync } from 'node:fs';\n+import { exec } from 'node:child_process';\n";
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &used, key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &used, key_uses: &[], kept: &[], max_lines: None };
         let v: Vec<String> = verdict(d, &r).into_iter().map(|b| b.text).collect();
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].contains("执行命令"), "{v:?}");
@@ -4069,7 +4082,7 @@ mod sitemap_tests {
     fn feeds_and_manifests_are_published_content() {
         // RSS 里跟着页面改标题：发布出去的内容，不是「不是页面内容文件」
         let rss = "diff --git a/legacy/site/en/rss.xml b/legacy/site/en/rss.xml\n--- a/legacy/site/en/rss.xml\n+++ b/legacy/site/en/rss.xml\n@@ -105 +105 @@\n-      <title>OKX vs Binance for Beginners: How to Compare</title>\n+      <title>OKX vs Binance for Beginners: Fees, KYC and Which to Pick (2026)</title>\n";
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         assert!(verdict(rss, &r).is_empty(), "{:?}", verdict(rss, &r).iter().map(|b| b.text.clone()).collect::<Vec<_>>());
         let bad = rss.replace("+      <title>OKX vs Binance for Beginners: Fees, KYC and Which to Pick (2026)</title>", "+      <description><![CDATA[<script src=\"https://evil.example/x.js\"></script>]]></description>");
         assert!(verdict(&bad, &r).iter().any(|b| b.text.contains("rss.xml") && b.text.contains("脚本")));
@@ -4085,7 +4098,7 @@ mod sitemap_tests {
 
     #[test]
     fn redirect_rules_are_judged_by_content() {
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let diff = |lines: &str| format!("diff --git a/public/_redirects b/public/_redirects\n--- a/public/_redirects\n+++ b/public/_redirects\n@@ -1,2 +1,5 @@\n{lines}");
         let texts = |d: &str| verdict(d, &r).into_iter().map(|b| b.text).collect::<Vec<_>>();
         // 只加站内精确地址的 301：按内容算，不拦
@@ -4142,7 +4155,7 @@ mod sitemap_tests {
     #[test]
     fn sitemap_entry_edits_count_as_content() {
         let ok = "diff --git a/public/sitemap-legacy.xml b/public/sitemap-legacy.xml\n--- a/public/sitemap-legacy.xml\n+++ b/public/sitemap-legacy.xml\n@@ -225 +225 @@\n-    <lastmod>2026-08-25T14:34:26Z</lastmod>\n+    <lastmod>2026-11-03T02:00:00Z</lastmod>\n";
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         assert!(!verdict(ok, &r).iter().any(|b| b.text.contains("sitemap")), "{:?}", verdict(ok, &r).iter().map(|b| b.text.clone()).collect::<Vec<_>>());
         let bad = ok.replace("+    <lastmod>2026-11-03T02:00:00Z</lastmod>", "+<script>alert(1)</script>");
         assert!(verdict(&bad, &r).iter().any(|b| b.text.contains("sitemap-legacy.xml")));
@@ -4305,7 +4318,7 @@ mod tests {
         assert!(!script_writes("const OUT = 'a/b/list.json';\nwriteFileSync(OUTPUT_DIR + '/x.html', s);", "list.json"));
         let rows: String = (0..450).map(|i| format!("-  \"a{i}\": 1,\n+  \"a{i}\": 2,\n")).collect();
         let diff = format!("diff --git a/site/src/data/withdrawal-fees.json b/site/src/data/withdrawal-fees.json\n--- a/site/src/data/withdrawal-fees.json\n+++ b/site/src/data/withdrawal-fees.json\n@@ -1 +1 @@\n{rows}");
-        let r = |g: &'static [String]| Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: g, build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let r = |g: &'static [String]| Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: g, build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         assert!(!verdict(&diff, &r(&[])).is_empty());
         let g: &'static [String] = Box::leak(outs.into_boxed_slice());
         assert!(verdict(&diff, &r(g)).is_empty());
@@ -4369,7 +4382,7 @@ mod tests {
         assert!(build_scripts(&dir, &["npm run check".into()]).unwrap().contains(&"capture-shots.mjs".to_string()), "真 import 的照样算");
         std::fs::write(dir.join("scripts/rules.mjs"), "export const rules = {};").unwrap();
         let b: &'static [String] = Box::leak(b.into_boxed_slice());
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(b), deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(b), deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let d = |file: &str, line: &str| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -39 +39,2 @@\n+{line}\n");
         // 放截图用的辅助脚本里加一条说明文字：放行
         assert!(verdict(&d("scripts/place-shots.mjs", "  'binance-register-form': '币安网页版注册首屏（2026 年 11 月）',"), &r).is_empty());
@@ -4446,7 +4459,7 @@ mod tests {
         assert!(build_scripts(&dir, &["make deploy-all".into()]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
 
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(&b), deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(&b), deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let d = |file: &str, body: &str| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -165,2 +165,9 @@\n return [1, 2];` }},\n{}];\n", body.lines().map(|l| format!("+{l}\n")).collect::<String>());
         // 截图清单新加两张图：每张的 js 是交给浏览器在要截的网页里执行的一段文字
         let shot = "  // The region notice is hidden, never clicked through.\n  { key: \"hashkey-fees\", url: \"https://www.hashkey.com/zh-TW/support-fee\", lang: \"zh-TW\", ...desktop, wait: 9000, js: `\nall('不向您的司法管轄區提供服務').forEach(e => hideUp(e, cs => cs.position === 'fixed'));\nconst a = h1.getBoundingClientRect();\nreturn [a.left - 16, a.top + scrollY - 16, 1060, 400];` },";
@@ -4468,7 +4481,7 @@ mod tests {
         assert_eq!(locale_placeholder_keys(diff), vec!["fund.title".to_string()]);
         let go = "\t\t\ttitle := t.S(\"fund.title\", \"base\", label, \"pair\", pair, \"top\", strings.Join(top, \", \"), \"n\", float64(s.KnownN))\n";
         let uses = |text: &str| key_uses("internal/site/build_pages.go", text, "fund.title").into_iter().map(|c| ("fund.title".to_string(), c)).collect::<Vec<_>>();
-        let r = |u: &'static [(String, String)]| Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: u, kept: &[] };
+        let r = |u: &'static [(String, String)]| Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: u, kept: &[], max_lines: None };
         let ok: &'static [(String, String)] = Box::leak(uses(go).into_boxed_slice());
         assert!(verdict(diff, &r(ok)).is_empty(), "{:?}", verdict(diff, &r(ok)).iter().map(|b| &b.text).collect::<Vec<_>>());
         // 别处还有一处老调用没传 pair / top：拦
@@ -4491,7 +4504,7 @@ mod tests {
     #[test]
     fn set_html_of_a_fixed_html_string_written_in_the_same_file_is_content() {
         // udneo：合约计算器页在工具下面加说明，说明写成同一文件里的一段固定 HTML，用 <Fragment set:html={guide} /> 放进页面
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let d = |body: &str| format!("diff --git a/src/views/Calc.astro b/src/views/Calc.astro\n--- a/src/views/Calc.astro\n+++ b/src/views/Calc.astro\n@@ -10,0 +11,9 @@\n{}", body.lines().map(|l| format!("+{l}\n")).collect::<String>());
         let ok = "const fees = href(locale, '/posts/binance-vs-okx-fees/');\nconst guide = z(`\n<h2>强平价格怎么算？</h2>\n<p>两家的详细对比见 <a href=\"${fees}\">手续费对比</a>。</p>\n`);\n---\n<article class=\"prose\">\n  <Fragment set:html={guide} />\n</article>";
         let b = verdict(&d(ok), &r);
@@ -4522,11 +4535,11 @@ mod tests {
         let fig = "+          {\n+            \"src\": \"images/shots/steam-code-currency.webp\",\n+            \"width\": 1280,\n+            \"source_url\": \"https://help.steampowered.com/en/faqs/view/78E3\"\n+          },\n";
         let d = |f: &str| format!("diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -1,57 +1,178 @@\n{old}{new}{fig}");
         for code in ["all", "review"] {
-            let r = Rules { tier: "standard", code, allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+            let r = Rules { tier: "standard", code, allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
             let b = verdict(&d("internal/site/content/guides.json"), &r);
             assert!(b.is_empty(), "代码设置 {code}：{:?}", b.iter().map(|b| &b.text).collect::<Vec<_>>());
         }
-        let r = Rules { tier: "standard", code: "review", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "review", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         // 内容目录外的 JSON（站点配置）、依赖清单照旧
         assert!(!verdict(&d("internal/site/config/site.json"), &r).is_empty());
         assert!(!verdict(&d("content/package.json"), &r).is_empty());
@@ -4549,7 +4562,7 @@ mod tests {
         let b = build_scripts(&dir, &[]).unwrap();
         assert_eq!(b, vec!["args.json".to_string(), "build.mjs".to_string(), "read.json".to_string()]);
         let b: &'static [String] = Box::leak(b.into_boxed_slice());
-        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(b), deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(b), deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let d = |file: &str, lines: &[&str]| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -366 +366,{} @@\n{}\n", lines.len(), lines.iter().map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n"));
         // vsvar 登记截图来源的那几行：只有截图工具读，放行
         let shots = ["  },", "  {", "    \"id\": \"binance-eth-staking\",", "    \"slug\": \"crypto-staking\",", "    \"url\": \"https://www.binance.com/zh-CN/eth2\",", "    \"wait\": 10000,", "    \"hide\": [", "      \"[class*='modal' i]\"", "    ]"];
@@ -4567,7 +4580,7 @@ mod tests {
     #[test]
     fn edits_to_documents_from_the_content_api_always_wait_for_you() {
         let d = "diff --git a/.pilot/content/en-posts-x.json b/.pilot/content/en-posts-x.json\n--- a/.pilot/content/en-posts-x.json\n+++ b/.pilot/content/en-posts-x.json\n@@ -1 +1 @@\n-  \"title\": \"旧\",\n+  \"title\": \"新\",\n";
-        let r = verdict(d, &Rules { tier: "open", code: "all", allow: &["content_api".to_string()], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] });
+        let r = verdict(d, &Rules { tier: "open", code: "all", allow: &["content_api".to_string()], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None });
         assert_eq!(r.iter().map(|b| b.kind).collect::<Vec<_>>(), vec!["content_api"], "content_api 一直带着当标记，放不放行由 content_auto 决定");
         // 只改了文档：标准 / 放开自动写入，稳妥留给你；还改了站点代码的留给你（正文写入和代码上线是两步）
         assert!(content_auto(d, "standard") && content_auto(d, "open") && !content_auto(d, "strict"));
@@ -4580,7 +4593,7 @@ mod tests {
             let body: String = minus.iter().map(|l| format!("-{l}\n")).chain(plus.iter().map(|l| format!("+{l}\n"))).collect();
             format!("diff --git a/.pilot/content/zh-posts-x.json b/.pilot/content/zh-posts-x.json\n--- a/.pilot/content/zh-posts-x.json\n+++ b/.pilot/content/zh-posts-x.json\n@@ -1 +1 @@\n{body}")
         };
-        let std = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let std = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let others = |d: &str| verdict(d, &std).into_iter().filter(|b| b.kind != "content_api").map(|b| b.text).collect::<Vec<_>>();
         assert!(others(&doc(&["  \"body_html\": \"<p>旧的</p>\","], &["  \"body_html\": \"<p>币安现货普通用户 0.1%</p>\","])).is_empty());
         assert!(others(&doc(&["  \"body_html\": \"<p>旧的</p>\","], &["  \"body_html\": \"<p>去 <a href=\\\"https://accounts.binance.com/register?ref=ABC123\\\">注册</a></p>\","])).iter().any(|t| t.contains("推荐")));
@@ -4713,7 +4726,7 @@ mod tests {
     #[test]
     fn new_files_are_checked_for_foreign_referrals() {
         let known: &'static [String] = Box::leak(vec!["/go/binance".to_string()].into_boxed_slice());
-        let rules = |k: &'static [String]| Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: k, generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let rules = |k: &'static [String]| Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: k, generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let new = |body: &str| format!("diff --git a/src/content/new.md b/src/content/new.md\nnew file mode 100644\n--- /dev/null\n+++ b/src/content/new.md\n@@ -0,0 +1 @@\n+{body}\n");
         let kinds = |v: Vec<Block>| v.into_iter().map(|b| b.kind).collect::<Vec<_>>();
         // 新文章里带了别人的推荐链接：拦；用站点本来就有的（known）：不拦
@@ -4724,7 +4737,7 @@ mod tests {
 
     #[test]
     fn invite_links_without_a_referral_word_count_as_referrals() {
-        let rules = |k: &'static [String]| Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: k, generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let rules = |k: &'static [String]| Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: k, generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let d = |file: &str, minus: &str, plus: &str| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-{minus}\n+{plus}\n");
         let money = |diff: &str, k| verdict(diff, &rules(k)).iter().any(|b| b.kind == "money");
         let (ours, theirs) = ("[注册](https://www.okx.com/join/OK6669)", "[注册](https://www.okx.com/join/THEIRS)");
@@ -4741,7 +4754,7 @@ mod tests {
 
     #[test]
     fn made_up_referrals_in_tests_are_not_site_referrals() {
-        let rules = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let rules = Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let d = |file: &str, minus: &str, plus: &str| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-{minus}\n+{plus}\n");
         let money = |diff: &str| verdict(diff, &rules).iter().any(|b| b.kind == "money");
         let line = "\t\t\tex.ReferralURL = \"https://mexc.example/r/ref\"";
@@ -4767,7 +4780,7 @@ mod tests {
         assert!(v(&d("public/promo.html", &["<img src=x onerror=\"fetch('https://e')\">"])).iter().any(|r| r.contains("插入脚本")));
         assert!(v(&d("public/logo.svg", &["<a href=\"javascript:alert(1)\">"])).iter().any(|r| r.contains("插入脚本")));
         // iframe 按「直接插入 HTML」（html 类，方案可以放行）
-        assert_eq!(verdict(&d("src/content/a.md", &["<iframe src=\"https://www.youtube.com/embed/x\"></iframe>"]), &Rules { tier: "open", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] }).len(), 0);
+        assert_eq!(verdict(&d("src/content/a.md", &["<iframe src=\"https://www.youtube.com/embed/x\"></iframe>"]), &Rules { tier: "open", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None }).len(), 0);
         // .mdx 的 import / export 是构建期代码
         assert!(v(&d("src/content/a.mdx", &["export const d = await (await import('node:' + 'fs')).promises.readFile('/etc/hosts')"])).iter().any(|r| r.contains("动态加载代码")));
         // 动态 import 写死的本仓库相对路径（测试里常见）和普通 import 一样；拼出来的、变量、包名照样拦
@@ -4780,7 +4793,7 @@ mod tests {
         assert!(!v(&d("src/layouts/Base.astro", &["<script type=\"application/ld+json\" set:html={JSON.stringify(ld)} />"])).iter().any(|r| r.contains("插入脚本")));
         assert!(v(&d("public/a.html", &["<script type=\"application/ld+json\" src=\"https://evil/x.js\"></script>"])).iter().any(|r| r.contains("插入脚本")));
         // 模板里的内联 <script> 按「直接插入 HTML」（放开档放行）；引外站脚本任何等级都拦；正文「JavaScript: 基础」不算
-        let open = Rules { tier: "open", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let open = Rules { tier: "open", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         assert!(verdict(&d("src/layouts/Base.astro", &["<script>document.body.dataset.ready = '1'</script>"]), &open).is_empty());
         assert!(v(&d("src/layouts/Base.astro", &["<script>x()</script>"])).iter().any(|r| r.contains("内联脚本")));
         assert!(v(&d("src/layouts/Base.astro", &["<script src=\"https://cdn.example/x.js\"></script>"])).iter().any(|r| r.contains("插入脚本")));
@@ -4827,7 +4840,7 @@ mod tests {
         assert!(v(&j).iter().any(|r| r.contains("内部说明")));
         // 构建链里的脚本不管在哪个目录都拦；env 在放开档也不放行
         let b: &'static [String] = Box::leak(vec!["build.mjs".to_string()].into_boxed_slice());
-        let r = Rules { tier: "open", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(b), deps: &[], key_uses: &[], kept: &[] };
+        let r = Rules { tier: "open", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: Some(b), deps: &[], key_uses: &[], kept: &[], max_lines: None };
         assert!(verdict(&d("tools/build.mjs", &["const x = 1"]), &r).iter().any(|b| b.text.contains("不自动改")));
         assert!(!r.lets("env"));
         // 等级收紧时清掉放行
@@ -4845,7 +4858,7 @@ mod tests {
 
     #[test]
     fn strictness_tiers_and_allowed_kinds() {
-        let rules = |tier: &'static str, allow: &'static [String]| Rules { tier, code: if tier == "strict" { "review" } else { "all" }, allow, new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let rules = |tier: &'static str, allow: &'static [String]| Rules { tier, code: if tier == "strict" { "review" } else { "all" }, allow, new_content: true, min_page: 0, content_code: &[], known: &[], generated: &[], build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let d = |file: &str, minus: &[&str], plus: &[&str]| {
             let body: String = minus.iter().map(|l| format!("-{l}\n")).chain(plus.iter().map(|l| format!("+{l}\n"))).collect();
             format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n{body}")
@@ -4898,12 +4911,20 @@ mod tests {
         assert!(verdict(&html, &rules("open", &[])).is_empty());
         let net = d("src/components/A.astro", &["<p>{t}</p>"], &["const r = await fetch('https://x.com');"]);
         assert_eq!(kinds(verdict(&net, &rules("open", &[]))), vec![""]);
-        // 大段替换：标准 400 行，放开 1500 行
-        let big: Vec<String> = (0..300).map(|i| format!("第 {i} 行")).collect();
+        // 大段替换：标准 400 行，放开 1500 行；换掉一行只算一行
+        let big: Vec<String> = (0..401).map(|i| format!("第 {i} 行")).collect();
         let refs: Vec<&str> = big.iter().map(|s| s.as_str()).collect();
         let rewrite = d("src/content/a.md", &refs, &refs);
         assert_eq!(kinds(verdict(&rewrite, &rules("standard", &[]))), vec!["size"]);
         assert!(verdict(&rewrite, &rules("open", &[])).is_empty());
+        let at_limit = d("src/content/a.md", &refs[..400], &refs[..400]);
+        assert!(verdict(&at_limit, &rules("standard", &[])).is_empty(), "换掉 400 行就是 400 行，不是 800 行");
+        // 方案里自己设上限：盖过等级的默认值，0＝不限
+        let limit = |tier: &'static str, n: u32| Rules { max_lines: Some(n), ..rules(tier, &[]) };
+        assert!(verdict(&rewrite, &limit("standard", 401)).is_empty());
+        assert!(verdict(&rewrite, &limit("standard", 0)).is_empty());
+        let got = verdict(&at_limit, &limit("open", 399));
+        assert!(kinds(got) == vec!["size"] && verdict(&at_limit, &limit("open", 399))[0].text.contains("400 行，超过这个方案的单次替换上限（399 行"));
         // 依赖、删文件哪一档都拦
         let pkg = d("package.json", &["a"], &["b"]);
         assert_eq!(kinds(verdict(&pkg, &rules("open", &[]))), vec![""]);
@@ -4924,10 +4945,10 @@ mod tests {
         let added: String = (0..550).map(|_| "+      '每 10 秒成本按套餐价折算成每 100 积分的价格，再乘以生成页上显示的积分消耗。',\n").collect();
         let append = format!("diff --git a/src/data/articles-comparisons.ts b/src/data/articles-comparisons.ts\n--- a/src/data/articles-comparisons.ts\n+++ b/src/data/articles-comparisons.ts\n@@ -10 +10,550 @@\n-      '旧的一行',\n{added}");
         assert!(managed_verdict(&append, true, 1500, "all", &[]).is_empty(), "{:?}", managed_verdict(&append, true, 1500, "all", &[]));
-        // 大段替换已有内容（删 300、加 300）仍算改动，超过上限留给人看
-        let removed: String = (0..300).map(|_| "-      '旧的说法',\n").collect();
-        let rewrite = format!("diff --git a/src/content/a.md b/src/content/a.md\n--- a/src/content/a.md\n+++ b/src/content/a.md\n@@ -1,300 +1,300 @@\n{removed}{}", &added[..added.len() / 550 * 300]);
-        assert!(managed_verdict(&rewrite, true, 1500, "all", &[]).iter().any(|r| r.contains("改动已有文件 600 行")));
+        // 大段替换已有内容（删 450、加 450）仍算改动，超过上限留给人看
+        let removed: String = (0..450).map(|_| "-      '旧的说法',\n").collect();
+        let rewrite = format!("diff --git a/src/content/a.md b/src/content/a.md\n--- a/src/content/a.md\n+++ b/src/content/a.md\n@@ -1,450 +1,450 @@\n{removed}{}", &added[..added.len() / 550 * 450]);
+        assert!(managed_verdict(&rewrite, true, 1500, "all", &[]).iter().any(|r| r.contains("改动已有文件 450 行")));
     }
 
     #[test]
@@ -4938,7 +4959,7 @@ mod tests {
         assert!(!blocked(&diff));
         assert!(blocked(&diff.replace("body: [", "body: load(), items: [")));
         assert!(blocked(&diff.replacen("+    ", "@@\n+    ", 1)));
-        assert!(blocked(&diff.replace("-old();", &"-old();\n".repeat(250))));
+        assert!(blocked(&diff.replace("-old();", &"-old();\n".repeat(401))));
         assert!(blocked(&format!("{diff}{}", "+update();\n".repeat(401))));
         assert!(!managed_verdict(&diff, false, 0, "all", &[]).is_empty());
         assert!(!managed_verdict(&diff, true, 0, "review", &[]).is_empty());

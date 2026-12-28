@@ -286,6 +286,7 @@
   function hiddenRules(g: ManagedGroup) {
     const acts = (g.actions ?? []).length === 5 ? '全部（标题描述、内容、内链、新页面、技术问题）' : (g.actions ?? []).map((a) => ACT_LABEL[a] ?? a).join('、') || '无';
     const lines = [`可以做的动作：${acts}`, `新页面：${g.new_content === 'auto' ? `检查通过直接上线${g.min_page_chars ? `，正文少于 ${g.min_page_chars} 字的留给你确认` : ''}` : '等你看过再上线'}`];
+    if (g.max_changed_lines != null) lines.push(`单次替换已有内容：${g.max_changed_lines ? `超过 ${g.max_changed_lines} 行留给你确认` : '不限行数'}`);
     if (g.fallback_brain) lines.push(`备用模型：${modelWithEffort(g.fallback_brain, g.fallback_model, g.fallback_effort)}`);
     if (g.guidelines?.trim()) lines.push('有内容准则');
     if (g.topics?.trim()) lines.push(`${g.topics.split('\n').filter((l) => l.trim()).length} 个选题`);

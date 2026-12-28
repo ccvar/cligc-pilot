@@ -233,6 +233,71 @@ async fn base_failure(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, ba
     why
 }
 
+/// 改动前这份代码（base）构建出来的网页，拿来和这次的构建比。上次上线的构建就是这份代码时直接用；
+/// 不是（你自己提交、上线过，Pilot 手里那份是旧的）就现构建一份，不然你改掉的东西会算到这次改动头上
+/// （dzsor：你撤掉的推荐链接被当成这次删的）。构建不出来返回 None，由调用的地方换别的比法。
+async fn base_pages(ctx: &Ctx, site: &Site, job: &Job, cb: &CodeBase, base_sha: &str, out_dir: &Path) -> Option<PathBuf> {
+    let prev = crate::syndicate::built_out(&ctx.state(), site).ok();
+    base_pages_in(site, &ctx.site_dir(&site.id), job, &cb.main, base_sha, prev, out_dir).await
+}
+
+async fn base_pages_in(site: &Site, site_dir: &Path, job: &Job, main: &Path, base_sha: &str, prev: Option<PathBuf>, out_dir: &Path) -> Option<PathBuf> {
+    // 产物目录就是源码目录的站（Go）没有网页可比
+    if matches!(site.build.out_dir.trim(), "" | "." | "./") || !crate::gate::has_pages(out_dir) || job.canceled() {
+        return None;
+    }
+    let root = crate::sites::build_root(site_dir);
+    let cache = root.join("base-pages");
+    if let Some(prev) = prev.filter(|p| p != out_dir && crate::gate::has_pages(p)) {
+        if built_from(&prev, &root, site_dir, base_sha).await {
+            let _ = std::fs::remove_dir_all(&cache);
+            return Some(prev);
+        }
+    }
+    let kept = cache.join(base_sha);
+    if crate::gate::has_pages(&kept) {
+        return Some(kept);
+    }
+    let dir = root.join("work").join("base-pages-build");
+    crate::site_git::remove_worktree(main, &dir).await;
+    crate::site_git::worktree_at(main, &dir, base_sha, None).await.ok()?;
+    crate::site_git::share_node_modules(main, &dir);
+    job.line("Pilot 上次上线之后，站点在别处更新过：把改动前的最新代码构建一份，拿来和这次的改动对比");
+    // 只要网页，不跑检查；步骤条上的「构建 / 检查」说的是这次改动，跑完放回去
+    let mut plain = site.clone();
+    plain.build.checks.clear();
+    let built = crate::site_deploy::build_and_check(&plain, &dir, None, job).await;
+    job.step("install", "ok", "");
+    job.step("build", "ok", "");
+    if site.build.checks.is_empty() {
+        job.step("check", "skipped", "没有配置检查命令");
+    } else {
+        job.step("check", "ok", "");
+    }
+    let got = match built {
+        Ok(b) if crate::gate::has_pages(&b.out) => {
+            // 只留最新的一份
+            let _ = std::fs::remove_dir_all(&cache);
+            std::fs::create_dir_all(&cache).ok().and_then(|_| std::fs::rename(&b.out, &kept).ok()).map(|_| kept)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            job.line(&format!("改动前的代码没构建出来（{}），改用线上页面和源码对比", e.lines().next().unwrap_or("")));
+            None
+        }
+    };
+    crate::site_git::remove_worktree(main, &dir).await;
+    got
+}
+
+/// `prev` 是不是用 `sha` 这份代码构建的：在 Pilot 自己的构建目录里、检出的是这个提交，上次成功上线的也是它
+/// （检出以后没构建成功时，里面还是更早的网页）。站点文件夹里的产物说不准是什么时候构建的，不认。
+async fn built_from(prev: &Path, root: &Path, site_dir: &Path, sha: &str) -> bool {
+    prev.starts_with(root)
+        && crate::site_deploy::load_history(site_dir).into_iter().find(|r| r.ok).is_some_and(|r| r.commit == sha)
+        && crate::site_git::git_ok(prev, &["rev-parse", "HEAD"], "").await.is_ok_and(|h| h.trim() == sha)
+}
+
 fn missing_files_note(files: &[String]) -> String {
     format!("站点文件夹里有 {} 个新文件没提交进代码（{}），补上就能过。提交它们之后点「重新检查」", files.len(), crate::new_files::names(files))
 }
@@ -2319,11 +2384,10 @@ fn page_noindex(out: &Path, path: &str) -> bool {
 }
 
 /// 这条改动的对照文字，从构建出来的页面里取（见 `site_verify::snippets_from_build`）：这次构建的页面和
-/// 上次上线的构建比，多出来、这次差异里也有的句子。要验收的页面这次都没构建出来（服务端渲染的站）、
+/// 改动前的构建（`prev`）比，多出来、这次差异里也有的句子。要验收的页面这次都没构建出来（服务端渲染的站）、
 /// 或者页面上没有这次加的文字（只改了链接、结构化数据、属性）时是空的，这条就不查「新内容已生效」：
 /// 没有渲染后的页面可比，不从源码猜。
-fn built_snippets(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, diff: &str) -> Vec<String> {
-    let prev = crate::syndicate::built_out(&ctx.state(), site).ok().filter(|p| p != out_dir && p.join("index.html").is_file());
+fn built_snippets(prev: Option<&Path>, item: &QueueItem, out_dir: &Path, diff: &str) -> Vec<String> {
     let mut pages: Vec<(String, String, bool)> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let urls = item.new_pages.iter().chain(std::iter::once(&item.opp.page)).chain(item.also.iter().map(|o| &o.page)).chain(&item.pages);
@@ -2334,7 +2398,7 @@ fn built_snippets(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, diff
         }
         seen.push(path.clone());
         let Some(new) = built_html(out_dir, &path) else { continue };
-        let old = prev.as_ref().and_then(|p| built_html(p, &path));
+        let old = prev.and_then(|p| built_html(p, &path));
         let fresh = item.new_pages.iter().any(|n| crate::site_verify::same_page(n, u));
         // 新页面（或没有上次的构建）：导航、页脚这些每页都有的文字不挑，拿首页当对照
         pages.push((new, old.or_else(|| built_html(out_dir, "/")).unwrap_or_default(), fresh));
@@ -2358,7 +2422,7 @@ fn focus_pages(item: &QueueItem) -> Vec<String> {
 }
 
 /// 这次改动让哪些页面的标题、描述、H1 或主题变了（见 page_guard）。有两份构建就比页面，没有就拿线上页面对照差异
-async fn core_changes(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, diff: &str) -> Vec<crate::page_guard::Change> {
+async fn core_changes(site: &Site, item: &QueueItem, prev: Option<&Path>, out_dir: &Path, diff: &str) -> Vec<crate::page_guard::Change> {
     use crate::page_guard as pg;
     let fresh: HashSet<String> = item.new_pages.iter().map(|p| pg::key(p)).collect();
     let focus = focus_pages(item);
@@ -2366,8 +2430,7 @@ async fn core_changes(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, 
     let is_static = !matches!(site.build.out_dir.trim(), "" | "." | "./");
     // 正文在线上数据库的，构建出来的页面看不出变化
     let docs = diff.contains(" b/.pilot/content/");
-    let prev = crate::syndicate::built_out(&ctx.state(), site).ok().filter(|p| p != out_dir && crate::gate::has_pages(p));
-    if let (true, false, Some(prev)) = (is_static && crate::gate::has_pages(out_dir), docs, prev) {
+    if let (true, false, Some(prev)) = (is_static && crate::gate::has_pages(out_dir), docs, prev.map(Path::to_path_buf)) {
         let (out, focus) = (out_dir.to_path_buf(), focus.into_iter().collect::<HashSet<_>>());
         return tokio::task::spawn_blocking(move || pg::compare_builds(&prev, &out, &built_files(&out), &focus, &edits)).await.unwrap_or_default();
     }
@@ -2837,9 +2900,8 @@ fn facts_message(title: &str, claims: &[String], unverified: &str) -> String {
 
 /// 新判定跟着跑一遍，把两套结果记下来（见 gate）。只记录，不改判定；出什么错都不影响上线
 #[allow(clippy::too_many_arguments)]
-async fn shadow_gate(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, split: crate::gate::Split, old: &str, diff: &str, wt: &Path, base_sha: &str, head_sha: &str, out: &Path, money_ok: bool) {
+async fn shadow_gate(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, split: crate::gate::Split, old: &str, diff: &str, wt: &Path, base_sha: &str, head_sha: &str, prev: Option<PathBuf>, out: &Path, money_ok: bool) {
     let started = std::time::Instant::now();
-    let prev = crate::syndicate::built_out(&ctx.state(), site).ok().filter(|p| p != out && crate::gate::has_pages(p));
     // 产物目录就是源码目录的站（Go）没有静态网页可比
     let is_static = !matches!(site.build.out_dir.trim(), "" | "." | "./");
     let case = crate::gate::Case { diff, wt, base_sha, head_sha, domain: &site.domain, money_ok, prev: prev.filter(|_| is_static), out: is_static.then(|| out.to_path_buf()) };
@@ -3011,10 +3073,13 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     let out_dir = site.app_dir(&wt).join(&site.build.out_dir);
     // 新页面不只靠 AI 在回复里自报：这次构建里有、上次上线的构建里没有的页面也算新页面，不然 AI 漏报一行，
     // 孤立页检查、上线后的 sitemap / 站内链接检查就整个跳过了
-    let item = &derive_new_pages(ctx, site, item, &out_dir, built.is_ok(), &diff, job);
+    let base_built = if built.is_ok() { base_pages(ctx, site, job, cb, &base_sha, &out_dir).await } else { None };
+    // 认新页面、取对照文字这两样，没有改动前的构建时拿上次上线的凑合着比
+    let earlier = base_built.clone().or_else(|| crate::syndicate::built_out(&ctx.state(), site).ok().filter(|p| *p != out_dir && p.join("index.html").is_file()));
+    let item = &derive_new_pages(ctx, earlier.as_deref(), site, item, &out_dir, built.is_ok(), &diff, job);
     let item = &drop_unbuilt_pages(ctx, site, item, &out_dir, built.is_ok(), job);
     // 上线后拿来确认「新内容已生效」的对照文字：从构建出来的页面里取
-    let snippets = if built.is_ok() { built_snippets(ctx, site, item, &out_dir, &diff) } else { Vec::new() };
+    let snippets = if built.is_ok() { built_snippets(earlier.as_deref(), item, &out_dir, &diff) } else { Vec::new() };
     let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| {
         i.snippets = snippets.clone();
         i.snippets_built = true;
@@ -3213,7 +3278,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     }
     // 标题、主题改得太勤或动了排名靠前的页面（见 page_guard）：按结果比，不看任务怎么写的
     if built.is_ok() && !job.canceled() {
-        let changes = core_changes(ctx, site, item, &out_dir, &diff).await;
+        let changes = core_changes(site, item, base_built.as_deref(), &out_dir, &diff).await;
         let queue = site_ops::load_queue(&site_dir);
         // 改之前线上的样子，上线 1 小时后再对一次（见 page_guard::heads_changed）
         let heads = crate::page_guard::live_heads(&site.domain, &focus_pages(queue.iter().find(|i| i.id == item.id).unwrap_or(item))).await;
@@ -3434,7 +3499,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
     }
     if checks_ok && level >= 5 && !job.canceled() {
-        shadow_gate(ctx, site, job, item, shadow, &verdict, &money_diff, &wt, &base_sha, &head_sha, &out_dir, rules.lets("money")).await;
+        shadow_gate(ctx, site, job, item, shadow, &verdict, &money_diff, &wt, &base_sha, &head_sha, base_built.clone(), &out_dir, rules.lets("money")).await;
     }
     // 推送 + 开 PR（GitHub）；本地来源留在本地分支。检查没通过的不推送。
     let mut pr = crate::site_github::Pr::default();
@@ -3845,7 +3910,7 @@ fn continue_batch(ctx: &Ctx, site: &Site, item_id: &str) {
 }
 
 /// 这次构建产物里有、上次上线的构建里没有的 HTML 页面并进 item.new_pages（AI 自报的照旧保留）。最多补 10 个。
-fn derive_new_pages(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, built: bool, diff: &str, job: &Job) -> QueueItem {
+fn derive_new_pages(ctx: &Ctx, prev: Option<&Path>, site: &Site, item: &QueueItem, out_dir: &Path, built: bool, diff: &str, job: &Job) -> QueueItem {
     let mut item = item.clone();
     // 只认这次 diff 里新建的页面文件对应的页面：上次上线的构建可能比 base 旧（或别的条目刚合并），
     // 不然会把别人的页面算到这条头上
@@ -3853,11 +3918,11 @@ fn derive_new_pages(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, bu
     if !built || site.domain.is_empty() || stems.is_empty() {
         return item;
     }
-    let Ok(prev) = crate::syndicate::built_out(&ctx.state(), site) else { return item };
+    let Some(prev) = prev else { return item };
     if prev == out_dir || !prev.join("index.html").is_file() || !out_dir.join("index.html").is_file() {
         return item;
     }
-    let old: HashSet<String> = crate::site_make::real_pages(&prev).iter().map(|(f, _)| crate::site_make::page_url(&prev, f)).collect();
+    let old: HashSet<String> = crate::site_make::real_pages(prev).iter().map(|(f, _)| crate::site_make::page_url(prev, f)).collect();
     // 设了 noindex 的不算（比如给分享卡片截图用的 /og-card/<slug>/ 内部页面，和新文章同名，但不是给人看的页面）
     let fresh: Vec<String> = crate::site_make::real_pages(out_dir)
         .iter()
@@ -6856,6 +6921,57 @@ mod dirty_advice_tests {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn pages_are_compared_with_the_code_before_this_change() {
+        use crate::site_git as git;
+        let t = tempfile::tempdir().unwrap();
+        let (main, site_dir, wt) = (t.path().join("main"), t.path().join("site"), t.path().join("wt"));
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(wt.join("dist")).unwrap();
+        std::fs::write(wt.join("dist/index.html"), "new").unwrap();
+        git::git_ok(&main, &["init", "-q", "-b", "main"], "").await.unwrap();
+        std::fs::write(main.join(".gitignore"), "/dist\n").unwrap();
+        let mut shas = Vec::new();
+        for body in ["one", "two", "broken"] {
+            std::fs::write(main.join("page.txt"), body).unwrap();
+            git::git_ok(&main, &["add", "-A"], "").await.unwrap();
+            git::git_commit_ok(&main, &["commit", "-qm", body]).await.unwrap();
+            shas.push(git::head_sha(&main).await);
+        }
+        let mut site: crate::sites::Site = serde_json::from_value(serde_json::json!({ "id": "s", "name": "s", "source": "local", "created_at": 0, "updated_at": 0 })).unwrap();
+        site.build.build = "mkdir dist && grep -v broken page.txt > dist/index.html".into();
+        site.build.out_dir = "dist".into();
+        // 只要网页，不跑检查
+        site.build.checks = vec!["exit 1".into()];
+        // Pilot 上次上线的是第一个提交
+        let deployed = site_dir.join("deploy-local");
+        git::worktree_at(&main, &deployed, &shas[0], None).await.unwrap();
+        std::fs::create_dir_all(deployed.join("dist")).unwrap();
+        std::fs::write(deployed.join("dist/index.html"), "one").unwrap();
+        let prev = Some(deployed.join("dist"));
+        crate::site_deploy::push_history(&site_dir, &crate::site_deploy::DeployRecord { ok: true, commit: shas[0].clone(), ..Default::default() });
+        let jobs = crate::site_jobs::Jobs::default();
+        let job = jobs.start(None, "s", "ops:x", "x", &[("build", "构建")]).unwrap();
+        let out = wt.join("dist");
+        let base = |sha: String| { let (site, site_dir, job, main, prev, out) = (&site, &site_dir, &job, &main, prev.clone(), &out); async move { super::base_pages_in(site, site_dir, job, main, &sha, prev, out).await } };
+        // 改动就是从上次上线的代码开始的：直接用那份构建
+        assert_eq!(base(shas[0].clone()).await, prev);
+        // 站点在别处更新过：现构建一份，第二次用留着的
+        let got = base(shas[1].clone()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(got.join("index.html")).unwrap().trim(), "two");
+        std::fs::write(got.join("kept"), "").unwrap();
+        assert!(base(shas[1].clone()).await.unwrap().join("kept").is_file());
+        assert!(!site_dir.join("work/base-pages-build").exists());
+        // 构建不出来：不拿旧的凑合
+        assert_eq!(base(shas[2].clone()).await, None);
+        // 又从上次上线的代码开始了：留着的那份清掉
+        assert_eq!(base(shas[0].clone()).await, prev);
+        assert!(!site_dir.join("base-pages").exists());
+        // 检出的是这个提交，但上次成功上线的不是它（检出后没构建成功）：里面是更早的网页，不认
+        git::worktree_at(&main, &deployed, &shas[1], None).await.unwrap();
+        assert_ne!(base(shas[1].clone()).await, prev);
+    }
+
+    #[tokio::test]
     async fn dirty_files_identical_to_the_incoming_branch_do_not_block() {
         // ucneo：主文件夹里构建时 gen-hant 生成的繁体文件，和要合并的分支一模一样
         let dir = std::env::temp_dir().join(format!("pilot-incoming-{}", std::process::id()));
@@ -7120,7 +7236,7 @@ mod tests {
         let diff = g::git_ok(&repo, &["diff", base.as_str(), "HEAD"], "").await.unwrap();
         let outs = crate::managed::build_outputs(&repo);
         assert_eq!(outs, vec!["serif-fonts.json"]);
-        let rules = crate::managed::Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &outs, build_scripts: None, deps: &[], key_uses: &[], kept: &[] };
+        let rules = crate::managed::Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 0, content_code: &[], known: &[], generated: &outs, build_scripts: None, deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let why: Vec<String> = crate::managed::verdict(&diff, &rules).into_iter().map(|b| b.text).collect();
         assert!(why.iter().all(|w| !w.contains("woff2")), "{why:?}");
     }

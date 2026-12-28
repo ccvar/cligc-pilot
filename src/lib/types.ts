@@ -630,6 +630,8 @@ export interface ManagedGroup {
   metric: string;
   /** 新页面正文下限（字），低于它不自动上线；0＝不检查 */
   min_page_chars: number;
+  /** 单次替换 / 删掉已有内容的行数上限，超过不自动上线；空＝跟着拦截等级（标准 400、放开 1500），0＝不限 */
+  max_changed_lines?: number | null;
   /** 自动上线前用判断模型（Jev）做内容质检（接上 TypeSafe 才生效）；老数据没有＝开 */
   jev_gate?: boolean;
   /** 质检没过时先让 AI 按原因重写一次 */

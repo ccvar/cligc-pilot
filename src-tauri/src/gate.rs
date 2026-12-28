@@ -45,7 +45,7 @@ pub struct Case<'a> {
     pub domain: &'a str,
     /// 方案里点过「推荐链接、邀请码变动以后不拦」
     pub money_ok: bool,
-    /// 上次上线的构建、这次的构建
+    /// 改动前这份代码的构建（见 site_runner::base_pages）、这次的构建
     pub prev: Option<PathBuf>,
     /// 没有静态产物的站（Go，产物目录就是源码目录）是 None
     pub out: Option<PathBuf>,
@@ -91,7 +91,7 @@ pub async fn compare(c: Case<'_>, mut s: Split) -> (String, String, Vec<String>,
             None
         }
         (None, _) => {
-            why = "没有上次上线的构建可比".into();
+            why = "没有改动前的构建可比".into();
             None
         }
         (Some(prev), Some(out)) => {
@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn old_blocks_are_split_by_weight() {
-        let rules = managed::Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 1500, content_code: &[], known: &[], generated: &[], build_scripts: Some(&[]), deps: &[], key_uses: &[], kept: &[] };
+        let rules = managed::Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 1500, content_code: &[], known: &[], generated: &[], build_scripts: Some(&[]), deps: &[], key_uses: &[], kept: &[], max_lines: None };
         let d = |file: &str, plus: &str| format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1 @@\n-x\n+{plus}\n");
         let split = |file: &str, plus: &str| Split::of(&managed::verdict(&d(file, plus), &rules));
         let s = split("package.json", "\"left-pad\": \"1.0.0\"");
@@ -407,6 +407,17 @@ mod tests {
     }
 
     /// 源码判断（Go 站）：测试里编的不算、全站新出现的算、换掉配置里的码算；坏的 git 不算成改动
+    /// 拿真实站点的两份构建比一遍：GATE_REPLAY=改动前的产物:改动后的产物:域名
+    #[test]
+    #[ignore = "needs two local site builds"]
+    fn live_replay() {
+        let v = std::env::var("GATE_REPLAY").unwrap();
+        let p: Vec<&str> = v.split(':').collect();
+        let end = Instant::now() + SCAN_LIMIT;
+        let read = |d: &str| Tree::read(Path::new(d), p[2], end).unwrap();
+        println!("REPLAY {:?}", read(p[1]).problems(&read(p[0]), false));
+    }
+
     #[tokio::test]
     async fn source_only_sites_compare_referral_values() {
         let t = site(&[("web/a.html", "<a href=\"/go/okx\">x</a>"), ("internal/ref.go", "var refCode = \"OURS1234\"\n"), ("a_test.go", "x\n")]);
