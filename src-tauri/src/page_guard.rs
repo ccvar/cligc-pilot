@@ -168,6 +168,11 @@ fn retitles(o: &Opportunity) -> bool {
     o.change == "meta" && o.kind != "stale_year"
 }
 
+/// 任务里要换过时年份的页面：只换数字不算改标题，受保护的页面也照换
+fn year_pages(i: &QueueItem) -> HashSet<String> {
+    opps(i).filter(|o| o.kind == "stale_year").flat_map(pages_of).collect()
+}
+
 fn pages_of(o: &Opportunity) -> Vec<String> {
     if o.batch.is_empty() { Some(&o.page).filter(|p| !p.trim().is_empty()).map(|p| key(p)).into_iter().collect() } else { o.batch.iter().map(|p| key(p)).collect() }
 }
@@ -209,7 +214,11 @@ pub fn to_blame(i: &QueueItem, q: &[QueueItem]) -> bool {
 
 /// 修上线问题的、你自己写的任务不受限制（你说要改就改）
 pub fn exempt(i: &QueueItem) -> bool {
-    matches!(i.opp.kind.as_str(), "followup" | "deploy_fix") || i.opp.source == "manual"
+    theirs(&i.opp)
+}
+
+fn theirs(o: &Opportunity) -> bool {
+    matches!(o.kind.as_str(), "followup" | "deploy_fix") || o.source == "manual"
 }
 
 /// 这条改动最近一次让标题变的时间：上线；上线超过一天才回滚的，回滚又变了一次，从回滚算。
@@ -313,6 +322,41 @@ pub fn needless(o: &Opportunity, g: &Guards) -> bool {
     retitles(o) && !pages.is_empty() && pages.iter().all(|p| g.get(p).is_some_and(healthy))
 }
 
+/// 每轮挑任务之前整理队列，返回（重新排上的, 去掉的改标题机会数）：
+/// - 换年份的任务以前被「标题先别动」的名单误拦、当成「不用改」关掉的，重新排一次；
+/// - 几件事并成一条的，去掉里面现在不该做的改标题（点击正常，或还在休整），不让 AI 拿到互相矛盾的要求。
+///   扫描和周计划到时候会重新提；你自己加的、修上线问题的不去掉。
+pub fn tidy(q: &mut [QueueItem], g: &Guards) -> (Vec<String>, usize) {
+    let mut again = Vec::new();
+    for i in q.iter_mut().filter(|i| i.status == "done" && !i.year_retried && !year_pages(i).is_empty()) {
+        if i.note.starts_with(crate::site_runner::NO_CHANGE) && ["先别动", "保护名单"].iter().any(|w| i.note.contains(w)) {
+            i.status = "open".into();
+            i.year_retried = true;
+            i.note.clear();
+            again.push(i.opp.title.clone());
+        }
+    }
+    let idle = |o: &Opportunity| {
+        let pages = pages_of(o);
+        !theirs(o) && retitles(o) && !pages.is_empty() && pages.iter().all(|p| g.get(p).is_some_and(|x| x.rest.is_some() || healthy(x)))
+    };
+    let mut dropped = 0;
+    for i in q.iter_mut().filter(|i| i.status == "open" && !i.by_you && !exempt(i) && !i.also.is_empty()) {
+        // 全都不该做的整条往后排（见 waits），不在这里拆
+        if opps(i).all(idle) {
+            continue;
+        }
+        let before = i.also.len();
+        i.also.retain(|o| !idle(o));
+        dropped += before - i.also.len();
+        if idle(&i.opp) {
+            i.opp = i.also.remove(0);
+            dropped += 1;
+        }
+    }
+    (again, dropped)
+}
+
 fn day(t: u64) -> String {
     use chrono::TimeZone;
     chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.format("%-m 月 %-d 日").to_string()).unwrap_or_default()
@@ -401,6 +445,11 @@ pub fn work_brief(i: &QueueItem, g: &Guards) -> String {
     let mut s = String::new();
     if !keep.is_empty() {
         s.push_str(&format!("【标题和主题先别动的页面】下面这些页面不要改标题、描述和 H1，不要换主题，写着点击次数的也不要整篇重写；改错、更新过时数据、补缺的内容、加站内链接可以。和这条任务的其它要求冲突时以这里为准，在说明里写一句：\n{}\n", list(&keep, &mine)));
+    }
+    let mut years: Vec<String> = year_pages(i).into_iter().filter(|p| keep.contains_key(p)).collect();
+    if !years.is_empty() {
+        years.sort();
+        s.push_str(&format!("【年份照换】{} 虽然在上面的名单里，这条任务要换的过时年份照样换：标题、描述和 H1 里只把年份换掉，其它字一个不动。这不算违反上面的规定，不要因为在名单里就回「不用改」。\n\n", years.join("、")));
     }
     if !go.is_empty() {
         s.push_str(&format!("【改标题要小心的页面】下面这些页面这次可以改标题，但保留正在带来排名的词，只改必要的地方，不换主题：\n{}\n", list(&go, &mine)));
@@ -584,6 +633,38 @@ pub async fn compare_live(domain: &str, pages: &[String], e: &Edits) -> Vec<Chan
         }
     }
     v
+}
+
+pub type Heads = BTreeMap<String, [String; 3]>;
+
+/// 线上页面现在的 [标题, 描述, H1]；打不开的不在里面
+pub async fn live_heads(domain: &str, pages: &[String]) -> Heads {
+    let client = sv::client();
+    let mut set = tokio::task::JoinSet::new();
+    for page in pages.iter().take(12).cloned() {
+        let req = client.get(format!("https://{domain}{page}")).timeout(Duration::from_secs(15));
+        set.spawn(async move {
+            let html = req.send().await.ok()?.error_for_status().ok()?.text().await.ok()?;
+            Some((page, [sv::html_title(&html), sv::meta_content(&html, "description"), h1(&html)]))
+        });
+    }
+    let mut out = Heads::new();
+    while let Some(r) = set.join_next().await {
+        out.extend(r.ok().flatten());
+    }
+    out
+}
+
+/// 上线前后都读到了、标题 / 描述 / H1 的字变了的页面 → 原来的标题（标题没变是空的）。
+/// 从代码差异里看不出来的靠它：自动转换的繁体页、标题由模板或数据库拼出来的页面。只有数字变了（价格、年份）不算
+pub fn heads_changed(before: &Heads, after: &Heads) -> BTreeMap<String, String> {
+    let differs = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && words(a) != words(b);
+    before
+        .iter()
+        .filter_map(|(p, a)| Some((p, a, after.get(p)?)))
+        .filter(|(_, a, b)| a.iter().zip(b.iter()).any(|(x, y)| differs(x, y)))
+        .map(|(p, a, b)| (p.clone(), if differs(&a[0], &b[0]) { a[0].clone() } else { String::new() }))
+        .collect()
 }
 
 /// 记到这条改动上的：标题变了的页面。猜的只算这次允许改的——不该动的页面 AI 多半照说的没动
@@ -826,6 +907,54 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_year_is_replaced_even_on_a_protected_page() {
+        let mut g: Guards = [("/x".to_string(), Guard { top: "近 28 天 18 次搜索点击".into(), ..Default::default() })].into();
+        let year = |status: &str| item("stale_year", "meta", "https://a.com/x/", status, 0);
+        let low = item("low_ctr", "meta", "https://a.com/x", "open", 0).opp;
+        assert!(work_brief(&year("open"), &g).contains("【年份照换】/x "));
+        assert!(!work_brief(&item("plan", "content", "https://a.com/x", "open", 0), &g).contains("【年份照换】"));
+        assert!(!work_brief(&item("stale_year", "meta", "https://a.com/y", "open", 0), &g).contains("【年份照换】"));
+        // 并在一起的「点击率偏低」：点击正常就去掉，不管它是主是次
+        let mut a = year("open");
+        a.also = vec![low.clone()];
+        let mut b = QueueItem { opp: low.clone(), ..year("open") };
+        b.also = vec![year("open").opp];
+        let mut mine = QueueItem { by_you: true, ..a.clone() };
+        mine.id = "mine".into();
+        let mut q = [a.clone(), b, mine];
+        assert_eq!(tidy(&mut q, &g), (vec![], 2));
+        assert!(q[..2].iter().all(|i| i.opp.kind == "stale_year" && i.also.is_empty()) && q[2].also.len() == 1);
+        // 并进来的是你自己加的：不去掉
+        let mut own = a.clone();
+        own.also[0].source = "manual".into();
+        assert_eq!(tidy(&mut [own], &g).1, 0);
+        // 真的偏低：留着
+        g.get_mut("/x").unwrap().low = true;
+        assert_eq!(tidy(&mut [a.clone()], &g).1, 0);
+        // 全是改标题的：不拆，整条往后排
+        g.get_mut("/x").unwrap().low = false;
+        let mut both = QueueItem { opp: low.clone(), ..year("open") };
+        both.also = vec![low];
+        assert_eq!(tidy(&mut [both], &g).1, 0);
+        // 被名单误拦关掉的重新排一次，只一次；别的理由不重排
+        let done = |why: &str| QueueItem { note: format!("{}{why}", crate::site_runner::NO_CHANGE), ..year("done") };
+        let mut q = [done("在「标题和主题先别动的页面」保护名单中"), done("这页是 2026 年的存档")];
+        assert_eq!(tidy(&mut q, &g).0.len(), 1);
+        assert!(q[0].status == "open" && q[0].year_retried && q[1].status == "done");
+        (q[0].status, q[0].note) = ("done".into(), done("保护名单").note);
+        assert!(tidy(&mut q, &g).0.is_empty());
+    }
+
+    #[test]
+    fn title_changes_are_seen_on_the_live_page() {
+        let h = |t: &str, d: &str| [t.to_string(), d.to_string(), String::new()];
+        let before: Heads = [("/hant/x".into(), h("加密貨幣新手教程", "介紹")), ("/pay".into(), h("微信買幣 ¥6.63", "舊的描述")), ("/price".into(), h("BTC $100", "2026 年")), ("/gone".into(), h("a 頁", ""))].into();
+        let after: Heads = [("/hant/x".into(), h("加密貨幣入門教程", "介紹")), ("/pay".into(), h("微信買幣 ¥6.70", "新的說明")), ("/price".into(), h("BTC $101", "2027 年"))].into();
+        let got = heads_changed(&before, &after);
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), [("/hant/x".to_string(), "加密貨幣新手教程".to_string()), ("/pay".to_string(), String::new())]);
+    }
+
+    #[test]
     fn pages_with_traffic_are_protected_at_any_rank() {
         let t = tempfile::tempdir().unwrap();
         let dir = cache_dir(t.path());
@@ -926,6 +1055,29 @@ mod tests {
                 println!("PAIR\t    {} {}", c.page, c.what);
             }
         }
+    }
+
+    /// 真实队列上试一遍整理和说明（只读，不写回）：SITES=…/sites cargo test --lib page_guard::tests::live_tidy -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_tidy() {
+        let root = std::path::PathBuf::from(std::env::var("SITES").unwrap());
+        let sites: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(root.parent().unwrap().join("sites.json")).unwrap()).unwrap();
+        for s in &sites {
+            let (d, domain) = (root.join(s["id"].as_str().unwrap()), s["domain"].as_str().unwrap_or(""));
+            let mut q: Vec<QueueItem> = serde_json::from_slice(&std::fs::read(d.join("queue.json")).unwrap_or_default()).unwrap_or_default();
+            let g = guards(&Search::load(&d, domain), &q, &Rules::default(), crate::now_secs());
+            let (again, dropped) = tidy(&mut q, &g);
+            if again.len() + dropped > 0 {
+                println!("TIDY {domain} 重新排上 {again:?} 去掉 {dropped}");
+            }
+            for i in q.iter().filter(|i| i.status == "open" && !year_pages(i).is_empty()) {
+                let b = work_brief(i, &g);
+                println!("TIDY   {domain} {} 还并着 {:?} waits={} | {}", i.opp.title, i.also.iter().map(|o| &o.kind).collect::<Vec<_>>(), waits(i, &g), b.lines().find(|l| l.contains("年份照换")).unwrap_or("不在名单里"));
+            }
+        }
+        let h = live_heads("bsvar.com", &["/hant/guide/c/beginner".into(), "/no-such-page-xyz".into()]).await;
+        println!("TIDY 线上 {h:?}");
     }
 
     /// 真实数据上看一眼（只读）：cargo test --lib page_guard::tests::live_overview -- --ignored --nocapture

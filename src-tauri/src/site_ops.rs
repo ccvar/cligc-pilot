@@ -522,6 +522,18 @@ pub fn stable_key(s: &str) -> String {
 /// 页面多久没更新算「久未更新」
 pub const STALE_DAYS: i64 = 180;
 
+/// 标题里要写年份的话该写哪一年：12 月 15 日起写明年，不然刚上线过几天又要改
+pub fn title_year(today: chrono::NaiveDate) -> i32 {
+    use chrono::Datelike;
+    today.year() + (today.month() == 12 && today.day() >= 15) as i32
+}
+
+/// 写给 AI 的年份规矩（做计划、动手改都用）
+pub fn title_year_rule(today: chrono::NaiveDate) -> String {
+    let y = title_year(today);
+    format!("标题、描述和 H1 里要写表示「今年 / 最新」的年份，只写 {y}，不写 {}；用不着年份的就不写。讲历史事件、数据日期、核对日期的照实写。", y - 1)
+}
+
 /// 7) 内容过时：要从构建产物读页面的标题和更新日期，所以单独算（扫描时调用）。只看近 28 天有流量的页面。
 /// - 标题里的年份比今年早（12 月 15 日起，今年也算：该换成明年了）→ 改标题和描述里的年份（stale_year，改标题 / 描述）；
 /// - 页面上写的更新日期在半年以前、还有点击 → 逐段核对有时效的信息（stale，改正文，一律留给你确认）。
@@ -534,8 +546,8 @@ pub fn stale_opportunities(site: &Site, site_dir: &Path, facts: &[crate::site_ma
     let prev: HashMap<String, &Row> = pages_prev.iter().map(|r| (path_of(&r.key), r)).collect();
     let min_impr = site.ops.min_impressions.max(10) as f64;
     let year = today.year();
-    let late_dec = today.month() == 12 && today.day() >= 15;
-    let target = if late_dec { year + 1 } else { year };
+    let target = title_year(today);
+    let late_dec = target > year;
     let (mut years, mut old) = (Vec::new(), Vec::new());
     for f in facts {
         let Some(r) = by_path.get(&f.path).or_else(|| by_path.get(f.path.trim_end_matches('/'))) else { continue };
@@ -767,6 +779,12 @@ pub struct QueueItem {
     /// 其中标题变了的，原来的标题（路径 → 标题）：下滑了要改回去时用
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub core_was: std::collections::BTreeMap<String, String>,
+    /// 上线前线上页面的 [标题, 描述, H1]（路径 → 三项）：上线后复查时再读一次，变了的补进 `core_pages`，对完就清掉
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub core_live: std::collections::BTreeMap<String, [String; 3]>,
+    /// 换过时年份的任务被「标题先别动」的名单误拦、关掉过，已经重新排过一次（只排一次）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub year_retried: bool,
     /// 回滚的时间
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub rolled_back_at: u64,
@@ -1399,6 +1417,13 @@ mod batch_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_december_titles_carry_next_year() {
+        let d = |m, day| chrono::NaiveDate::from_ymd_opt(2026, m, day).unwrap();
+        assert_eq!((title_year(d(12, 14)), title_year(d(12, 15)), title_year(d(1, 1))), (2026, 2027, 2026));
+        assert!(title_year_rule(d(12, 28)).contains("只写 2027，不写 2026"));
+    }
 
     #[test]
     fn data_driven_pages_wait_for_the_review_before_another_change() {

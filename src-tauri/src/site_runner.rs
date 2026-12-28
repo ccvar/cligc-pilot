@@ -21,6 +21,8 @@ use crate::sites::Site;
 pub const DAY: u64 = 86_400;
 /// 同一个机会处理过后，多久之内不再重新入队。
 pub(crate) const COOLDOWN: u64 = 21 * DAY;
+/// AI 查完认为不该改时，条目说明的开头
+pub(crate) const NO_CHANGE: &str = "AI 查完认为不用改：";
 
 fn now() -> u64 {
     crate::now_secs()
@@ -1183,6 +1185,17 @@ async fn work_queue(ctx: &Ctx, site: &Site, job: &Job, trigger: &str) -> (usize,
             return (0, vec![why], None);
         }
     }
+    let guards = crate::page_guard::load(&ctx.state().data_dir, &site_dir, &site.domain, &site_ops::load_queue(&site_dir), now());
+    let (again, dropped) = site_ops::with_queue(&site_dir, |q| crate::page_guard::tidy(q, &guards)).unwrap_or_default();
+    for t in &again {
+        job.line(&format!("上次被「标题先别动」误拦的换年份任务重新排上：{t}"));
+    }
+    if dropped > 0 {
+        job.line(&format!("去掉 {dropped} 个并在别的任务里的改标题：那些页面点击正常或刚改过，其余的照做"));
+    }
+    if dropped > 0 || !again.is_empty() {
+        ctx.emit_queue(&site.id);
+    }
     let mut picked: Vec<QueueItem> = site_ops::load_queue(&site_dir).into_iter().filter(|i| i.status == "open" && rules.as_ref().is_none_or(|g| g.allows(&i.opp.change))).collect();
     // 速度优化上线后、重新测速之前：别的速度任务先放着（多半共用模板，刚上线的改动可能已经顺带修好了），等新的测速结果
     let last_slow = site_ops::load_queue(&site_dir).iter().filter(|i| i.opp.kind == "slow" && i.deployed_at > 0).map(|i| i.deployed_at).max().unwrap_or(0);
@@ -2304,17 +2317,25 @@ fn built_snippets(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, diff
     crate::site_verify::snippets_from_build(&pages, &added)
 }
 
-/// 这次改动让哪些页面的标题、描述、H1 或主题变了（见 page_guard）。有两份构建就比页面，没有就拿线上页面对照差异
-async fn core_changes(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, diff: &str) -> Vec<crate::page_guard::Change> {
-    use crate::page_guard as pg;
-    let fresh: HashSet<String> = item.new_pages.iter().map(|p| pg::key(p)).collect();
+/// 任务要改的、AI 说改到的已有页面（路径）
+fn focus_pages(item: &QueueItem) -> Vec<String> {
+    use crate::page_guard::key;
+    let fresh: HashSet<String> = item.new_pages.iter().map(|p| key(p)).collect();
     let mut focus: Vec<String> = Vec::new();
     for p in std::iter::once(&item.opp.page).chain(item.also.iter().map(|o| &o.page)).chain(&item.opp.batch).chain(&item.pages).filter(|p| !p.trim().is_empty()) {
-        let k = pg::key(p);
+        let k = key(p);
         if !fresh.contains(&k) && !focus.contains(&k) {
             focus.push(k);
         }
     }
+    focus
+}
+
+/// 这次改动让哪些页面的标题、描述、H1 或主题变了（见 page_guard）。有两份构建就比页面，没有就拿线上页面对照差异
+async fn core_changes(ctx: &Ctx, site: &Site, item: &QueueItem, out_dir: &Path, diff: &str) -> Vec<crate::page_guard::Change> {
+    use crate::page_guard as pg;
+    let fresh: HashSet<String> = item.new_pages.iter().map(|p| pg::key(p)).collect();
+    let focus = focus_pages(item);
     let edits = pg::Edits::of(diff);
     let is_static = !matches!(site.build.out_dir.trim(), "" | "." | "./");
     // 正文在线上数据库的，构建出来的页面看不出变化
@@ -2368,6 +2389,7 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
         i.core_checked = false;
         i.core_pages.clear();
         i.core_was.clear();
+        i.core_live.clear();
         i.unverified.clear();
         i.jev_rewritten = false;
     })?;
@@ -2411,7 +2433,7 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
         }
     }
     let msg = format!(
-        "【运营 · 改动】{title}\n\n{ev}\n{plan_brief}今天是 {today}（发布日期、更新日期都按这个写）。\n\
+        "【运营 · 改动】{title}\n\n{ev}\n{plan_brief}今天是 {today}（发布日期、更新日期都按这个写）。{year}\n\
 当前目录是 Pilot 为这个任务准备的独立工作区（分支 `{branch}`，基于默认分支 `{base}`）。请直接完成改动：\n\
 读站点要省：只看这次要改的页面、它的模板，以及准备互相链接的两三篇，不要逐篇通读；需要查询词等数据用站点数据工具查。\n\
 1. 找到这个页面对应的源文件，按上面的依据修改。改动方向：{guide}\n\
@@ -2425,6 +2447,7 @@ async fn implement(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u
 改动的页面：内容有变化的已有页面完整网址（新加的文字会出现在哪些页面，都列上）",
         title = item.opp.title,
         today = today(),
+        year = site_ops::title_year_rule(chrono::Local::now().date_naive()),
         scope = if item.also.is_empty() { "只处理这一个机会".to_string() } else { format!("只处理上面这 {} 条", item.also.len() + 1) },
         ev = evidence_all(item),
         base = site.default_branch,
@@ -2837,7 +2860,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         let summary = site_ops::load_queue(&site_dir).into_iter().find(|i| i.id == item.id).map(|i| i.ai_summary).unwrap_or_default();
         if let Some(why) = no_change_reason(&summary) {
             continue_batch(ctx, site, &item.id);
-            let note = format!("AI 查完认为不用改：{why}");
+            let note = format!("{NO_CHANGE}{why}");
             if let Some(d) = site_ops::update_item(&site_dir, &item.id, now(), |i| {
                 i.status = "done".into();
                 i.note = note.clone();
@@ -3166,6 +3189,8 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     if built.is_ok() && !job.canceled() {
         let changes = core_changes(ctx, site, item, &out_dir, &diff).await;
         let queue = site_ops::load_queue(&site_dir);
+        // 改之前线上的样子，上线 1 小时后再对一次（见 page_guard::heads_changed）
+        let heads = crate::page_guard::live_heads(&site.domain, &focus_pages(queue.iter().find(|i| i.id == item.id).unwrap_or(item))).await;
         let guards = crate::page_guard::load(&ctx.state().data_dir, &site_dir, &site.domain, &queue, now());
         // 「你自己点的」、改过几次都以队列里的为准
         let current = queue.iter().find(|i| i.id == item.id).unwrap_or(item);
@@ -3173,6 +3198,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| {
             i.core_pages = pages.clone();
             i.core_was = changes.iter().filter(|c| !c.was.is_empty()).take(500).map(|c| (c.page.clone(), c.was.clone())).collect();
+            i.core_live = heads.clone();
             i.core_checked = true;
         });
         let hits = crate::page_guard::hits(current, &changes, &guards, &crate::page_guard::Edits::of(&diff));
@@ -4270,7 +4296,7 @@ async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: boo
         }
     };
     job.step("merge", "ok", merge_sha.get(..7).unwrap_or(""));
-    mark_merged(ctx, site, &item, &merge_sha, auto)?;
+    mark_merged(ctx, site, &item, &merge_sha, auto).await?;
     ctx.emit_queue(&site.id);
     if site.deploy.mode == "none" {
         // 没配部署：合并进主分支就是这条改动的终点，记一笔、通知一声，别悄悄进了主分支
@@ -4608,15 +4634,21 @@ fn data_before(site_dir: &Path, site: &Site, item: &QueueItem) -> impl Fn(&mut Q
 }
 
 /// 合并完记下合并提交和上线前的数据快照（之后对比效果用）。
-fn mark_merged(ctx: &Ctx, site: &Site, item: &QueueItem, merge_sha: &str, auto: bool) -> Result<(), String> {
+/// 线上页面这时再读一次：等你确认的可能放了几天，中间别的改动上过线，不能算到这一条头上
+async fn mark_merged(ctx: &Ctx, site: &Site, item: &QueueItem, merge_sha: &str, auto: bool) -> Result<(), String> {
     let site_dir = ctx.site_dir(&site.id);
     let snapshot = data_before(&site_dir, site, item);
-    site_ops::update_item(&site_dir, &item.id, now(), |i| {
+    // 先记下「已合并」再去读页面：读页面要联网，这期间被中断也不能丢了合并记录
+    let merged = site_ops::update_item(&site_dir, &item.id, now(), |i| {
         i.status = "merged".into();
         i.merge_sha = merge_sha.to_string();
         i.auto = auto;
         snapshot(i);
     })?;
+    let heads = crate::page_guard::live_heads(&site.domain, &focus_pages(merged.as_ref().unwrap_or(item))).await;
+    if !heads.is_empty() {
+        let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| i.core_live.extend(heads));
+    }
     Ok(())
 }
 
@@ -4649,7 +4681,7 @@ pub async fn accept_many(ctx: &Ctx, site: &Site, job: &Job, ids: &str) -> Result
         job.line(&format!("合并「{}」（{}）", item.opp.title, item.branch));
         match merge_item(ctx, site, job, item, Pull::Manual).await {
             Ok(sha) => {
-                mark_merged(ctx, site, item, &sha, false)?;
+                mark_merged(ctx, site, item, &sha, false).await?;
                 merged.push((item.clone(), sha));
             }
             Err(e) if e == ALREADY_IN_MAIN => {
@@ -5513,7 +5545,7 @@ async fn plan(ctx: &Ctx, site: &Site, job: &Job) -> Result<String, String> {
         "【托管运营 · 本周计划】你是「{name}」（{domain}）的运营负责人。下面是这个站点的阶段与定位、所在托管方案的运营方式、Pilot 拉到的数据和最近的运营记录；请先读站点的代码和主要页面，然后制定本周最多 {n} 项具体工作。\n读站点要省：先看目录结构、导航和首页，再挑流量最大或这周要动的几个页面看，一共读 15 个文件左右就够，不要逐篇通读所有文章；需要更细的数据（某个页面的查询词、某类查询词）用站点数据工具查，不要靠读文件猜。\n\n{stage_brief}{plan_brief}{guard_brief}{health}【数据】\n{brief}\n【最近的运营记录】\n{hist}\n\n要求：\n- 按站点阶段确定本周的重点；只安排「允许的动作」里的事；围绕运营目标；新内容遵守内容准则。\n- 每一项都要落到具体页面或具体内容上，说清为什么（引用上面的数据）；优先做投入小、把握大的。\n- 可以包括规则没发现的事：内容缺口、专题页、内链结构、过时内容更新、技术问题。\n- 长尾选题先对照已有页面：能扩写已有页面就不新开页，意图相近的几个词合并成一页；不要安排用同一模板换关键词批量做的相似页面，也不要安排撑不起一个完整页面的窄题（页面厚度见上）。\n- 读站点时如果发现公开页面混入了内部说明、开发注释、占位图，或有明显偏薄的页面，可以安排「改进已有页面」任务处理。\n- 不要改推荐链接、邀请码、本站自己的价格和优惠、法律页面、依赖或部署配置。文章里引用的第三方工具价格可以更新，但要标明核对日期和来源。\n- 这是无人值守任务，没人回答问题：规则之间有冲突时（比如阶段建议和运营目标不一致），以「允许的动作」和运营目标为准，自己做出判断，把判断和需要运营人员留意的事写进 notes。\n- 这一轮只出计划，不要修改任何文件。\n最后用一个 ```json 代码块输出：{{\"notes\":\"给运营人员的说明（中文）：冲突怎么处理的、需要留意或确认的事（没有就留空）\",\"positioning\":\"站点定位，200 字以内：主题、目标读者、语言/地区、已有栏目和内容类型、商业目标\",\"tasks\":[{{\"title\":\"一句话说做什么\",\"page\":\"完整网址（新页面留空）\",\"change\":\"{kinds}\",\"why\":\"依据：引用的数据，或它补的是定位里的哪一块\",\"source\":\"data|gap|topic|positioning|health\",\"query\":\"目标查询词（没有就留空）\",\"priority\":1,\"expect\":{{\"metric\":\"ctr|position|impressions|clicks|health\",\"query\":\"看哪个查询词（看整个页面就留空）\",\"note\":\"一句话写预期，比如：点击率从 2.2% 提到 3% 以上\"}}}}]}}\nexpect 是这条改动预期影响的指标：改标题和描述一般看点击率（ctr），补内容看目标查询词的排名（position），新页面看展现（impressions），修技术问题看体检（health）；按这条任务的实际意图选，上线 4 周后 Pilot 会拿数据对比。\nsource 的含义：data＝数据里看到的问题，gap＝数据里有需求但没有页面，topic＝选题清单，positioning＝根据站点定位推导，health＝体检发现的问题。",
         name = site.name,
         domain = site.domain,
-        guard_brief = crate::page_guard::plan_brief(&crate::page_guard::guards(&search, &q, &page_rules, now()), &search, &q, &page_rules),
+        guard_brief = format!("{}【标题里的年份】{}\n\n", crate::page_guard::plan_brief(&crate::page_guard::guards(&search, &q, &page_rules, now()), &search, &q, &page_rules), site_ops::title_year_rule(chrono::Local::now().date_naive())),
         brief = data_brief(&site_dir),
         hist = if history.is_empty() { "（暂无）".to_string() } else { format!("{}{}", history.join("\n"), if queued.is_empty() { String::new() } else { format!("\n\n已经排队、还没做的（不要再安排同样的事）：\n{}", queued.join("\n")) }) },
         kinds = kinds.join("|"),
@@ -5715,6 +5747,24 @@ async fn watch(ctx: &Ctx, site: &Site, job: &Job) -> Result<String, String> {
             let r = on_verify_failed(ctx, site, job, &i.id, &format!("{}{when}复查：{failure}", crate::site_verify::HARD_PREFIX)).await;
             out.push(format!("{} {}", i.opp.title, if r.is_ok() { "复查失败，已回滚并让 AI 重做" } else { "复查失败，已回滚" }));
             continue;
+        }
+        // 上线前后线上页面的标题、描述、H1 对一遍：代码差异里看不出来的（自动转换的繁体页、模板拼的标题）在这里补记
+        // 这次没读到的留到 24 小时后那次再读
+        if !i.core_live.is_empty() {
+            let pages: Vec<String> = i.core_live.keys().cloned().collect();
+            let after = crate::page_guard::live_heads(&site.domain, &pages).await;
+            let changed = crate::page_guard::heads_changed(&i.core_live, &after);
+            site_ops::update_item(&site_dir, &i.id, now(), |x| {
+                for (p, was) in &changed {
+                    if !x.core_pages.contains(p) {
+                        x.core_pages.push(p.clone());
+                    }
+                    if !was.is_empty() {
+                        x.core_was.entry(p.clone()).or_insert_with(|| was.clone());
+                    }
+                }
+                x.core_live.retain(|p, _| stage == 0 && !after.contains_key(p));
+            })?;
         }
         let attention = rep.soft.join("；");
         let next_stage = stage + 1;

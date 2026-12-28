@@ -644,4 +644,13 @@ mod tests {
         assert!(l.starts_with("# 示例站\n\n> 站点简介\n\n## Pages\n"));
         assert!(l.contains("- [指南 1](https://www.ex.com/guide/)"));
     }
+
+    /// 换个产物目录看看体检结果（只读）：OUT=…/dist/client DOMAIN=x.com cargo test --lib page_audit::tests::live_audit -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_audit() {
+        let r = audit(std::path::Path::new(&std::env::var("OUT").unwrap()), &std::env::var("DOMAIN").unwrap());
+        println!("AUDIT 页面 {} 图片 {} 缺图 {} 太大 {} 没说明 {} 缺结构化数据 {}", r.pages, r.images, r.broken.len(), r.large.len(), r.no_alt.len(), r.schema.len());
+        r.broken.iter().take(8).for_each(|b| println!("AUDIT {} {}", b.page, b.src));
+    }
 }
