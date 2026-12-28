@@ -262,7 +262,7 @@ async fn base_pages_in(site: &Site, site_dir: &Path, job: &Job, main: &Path, bas
     crate::site_git::remove_worktree(main, &dir).await;
     crate::site_git::worktree_at(main, &dir, base_sha, None).await.ok()?;
     crate::site_git::share_node_modules(main, &dir);
-    job.line("Pilot 上次上线之后，站点在别处更新过：把改动前的最新代码构建一份，拿来和这次的改动对比");
+    job.line("手里没有改动前这份代码的构建（站点在别处更新过，或上次是在站点文件夹里构建上线的）：先构建一份，拿来和这次的改动对比");
     // 只要网页，不跑检查；步骤条上的「构建 / 检查」说的是这次改动，跑完放回去
     let mut plain = site.clone();
     plain.build.checks.clear();
@@ -281,6 +281,8 @@ async fn base_pages_in(site: &Site, site_dir: &Path, job: &Job, main: &Path, bas
             std::fs::create_dir_all(&cache).ok().and_then(|_| std::fs::rename(&b.out, &kept).ok()).map(|_| kept)
         }
         Ok(_) => None,
+        // 你点了取消，不是代码构建不出来
+        Err(_) if job.canceled() => None,
         Err(e) => {
             job.line(&format!("改动前的代码没构建出来（{}），改用线上页面和源码对比", e.lines().next().unwrap_or("")));
             None
