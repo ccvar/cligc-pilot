@@ -321,6 +321,9 @@ pub async fn clean_ignored(worktree: &Path) -> Vec<String> {
             gone.push(rel.to_string());
         }
     }
+    if deps_linked(worktree) && std::fs::read_link(worktree.join("node_modules")).is_err() {
+        drop_content_caches(&worktree.join("node_modules"));
+    }
     gone
 }
 
@@ -414,23 +417,36 @@ pub async fn commit_leftovers(dir: &Path, since: &str, msg: &str) -> Result<Vec<
     Ok(left)
 }
 
-/// 主检出里 node_modules 已装好时，给工作树挂一个软链接，省掉每次运营任务都重新 `npm ci`。
+const LOCKS: [&str; 4] = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"];
+
+fn same_files(a: &Path, b: &Path, names: &[&str]) -> bool {
+    names.iter().all(|f| std::fs::read(a.join(f)).ok() == std::fs::read(b.join(f)).ok())
+}
+
+/// 主检出里 node_modules 已装好时，工作树直接用那份依赖，省掉每次运营任务都重新 `npm ci`。
 /// 锁文件不一致就不挂（依赖可能不同），交给安装步骤处理。
+/// 工作树里的 node_modules 是自己的文件夹，里面的包一个个链过去，缓存（.astro、.vite 这些）自己留一份：
+/// 整个文件夹链过去的话，Astro 读好的文章存在 node_modules/.astro/data-store.json，同一个站同时有两处在构建
+/// （Pilot 在工作树里，你或别的 AI 在站点文件夹里）就会互相覆盖，把另一版的内容构建出来（dzsor 实测 59 个文件串了）。
+/// 每次用之前都调：已经挂好的跟着主检出补上新装的包、去掉没了的。
 pub fn share_node_modules(main: &Path, worktree: &Path) {
     let src = main.join("node_modules");
     let dst = worktree.join("node_modules");
     let next = uses_next(worktree);
-    // 早先挂的软链接（Turbopack 不认）：拆掉，下面换成克隆
-    if next && std::fs::read_link(&dst).is_ok() {
-        let _ = std::fs::remove_file(&dst);
+    let from = shared_from(&dst);
+    if from.as_ref() == Some(&src) || (next && std::fs::read_link(&dst).is_ok()) {
+        let linked = dst.join(LINKED_MARK).is_file();
+        // 早先整个文件夹链过来的、主检出的依赖没了或换了版本的：拆掉重来
+        let stale = std::fs::read_link(&dst).is_ok() || linked == next || !src.is_dir() || !same_files(main, worktree, &LOCKS) || !same_files(&src, &dst, &[".package-lock.json"]);
+        if !stale {
+            if linked && !link_packages(&src, &dst) {
+                drop_deps(&dst);
+            }
+            return;
+        }
+        drop_deps(&dst);
     }
-    if !src.is_dir() || dst.exists() {
-        return;
-    }
-    let same_lock = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"]
-        .iter()
-        .all(|f| std::fs::read(main.join(f)).ok() == std::fs::read(worktree.join(f)).ok());
-    if !same_lock {
+    if !src.is_dir() || dst.exists() || !same_files(main, worktree, &LOCKS) {
         return;
     }
     // Next.js 的 Turbopack 不认指到项目外面的软链接（「Symlink node_modules is invalid」，构建直接失败）：
@@ -440,6 +456,7 @@ pub fn share_node_modules(main: &Path, worktree: &Path) {
         {
             let ok = std::process::Command::new("cp").arg("-cR").arg(&src).arg(&dst).status().is_ok_and(|s| s.success());
             if ok {
+                let _ = std::fs::remove_file(dst.join(LINKED_MARK));
                 let _ = std::fs::write(dst.join(SHARED_MARK), src.to_string_lossy().as_bytes());
             } else {
                 let _ = std::fs::remove_dir_all(&dst);
@@ -447,14 +464,90 @@ pub fn share_node_modules(main: &Path, worktree: &Path) {
         }
         return;
     }
-    #[cfg(unix)]
-    let _ = std::os::unix::fs::symlink(&src, &dst);
-    #[cfg(windows)]
-    let _ = std::os::windows::fs::symlink_dir(&src, &dst);
+    let ok = std::fs::create_dir(&dst).is_ok() && std::fs::write(dst.join(LINKED_MARK), src.to_string_lossy().as_bytes()).is_ok() && link_packages(&src, &dst);
+    if !ok {
+        drop_deps(&dst);
+    }
 }
 
-/// 克隆来的 node_modules 里记着来源主检出的位置（软链接靠 read_link 就知道）。
+/// 缓存里记着「上次读到的内容」的：不从主检出带，检查前也清掉
+const CONTENT_CACHES: [&str; 5] = [".astro/data-store.json", ".astro/vite-sync", ".vite", ".vite-temp", ".cache/wrangler"];
+
+/// 把 `src` 里的包一个个链进 `dst`：补上没有的，去掉指向已经不在的。缓存文件夹（点开头的）第一次克隆一份，之后各用各的
+/// （下载好的字体、处理过的图片带上，不用每次重来）；带 @ 的那层是文件夹套文件夹，往里再链一层，免得装包写进主检出。
+fn link_packages(src: &Path, dst: &Path) -> bool {
+    for e in std::fs::read_dir(dst).into_iter().flatten().flatten() {
+        let p = e.path();
+        if std::fs::read_link(&p).is_ok_and(|t| t.starts_with(src)) && !p.exists() {
+            let _ = remove_link(&p);
+        }
+    }
+    let Ok(rd) = std::fs::read_dir(src) else { return false };
+    for e in rd.flatten() {
+        let (from, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+        let to = dst.join(&name);
+        if [SHARED_MARK, LINKED_MARK].contains(&name.as_str()) {
+            continue;
+        }
+        if name.starts_with('@') && from.is_dir() {
+            if std::fs::create_dir_all(&to).is_err() || !link_packages(&from, &to) {
+                return false;
+            }
+            continue;
+        }
+        if std::fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        if name.starts_with('.') && !matches!(name.as_str(), ".bin" | ".pnpm") {
+            // 缓存带不过来不要紧，构建会重新生成
+            if clone_path(&from, &to) {
+                drop_content_caches(dst);
+            }
+        } else if make_link(&from, &to).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn drop_content_caches(node_modules: &Path) {
+    for c in CONTENT_CACHES {
+        let p = node_modules.join(c);
+        let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+    }
+}
+
+fn make_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(from, to);
+    #[cfg(windows)]
+    return if from.is_dir() { std::os::windows::fs::symlink_dir(from, to) } else { std::os::windows::fs::symlink_file(from, to) };
+}
+
+fn remove_link(p: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p))
+}
+
+/// 拆掉工作树里挂着的依赖；只拆链接和自己的缓存，不顺着链接动主检出
+fn drop_deps(dst: &Path) -> bool {
+    if std::fs::read_link(dst).is_ok() { remove_link(dst).is_ok() } else { std::fs::remove_dir_all(dst).is_ok() }
+}
+
+/// 挂着的依赖来自哪个 node_modules；自己装的返回 None
+fn shared_from(dst: &Path) -> Option<PathBuf> {
+    std::fs::read_link(dst).ok().or_else(|| [LINKED_MARK, SHARED_MARK].iter().find_map(|m| std::fs::read_to_string(dst.join(m)).ok()).map(PathBuf::from))
+}
+
+/// 这里的包是链到主检出的：不能在这装依赖
+pub fn deps_linked(dir: &Path) -> bool {
+    let nm = dir.join("node_modules");
+    std::fs::read_link(&nm).is_ok() || nm.join(LINKED_MARK).is_file()
+}
+
+/// 克隆来的 node_modules 里记着来源的位置
 const SHARED_MARK: &str = ".pilot-shared-from";
+/// 包一个个链过来的 node_modules 里记着来源的位置
+const LINKED_MARK: &str = ".pilot-linked-from";
 
 fn uses_next(dir: &Path) -> bool {
     let Ok(t) = std::fs::read_to_string(dir.join("package.json")) else { return false };
@@ -462,28 +555,16 @@ fn uses_next(dir: &Path) -> bool {
     ["dependencies", "devDependencies"].iter().any(|k| v.get(k).and_then(|d| d.get("next")).is_some())
 }
 
-/// AI 在工作树里动了锁文件（装了包、升了版本）：拆掉共享的 node_modules 软链，让构建按这份锁文件在工作树里重装，
+/// AI 在工作树里动了锁文件（装了包、升了版本）：拆掉共享的 node_modules，让构建按这份锁文件在工作树里重装，
 /// 不然检查用的还是主检出的旧依赖，结果不可信。返回拆没拆。
 pub fn unshare_node_modules_if_changed(worktree: &Path) -> bool {
     let dst = worktree.join("node_modules");
-    let link = std::fs::read_link(&dst).ok();
-    let cloned = link.is_none();
-    let Some(src) = link.or_else(|| std::fs::read_to_string(dst.join(SHARED_MARK)).ok().map(PathBuf::from)) else { return false };
+    let Some(src) = shared_from(&dst) else { return false };
     let Some(main) = src.parent() else { return false };
-    let same_lock = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "package.json"]
-        .iter()
-        .all(|f| std::fs::read(main.join(f)).ok() == std::fs::read(worktree.join(f)).ok());
-    if same_lock {
+    if same_files(main, worktree, &LOCKS) && same_files(main, worktree, &["package.json"]) {
         return false;
     }
-    if cloned {
-        return std::fs::remove_dir_all(&dst).is_ok();
-    }
-    #[cfg(unix)]
-    let r = std::fs::remove_file(&dst);
-    #[cfg(windows)]
-    let r = std::fs::remove_dir(&dst);
-    r.is_ok()
+    drop_deps(&dst)
 }
 
 /// `base..head` 之间的统一差异（零上下文，供改动分类用）。
@@ -755,6 +836,82 @@ mod tests {
     }
 
     use super::*;
+
+    /// 拿真实站点试：SHARE_DEPS=站点文件夹:工作树
+    #[test]
+    #[ignore = "links a real site's dependencies into a scratch checkout"]
+    fn live_share_deps() {
+        let v = std::env::var("SHARE_DEPS").unwrap();
+        let (main, wt) = v.split_once(':').unwrap();
+        let t = std::time::Instant::now();
+        share_node_modules(Path::new(main), Path::new(wt));
+        println!("SHARED {} {:?}", deps_linked(Path::new(wt)), t.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktrees_share_packages_but_not_caches() {
+        let t = tempfile::tempdir().unwrap();
+        let (main, wt) = (t.path().join("main"), t.path().join("wt"));
+        let put = |f: PathBuf, body: &str| { std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, body).unwrap(); };
+        let nm = main.join("node_modules");
+        for d in [&main, &wt] {
+            put(d.join("package-lock.json"), "1");
+            put(d.join("package.json"), "{}");
+        }
+        put(nm.join("astro/index.js"), "astro");
+        put(nm.join("@astrojs/rss/index.js"), "rss");
+        put(nm.join(".bin/astro"), "bin");
+        put(nm.join(".package-lock.json"), "1");
+        put(nm.join(".astro/data-store.json"), "主文件夹的文章");
+        put(nm.join(".astro/assets/a.webp"), "img");
+        put(nm.join(".cache/fonts/a.ttf"), "font");
+        let w = wt.join("node_modules");
+        let read = |p: PathBuf| std::fs::read_to_string(p).ok();
+        // 老版本整个文件夹链过来的，换成新的挂法
+        std::os::unix::fs::symlink(&nm, &w).unwrap();
+        share_node_modules(&main, &wt);
+        assert!(std::fs::read_link(&w).is_err() && deps_linked(&wt));
+        assert_eq!(read(w.join("astro/index.js")).as_deref(), Some("astro"));
+        assert_eq!(read(w.join("@astrojs/rss/index.js")).as_deref(), Some("rss"));
+        assert_eq!(read(w.join(".bin/astro")).as_deref(), Some("bin"));
+        // 图片、字体缓存带上，读好的文章不带
+        assert!(w.join(".astro/assets/a.webp").is_file() && w.join(".cache/fonts/a.ttf").is_file());
+        assert!(!w.join(".astro/data-store.json").exists());
+        // 各写各的缓存；在工作树里加包也写不进主文件夹
+        put(w.join(".astro/data-store.json"), "工作树的文章");
+        put(w.join("@astrojs/new/index.js"), "x");
+        put(w.join("newpkg/index.js"), "x");
+        assert_eq!(read(nm.join(".astro/data-store.json")).as_deref(), Some("主文件夹的文章"));
+        assert!(!nm.join("@astrojs/new").exists() && !nm.join("newpkg").exists());
+        // 再挂一次：补上新装的，去掉没了的，自己的缓存留着
+        put(nm.join("added/index.js"), "added");
+        std::fs::remove_dir_all(nm.join("@astrojs/rss")).unwrap();
+        share_node_modules(&main, &wt);
+        assert!(w.join("added/index.js").is_file() && std::fs::symlink_metadata(w.join("@astrojs/rss")).is_err());
+        assert_eq!(read(w.join(".astro/data-store.json")).as_deref(), Some("工作树的文章"));
+        // 别处的依赖不会盖掉已经挂好的
+        share_node_modules(&t.path().join("deploy"), &wt);
+        assert!(w.join("astro/index.js").is_file());
+        assert!(!unshare_node_modules_if_changed(&wt));
+        // 主文件夹装了新版本（锁文件两边都跟着变）：重新挂
+        for d in [&main, &wt] {
+            put(d.join("package-lock.json"), "2");
+        }
+        put(nm.join(".package-lock.json"), "2");
+        share_node_modules(&main, &wt);
+        assert!(deps_linked(&wt) && !w.join("newpkg").exists());
+        // 工作树的锁文件变了：拆掉，主文件夹的依赖一个不少
+        put(wt.join("package-lock.json"), "3");
+        assert!(unshare_node_modules_if_changed(&wt) && !w.exists());
+        assert!(nm.join("astro/index.js").is_file() && nm.join("@astrojs").is_dir());
+        // 主文件夹的依赖被删了：不留一堆断掉的链接
+        put(wt.join("package-lock.json"), "2");
+        share_node_modules(&main, &wt);
+        std::fs::remove_dir_all(&nm).unwrap();
+        share_node_modules(&main, &wt);
+        assert!(!w.exists());
+    }
 
     #[tokio::test]
     async fn reattach_moves_the_old_worktree_with_spaces() {

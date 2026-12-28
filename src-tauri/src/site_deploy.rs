@@ -215,8 +215,8 @@ fn needs_install(dir: &Path, stamp: Option<&Path>) -> bool {
     if !dir.join("node_modules").exists() {
         return true;
     }
-    // 软链到站点文件夹的依赖：锁文件一样才会链过来（变了会先拆掉），不能在这装——npm ci 会顺着链接把站点文件夹里的依赖删了重装
-    if std::fs::read_link(dir.join("node_modules")).is_ok() {
+    // 链到站点文件夹的依赖：锁文件一样才会链过来（变了会先拆掉），不能在这装——npm ci 会动到站点文件夹里的依赖
+    if crate::site_git::deps_linked(dir) {
         return false;
     }
     let Some(stamp) = stamp else { return false };
