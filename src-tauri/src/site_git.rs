@@ -177,6 +177,13 @@ pub async fn is_clean(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// `branch` 里已经有 `commit` 了（commit 是它的祖先）。读不出来当作有，不去动分支。
+pub async fn contains(dir: &Path, commit: &str, branch: &str) -> bool {
+    let Ok(base) = git_ok(dir, &["merge-base", commit, branch], "").await else { return true };
+    let Ok(tip) = git_ok(dir, &["rev-parse", &format!("{commit}^{{commit}}")], "").await else { return true };
+    base.trim() == tip.trim()
+}
+
 /// 文件在 `ts`（秒）或之后改过。删掉的文件没有修改时间，看所在目录（删文件会更新目录的修改时间）；读不到时间也算改过。
 pub fn changed_since(dir: &Path, file: &str, ts: u64) -> bool {
     let p = dir.join(file);
@@ -822,5 +829,24 @@ mod tests {
         assert!(!is_clean(&br).await);
         remove_worktree(&repo, &br).await;
         assert!(!br.exists());
+    }
+
+    #[tokio::test]
+    async fn contains_tells_whether_a_branch_has_the_latest_main() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        git_ok(d, &["init", "-q", "-b", "main"], "").await.unwrap();
+        let commit = |n: &'static str| async move {
+            std::fs::write(d.join(n), n).unwrap();
+            git_ok(d, &["add", "-A"], "").await.unwrap();
+            git_commit_ok(d, &["commit", "-qm", n]).await.unwrap();
+        };
+        commit("a").await;
+        git_ok(d, &["branch", "pilot/x"], "").await.unwrap();
+        assert!(contains(d, "main", "pilot/x").await);
+        commit("fix").await;
+        assert!(!contains(d, "main", "pilot/x").await);
+        git_ok(d, &["branch", "-f", "pilot/x", "main"], "").await.unwrap();
+        assert!(contains(d, "main", "pilot/x").await && contains(d, "main", "nope").await);
     }
 }

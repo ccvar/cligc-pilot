@@ -210,7 +210,12 @@
   {/if}
 
   {#if envItems.length && filter === 'todo'}
-    <div class="qnote warn"><Icon name="info" size={13} /><span>站点自己的构建没通过（{envItems[0].note.slice(ENV_BLOCKED.length)}）：改动前的代码在同样环境里也过不了，不是 AI 改坏的。{envItems.length} 条改好的改动留在分支上等着；在站点设置里修好构建或检查命令后，Pilot 会自动接着检查上线，托管在这之前也不派新任务。</span><button class="link-btn" onclick={() => (sites.tab = 'settings')}>去站点设置</button></div>
+    {@const why = envItems[0].note.slice(ENV_BLOCKED.length)}
+    {#if why.startsWith('站点文件夹里有')}
+    <div class="qnote warn"><Icon name="info" size={13} /><span>{why}。{envItems.length} 条改好的改动留在分支上等着，托管在这之前也不派新任务。</span></div>
+    {:else}
+    <div class="qnote warn"><Icon name="info" size={13} /><span>站点自己的构建没通过（{why}）：改动前的代码在同样环境里也过不了，不是 AI 改坏的。{envItems.length} 条改好的改动留在分支上等着；在站点设置里修好构建或检查命令后，Pilot 会自动接着检查上线，托管在这之前也不派新任务。</span><button class="link-btn" onclick={() => (sites.tab = 'settings')}>去站点设置</button></div>
+    {/if}
   {/if}
 
   <!-- 站点正在跑别的作业时下面的按钮都是灰的：说一声为什么、什么时候能点（只说一次，不每条重复） -->

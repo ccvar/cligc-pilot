@@ -218,8 +218,23 @@ async fn base_failure(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, ba
     crate::site_git::share_node_modules(&cb.main, &dir);
     job.line("构建或检查没过：先用改动前的代码在同样的环境里再跑一遍，看是这次改动的问题还是站点本身的问题");
     let r = crate::site_deploy::build_and_check(site, &dir, None, job).await;
+    let mut why = r.err().map(|e| e.lines().next().unwrap_or("").to_string());
+    // 站点文件夹里有新建了没提交的文件：补上再跑一遍，能过就是差它们，直接说清楚差哪几个
+    if why.is_some() && site.source == "local" && !job.canceled() {
+        let fresh = crate::new_files::new_files(site, &cb.main).await.site;
+        if !fresh.is_empty() && crate::new_files::copy_into(&cb.main, &fresh, &dir).is_ok() {
+            job.line(&format!("站点文件夹里有 {} 个新文件没提交（{}）：补上它们再跑一遍，看是不是就差这些", fresh.len(), crate::new_files::names(&fresh)));
+            if crate::site_deploy::build_and_check(site, &dir, None, job).await.is_ok() {
+                why = Some(missing_files_note(&fresh));
+            }
+        }
+    }
     crate::site_git::remove_worktree(&cb.main, &dir).await;
-    r.err().map(|e| e.lines().next().unwrap_or("").to_string())
+    why
+}
+
+fn missing_files_note(files: &[String]) -> String {
+    format!("站点文件夹里有 {} 个新文件没提交进代码（{}），补上就能过。提交它们之后点「重新检查」", files.len(), crate::new_files::names(files))
 }
 
 /// 合并前空跑发布脚本（见 site_deploy::deploy_preflight）。没过时再拿改动前的代码空跑一次：
@@ -1513,6 +1528,17 @@ async fn recheck(ctx: &Ctx, site: &Site, job: &Job, item_id: &str) -> Result<Str
         }
         crate::site_git::reattach_worktree(&cb.main, &wt, &item.branch).await?;
         job.line("工作目录挪到了新的构建目录，接着用分支上的改动");
+    }
+    // 因为站点自己的问题卡住的：修复提交在主分支上，这条分支还是修之前的样子，不接过去再查多少遍都不过
+    let mut item = item;
+    if site_ops::env_blocked(&item) && item.pr_number == 0 && !crate::site_git::contains(&cb.main, &cb.base_ref, &item.branch).await {
+        match rebase_item(ctx, site, job, &item).await {
+            Ok(()) => {
+                job.line("主分支有新提交：先把这条改动接到最新代码上，再检查");
+                item = site_ops::load_queue(&site_dir).into_iter().find(|i| i.id == item_id).ok_or("这条机会不存在")?;
+            }
+            Err(e) => job.line(&format!("主分支有新提交，但这条改动接不上去（{e}），先按原来的分支检查")),
+        }
     }
     crate::site_git::share_node_modules(&cb.main, &wt);
     site_ops::update_item(&site_dir, &item.id, now(), |i| {
@@ -3745,7 +3771,7 @@ pub async fn commit_and_publish(app: tauri::AppHandle, site: Site, job: Job) {
 
 async fn commit_and_ship(ctx: &Ctx, site: &Site, job: &Job) -> Result<(), String> {
     job.step("prepare", "running", "");
-    let mut head = commit_folder(site).await.inspect_err(|_| job.step("prepare", "failed", ""))?;
+    let mut head = commit_folder(site, job).await.inspect_err(|_| job.step("prepare", "failed", ""))?;
     // 改动已经提交了，再把别的电脑推上去的合进来，不然推不上去
     if let Ok(main) = crate::site_git::code_dir(site, None) {
         pull_latest(site, &main, job, Pull::Manual).await.inspect_err(|_| job.step("prepare", "failed", ""))?;
@@ -3756,17 +3782,23 @@ async fn commit_and_ship(ctx: &Ctx, site: &Site, job: &Job) -> Result<(), String
     ship(ctx, site, job, spec, &head, "manual").await.map(|_| ())
 }
 
-/// 提交文件夹里已跟踪文件的改动（构建脚本写的数据文件不算），返回最新提交。不在主分支不动。
-async fn commit_folder(site: &Site) -> Result<String, String> {
+/// 提交文件夹里的改动和新建的站点文件（构建脚本写的数据文件不算），返回最新提交。不在主分支不动。
+async fn commit_folder(site: &Site, job: &Job) -> Result<String, String> {
     let dir = crate::site_git::code_dir(site, None)?;
     let cur = crate::site_git::current_branch(&dir).await;
     if cur != site.default_branch {
         return Err(format!("当前在 {} 上，不在 {} 分支。切回去再上线", if cur.is_empty() { "分离 HEAD".to_string() } else { format!("{cur} 分支") }, site.default_branch));
     }
     let (dirty, _) = dirty_files(site, &dir).await.ok_or("读不到 git 状态")?;
-    let files = crate::site_deploy::shipped_files(&dir, dirty, &crate::managed::build_outputs(&site.app_dir(&dir)), now() + 1);
+    let mut files = crate::site_deploy::shipped_files(&dir, dirty, &crate::managed::build_outputs(&site.app_dir(&dir)), now() + 1);
+    // 新建的页面、文章、字体也要提交，不然推上去的代码缺文件
+    let fresh = crate::new_files::new_files(site, &dir).await;
+    files.extend(fresh.site.iter().cloned());
+    if !fresh.other.is_empty() {
+        job.line(&format!("文件夹里这些新文件没有提交（看着不像站点内容）：{}。是站点要用的，请手动提交", crate::new_files::names(&fresh.other)));
+    }
     if !files.is_empty() {
-        crate::site_deploy::commit_only(&dir, &files, &format!("提交站点改动：{}", crate::site_deploy::file_names(&files))).await?;
+        crate::site_deploy::commit_only(&dir, &files, &fresh.site, &format!("提交站点改动：{}", crate::site_deploy::file_names(&files))).await?;
     }
     Ok(crate::site_git::head_sha(&dir).await)
 }

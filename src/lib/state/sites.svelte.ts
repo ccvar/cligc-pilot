@@ -182,18 +182,25 @@ export async function deploySite(id: string, background = false) {
   // 会换掉正式线上版本的（不是改版中的预览部署）：不管从哪里点，都先说清楚要上到哪儿、确认一次，防误点；
   // 有未提交的改动一并提醒。改版中的站点只部署到预览地址，正式域名还没指过来，只在有未提交改动时提醒
   const live = !!s && s.origin !== 'migrating';
-  if (!background && (live || st?.dirty)) {
+  // 新建了没提交的文件：上线会带上，托管上线（用仓库里的提交）却不会，要列出来
+  const none = { site: [] as string[], other: [] as string[] };
+  const fresh = background || s?.source !== 'local' ? none : await invoke<typeof none>('site_new_files', { id }).catch(() => none);
+  const changed = !!st?.dirty || fresh.site.length > 0;
+  if (!background && (live || changed)) {
     const where = !s ? '' : s.deploy.mode === 'vps' ? '你的服务器' : s.deploy.mode === 'workers' ? `Cloudflare Workers「${s.deploy.project}」` : `Cloudflare Pages「${s.deploy.project}」`;
     const target = s?.domain ? `${s.domain}（${where}）` : where || '线上';
     // 上线成功后 Pilot 会把带上的改动提交并推送（site_deploy::commit_shipped），只在默认分支上、不是迁移中的站点
     const commits = live && s?.source === 'local' && st?.branch === s.default_branch;
-    const dirty = st?.dirty ? `${live ? '\n\n注意：' : ''}站点文件夹里有未提交的改动，上线的将是文件夹当前的样子（包括这些改动）。${commits ? '上线成功后，Pilot 会把这些改动提交进代码，配了 GitHub 的还会推送上去，和线上保持一致。' : ''}` : '';
+    const dirty = changed ? `${live ? '\n\n注意：' : ''}站点文件夹里有未提交的改动，上线的将是文件夹当前的样子（包括这些改动）。${commits ? '上线成功后，Pilot 会把这些改动提交进代码，配了 GitHub 的还会推送上去，和线上保持一致。' : ''}` : '';
+    const names = (l: string[]) => l.slice(0, 5).join('、') + (l.length > 5 ? ` 等 ${l.length} 个` : '');
+    const added = fresh.site.length ? `\n\n其中新建的文件：${names(fresh.site)}` : '';
+    const loose = fresh.other.length ? `\n\n这些新文件不像站点内容，Pilot 不会提交：${names(fresh.other)}` : '';
     // Pages 绑定 GitHub 的本地站点：Pilot 不构建也不上传，提交并推送后 Cloudflare 构建上线
     const gitPush = s?.deploy.mode === 'pages_git' && s.source !== 'github';
     const msg = gitPush
-      ? `把「${s?.name ?? id}」${st?.dirty ? '文件夹里未提交的改动提交，并' : ''}推送到 GitHub？Cloudflare 构建完成后，${s?.domain || '线上'}马上换成新版本。`
-      : live ? `构建「${s?.name ?? id}」并上线到 ${target}？检查都通过后，线上马上换成新版本。${dirty}` : `${dirty}继续？`;
-    const ok = await confirmDialog(msg, { title: gitPush ? '提交并上线' : '构建并上线', kind: st?.dirty && !gitPush ? 'warning' : 'info', confirmText: gitPush || live ? '上线' : '继续上线' });
+      ? `把「${s?.name ?? id}」${changed ? '文件夹里未提交的改动提交，并' : ''}推送到 GitHub？Cloudflare 构建完成后，${s?.domain || '线上'}马上换成新版本。${added}${loose}`
+      : live ? `构建「${s?.name ?? id}」并上线到 ${target}？检查都通过后，线上马上换成新版本。${dirty}${added}${loose}` : `${dirty}${added}${loose}\n\n继续？`;
+    const ok = await confirmDialog(msg, { title: gitPush ? '提交并上线' : '构建并上线', kind: changed && !gitPush ? 'warning' : 'info', confirmText: gitPush || live ? '上线' : '继续上线' });
     if (!ok) return;
   }
   try {

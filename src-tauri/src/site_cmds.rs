@@ -923,6 +923,17 @@ async fn changed_at(dir: &std::path::Path, dirty: bool) -> u64 {
     t
 }
 
+/// 文件夹里新建、还没进 git 的文件（上线确认框里列出来）
+#[tauri::command]
+pub async fn site_new_files(state: tauri::State<'_, AppState>, id: String) -> Result<crate::new_files::NewFiles, String> {
+    let site = state.sites.get(&id)?;
+    let dir = PathBuf::from(&site.local_dir);
+    if site.source != "local" || !dir.join(".git").exists() {
+        return Ok(Default::default());
+    }
+    Ok(crate::new_files::new_files(&site, &dir).await)
+}
+
 #[tauri::command]
 pub async fn site_status(state: tauri::State<'_, AppState>, id: String) -> Result<SiteStatus, String> {
     let site = state.sites.get(&id)?;
@@ -1021,7 +1032,8 @@ pub async fn undeployed_sites(state: tauri::State<'_, AppState>) -> Result<Vec<P
         let (head, subject, head_time) = match site.source.as_str() {
             "local" => {
                 let dir = PathBuf::from(&site.local_dir);
-                if !dir.join(".git").exists() || !crate::site_git::is_clean(&dir).await {
+                // 有新建了没提交的页面也不算干净：上线会带上它们，要单独点上线、在确认框里看过
+                if !dir.join(".git").exists() || !crate::site_git::is_clean(&dir).await || !crate::new_files::new_files(&site, &dir).await.site.is_empty() {
                     continue;
                 }
                 (crate::site_git::head_sha(&dir).await, crate::site_git::head_subject(&dir).await, crate::site_git::head_time(&dir).await)

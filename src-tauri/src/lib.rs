@@ -14,6 +14,7 @@ mod push;
 mod revenue;
 mod speed;
 mod serp;
+mod new_files;
 mod page_audit;
 mod sitemap_fix;
 mod safety;
@@ -5201,6 +5202,7 @@ pub fn run() {
             site_cmds::site_env_keys,
             site_cmds::set_site_env,
             site_cmds::site_status,
+            site_cmds::site_new_files,
             site_cmds::site_icons,
             site_cmds::site_stage_info,
             site_cmds::save_site_positioning,

@@ -646,7 +646,7 @@ pub async fn deploy_with(site: &Site, conns: &ConnStore, site_dir: &Path, job: &
     let confirmed = spec.is_none() && trigger == "manual";
     rec.isolated = site.source == "local" && commit.is_some();
     let result = deploy_inner(site, conns, site_dir, job, &mut rec, spec.unwrap_or_default(), commit).await;
-    if result.is_ok() && rec.dirty && confirmed {
+    if result.is_ok() && confirmed && !rec.isolated {
         commit_shipped(site, &mut rec, job).await;
     }
     rec.duration = now().saturating_sub(started);
@@ -670,13 +670,20 @@ async fn commit_shipped(site: &Site, rec: &mut DeployRecord, job: &Job) {
         return;
     }
     let Some((dirty, _)) = crate::site_runner::dirty_files(site, &dir).await else { return };
-    let files = shipped_files(&dir, dirty, &crate::managed::build_outputs(&site.app_dir(&dir)), rec.ts);
+    let mut files = shipped_files(&dir, dirty, &crate::managed::build_outputs(&site.app_dir(&dir)), rec.ts);
+    // 新建的页面、文章、字体也跟着上线了：一起提交，不然托管下次上线（用仓库里的提交）会把它们从线上去掉
+    let fresh = crate::new_files::new_files(site, &dir).await;
+    let added = shipped_files(&dir, fresh.site, &[], rec.ts);
+    files.extend(added.iter().cloned());
+    if !fresh.other.is_empty() {
+        job.line(&format!("文件夹里这些新文件没有自动提交（看着不像站点内容）：{}。是站点要用的，请手动提交", crate::new_files::names(&fresh.other)));
+    }
     if files.is_empty() {
         return;
     }
     let names = file_names(&files);
     let message = format!("提交已上线的改动：{names}");
-    match commit_only(&dir, &files, &message).await {
+    match commit_only(&dir, &files, &added, &message).await {
         Ok(()) => {
             rec.commit = crate::site_git::head_sha(&dir).await;
             rec.message = message;
@@ -684,7 +691,10 @@ async fn commit_shipped(site: &Site, rec: &mut DeployRecord, job: &Job) {
             job.line(&format!("这次带上的未提交改动已经上线，一并提交进代码：{names}"));
             crate::site_runner::push_after(site, &dir, job).await;
         }
-        Err(e) => job.line(&format!("这次带上的未提交改动已经上线，但没能自动提交，需要你手动提交（{e}）")),
+        Err(e) => {
+            rec.dirty = true;
+            job.line(&format!("这次带上的未提交改动已经上线，但没能自动提交，需要你手动提交：{names}（{e}）"));
+        }
     }
 }
 
@@ -699,11 +709,21 @@ pub(crate) fn shipped_files(dir: &Path, dirty: Vec<String>, outputs: &[String], 
     dirty.into_iter().filter(|f| !outputs.iter().any(|g| f.rsplit('/').next() == Some(g.as_str())) && !crate::site_git::changed_since(dir, f, started)).collect()
 }
 
-/// 只提交这几个文件（已跟踪的改动和删除），暂存区里别的东西不动。
-pub(crate) async fn commit_only(dir: &Path, files: &[String], message: &str) -> Result<(), String> {
-    let mut args = vec!["commit", "-qm", message, "--only", "--"];
+/// 只提交这几个文件（已跟踪的改动和删除，加上 `added` 里新建的），暂存区里别的东西不动。没提交成，新文件恢复成没跟踪的样子。
+pub(crate) async fn commit_only(dir: &Path, files: &[String], added: &[String], message: &str) -> Result<(), String> {
+    let with = |head: &[&'static str]| head.iter().copied().map(str::to_string).chain(added.iter().cloned()).collect::<Vec<String>>();
+    if !added.is_empty() {
+        let args = with(&["--literal-pathspecs", "add", "--"]);
+        crate::site_git::git_ok(dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), "").await?;
+    }
+    let mut args = vec!["--literal-pathspecs", "commit", "-qm", message, "--only", "--"];
     args.extend(files.iter().map(String::as_str));
-    crate::site_git::git_commit_ok(dir, &args).await.map(|_| ())
+    let r = crate::site_git::git_commit_ok(dir, &args).await.map(|_| ());
+    if r.is_err() && !added.is_empty() {
+        let args = with(&["--literal-pathspecs", "reset", "-q", "--"]);
+        let _ = crate::site_git::git(dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), "").await;
+    }
+    r
 }
 
 /// 上次上线的构建产物里的全部页面。
@@ -1478,10 +1498,18 @@ mod tests {
         let files = shipped_files(&dir, dirty, &["fees.json".to_string()], started);
         assert_eq!(files, vec!["src/a.css", "src/gone.css"]);
 
-        commit_only(&dir, &files, "提交已上线的改动").await.unwrap();
+        // 新建的文章一起提交；文件名里的方括号（Astro 的动态路由）按原样认
+        std::fs::write(dir.join("src/[slug].md"), "new page").unwrap();
+        let added = vec!["src/[slug].md".to_string()];
+        let files: Vec<String> = files.into_iter().chain(added.clone()).collect();
+        // 提交不成：新文件恢复成没跟踪的
+        assert!(commit_only(&dir, &["nope.md".to_string()], &added, "x").await.is_err());
+        assert!(crate::site_git::git_ok(&dir, &["ls-files", "--others"], "").await.unwrap().contains("[slug].md"));
+
+        commit_only(&dir, &files, &added, "提交已上线的改动").await.unwrap();
         let o = crate::site_git::git_ok(&dir, &["show", "--name-status", "--format=%s", "HEAD"], "").await.unwrap();
         assert!(o.starts_with("提交已上线的改动"), "{o}");
-        assert!(o.contains("M\tsrc/a.css") && o.contains("D\tsrc/gone.css"), "{o}");
+        assert!(o.contains("A\tsrc/[slug].md") && o.contains("M\tsrc/a.css") && o.contains("D\tsrc/gone.css"), "{o}");
         assert!(!o.contains("later") && !o.contains("fees") && !o.contains("uploads"), "{o}");
         // 没提交的还留在文件夹里，原样不动
         assert_eq!(std::fs::read_to_string(dir.join("src/later.css")).unwrap(), "editing");
