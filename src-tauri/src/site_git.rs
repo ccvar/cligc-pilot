@@ -390,7 +390,7 @@ pub async fn clean_ignored(worktree: &Path) -> Vec<String> {
         }
     }
     for app in std::iter::once(worktree.to_path_buf()).chain(nested_apps(worktree).iter().map(|r| worktree.join(r))) {
-        if deps_linked(&app) && std::fs::read_link(app.join("node_modules")).is_err() {
+        if shared_from(&app.join("node_modules")).is_some() && std::fs::read_link(app.join("node_modules")).is_err() {
             drop_content_caches(&app.join("node_modules"));
         }
     }
@@ -503,10 +503,17 @@ fn same_files(a: &Path, b: &Path, names: &[&str]) -> bool {
 pub fn share_node_modules(main: &Path, worktree: &Path) {
     share_one(main, worktree);
     for rel in nested_apps(main) {
-        if worktree.join(&rel).join("package.json").is_file() {
+        if worktree.join(&rel).join("package.json").is_file() && !would_be_committed(worktree, &rel) {
             share_one(&main.join(&rel), &worktree.join(&rel));
         }
     }
+}
+
+/// 站点没让 git 忽略子文件夹里的依赖：挂了会被当成新文件提交，不挂，交给安装步骤。
+/// 先问里面的文件：`node_modules/` 这种写法只认文件夹，文件夹还没建时直接问它答「不忽略」
+fn would_be_committed(worktree: &Path, rel: &Path) -> bool {
+    let p = rel.join("node_modules").join("x");
+    std::process::Command::new("git").arg("-C").arg(worktree).args(["check-ignore", "-q", "--"]).arg(p).status().is_ok_and(|s| s.code() == Some(1))
 }
 
 /// 子文件夹里自己带锁文件的项目（最多往下两层）。没有自己的锁文件的是工作区里的子包，依赖跟着根目录走
@@ -535,7 +542,7 @@ fn nested_apps(root: &Path) -> Vec<PathBuf> {
 fn share_one(main: &Path, worktree: &Path) {
     let src = main.join("node_modules");
     let dst = worktree.join("node_modules");
-    let next = uses_next(worktree);
+    let next = needs_own_copy(&src, worktree);
     let from = shared_from(&dst);
     if from.as_ref() == Some(&src) || (next && std::fs::read_link(&dst).is_ok()) {
         let linked = dst.join(LINKED_MARK).is_file();
@@ -560,6 +567,7 @@ fn share_one(main: &Path, worktree: &Path) {
             let ok = std::process::Command::new("cp").arg("-cR").arg(&src).arg(&dst).status().is_ok_and(|s| s.success());
             if ok {
                 let _ = std::fs::remove_file(dst.join(LINKED_MARK));
+                drop_content_caches(&dst);
                 let _ = std::fs::write(dst.join(SHARED_MARK), src.to_string_lossy().as_bytes());
             } else {
                 let _ = std::fs::remove_dir_all(&dst);
@@ -656,6 +664,13 @@ pub fn deps_linked(dir: &Path) -> bool {
 const SHARED_MARK: &str = ".pilot-shared-from";
 /// 包一个个链过来的 node_modules 里记着来源的位置
 const LINKED_MARK: &str = ".pilot-linked-from";
+
+/// 不能链、要整份克隆的：Next.js；还有 pnpm 装的——它重装时顺着 .pnpm 里的链接改到来源那份，
+/// 把启动脚本里的路径写成这个工作树的，工作树一删，站点文件夹里的命令就坏了（cexask 实测改了 958 个文件）。
+/// 克隆目前只有 macOS 能做，别的系统上 pnpm 的照旧链
+fn needs_own_copy(src: &Path, worktree: &Path) -> bool {
+    uses_next(worktree) || (cfg!(target_os = "macos") && src.join(".pnpm").is_dir())
+}
 
 fn uses_next(dir: &Path) -> bool {
     let Ok(t) = std::fs::read_to_string(dir.join("package.json")) else { return false };
@@ -1136,12 +1151,46 @@ mod tests {
         }
         put(main.join("site/node_modules/astro/index.js"), "astro");
         put(main.join("packages/ui/node_modules/x/index.js"), "x");
+        // 没忽略的不挂，免得依赖被提交进仓库
+        assert!(std::process::Command::new("git").arg("-C").arg(&wt).args(["init", "-q"]).status().unwrap().success());
+        share_node_modules(&main, &wt);
+        assert!(!wt.join("site/node_modules").exists());
+        put(wt.join(".gitignore"), "node_modules/\n");
         share_node_modules(&main, &wt);
         assert!(deps_linked(&wt.join("site")) && wt.join("site/node_modules/astro/index.js").is_file());
         assert!(!wt.join("node_modules").exists() && !wt.join("packages/ui/node_modules").exists());
         put(wt.join("site/pnpm-lock.yaml"), "2");
         assert!(unshare_node_modules_if_changed(&wt) && !wt.join("site/node_modules").exists());
         assert!(main.join("site/node_modules/astro/index.js").is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pnpm_packages_are_copied_so_a_reinstall_cannot_reach_the_site_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let (main, wt) = (t.path().join("main"), t.path().join("wt"));
+        let put = |f: PathBuf, body: &str| { std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, body).unwrap(); };
+        for d in [&main, &wt] {
+            put(d.join("pnpm-lock.yaml"), "1");
+            put(d.join("package.json"), "{}");
+        }
+        let (nm, w) = (main.join("node_modules"), wt.join("node_modules"));
+        let bin = ".pnpm/astro@1/node_modules/astro/bin.js";
+        put(nm.join(bin), "bin");
+        put(nm.join(".astro/data-store.json"), "主文件夹的文章");
+        std::os::unix::fs::symlink(".pnpm/astro@1/node_modules/astro", nm.join("astro")).unwrap();
+        // 以前链过来的换成克隆
+        std::fs::create_dir_all(&w).unwrap();
+        put(w.join(LINKED_MARK), &nm.to_string_lossy());
+        for _ in 0..2 {
+            share_node_modules(&main, &wt);
+            assert!(!deps_linked(&wt) && w.join("astro/bin.js").is_file());
+            assert!(!w.join(".astro/data-store.json").exists());
+            put(w.join(bin), "改过");
+            assert_eq!(std::fs::read_to_string(nm.join(bin)).unwrap(), "bin");
+        }
+        put(wt.join("pnpm-lock.yaml"), "2");
+        assert!(unshare_node_modules_if_changed(&wt) && !w.exists() && nm.join(bin).is_file());
     }
 
     #[tokio::test]
