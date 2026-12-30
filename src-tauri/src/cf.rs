@@ -37,7 +37,7 @@ pub struct CfVerify {
     pub zones: Vec<CfZone>,
 }
 
-async fn cf_get_query(token: &str, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
+pub(crate) async fn cf_get_query(token: &str, path: &str, query: &[(&str, &str)]) -> Result<Value, String> {
     let mut url = reqwest::Url::parse(&format!("{API}{path}"))
         .map_err(|error| format!("Cloudflare API 地址无效: {error}"))?;
     if !query.is_empty() {
@@ -79,7 +79,7 @@ async fn cf_get_query(token: &str, path: &str, query: &[(&str, &str)]) -> Result
     Ok(body)
 }
 
-async fn cf_get(token: &str, path: &str) -> Result<Value, String> {
+pub(crate) async fn cf_get(token: &str, path: &str) -> Result<Value, String> {
     cf_get_query(token, path, &[]).await
 }
 
@@ -143,7 +143,7 @@ pub async fn verify_token(token: &str) -> Result<CfVerify, String> {
 }
 
 
-async fn cf_send(token: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, String> {
+pub(crate) async fn cf_send(token: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, String> {
     let url = format!("{API}{path}");
     let client = http();
     let mut req = client

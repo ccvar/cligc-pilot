@@ -377,6 +377,9 @@ impl SiteStore {
         fs::create_dir_all(self.root.join(&site.id)).map_err(|e| format!("创建站点数据目录失败: {e}"))?;
         all.push(site.clone());
         self.write(&all)?;
+        if !self.root.parent().unwrap_or(&self.root).join("cf-auto-disabled").exists() {
+            let _ = write_atomic(&self.data_dir(&site.id).join("cf-auto.pending"), b"0");
+        }
         Ok(site)
     }
 

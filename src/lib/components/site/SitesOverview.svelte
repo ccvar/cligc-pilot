@@ -22,6 +22,7 @@
   import SitePicker from './SitePicker.svelte';
   import DeployMark from './DeployMark.svelte';
   import { privacy, setPrivacy } from '$lib/state/privacy.svelte.js';
+  import CfOptimize from './CfOptimize.svelte';
   import FleetSummary from './FleetSummary.svelte';
   import { usd } from '$lib/state/growth.svelte.js';
 
@@ -191,6 +192,7 @@
     <button class:on={fleet.tab === 'history'} onclick={() => (fleet.tab = 'history')} data-tip="交给 AI 处理过的：已上线、已处理、没成功、回滚、你驳回的，按天看，已上线的能看效果"><Icon name="history" size={13} />近期动态</button>
   </div>
   <div class="tab-tools">
+    <CfOptimize sites={rows} />
     <!-- 统计时间段和不常用的批量操作（立即同步数据、重新检查健康）都收在 ⋯ 里 -->
     <span class="pop-wrap">
       <button class="ic-btn ic-more" class:on={moreOpen} class:pv={privacy.on} onclick={() => (moreOpen = !moreOpen)} aria-label="更多操作" aria-haspopup="menu" aria-expanded={moreOpen} data-tip={moreOpen ? null : `统计时间段（现在近 ${D} 天）、脱敏显示${privacy.on ? '（开着）' : ''}、立即同步数据、重新检查健康`}>{#if syncLeft || fleet.sync.health}<span class="spin"></span>{:else}<Icon name="more" size={16} />{/if}</button>

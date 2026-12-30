@@ -36,6 +36,7 @@ mod brains;
 mod conns;
 mod bridge;
 mod cf;
+mod cf_opt;
 mod cf_templates;
 mod convo;
 mod data_cmds;
@@ -4960,6 +4961,7 @@ pub fn run() {
                 sites: sites::SiteStore::new(&data_dir),
                 site_jobs: site_jobs::Jobs::default(),
             });
+            cf_opt::start(app.handle().clone());
             setup_tray(app.handle())?;
             #[cfg(target_os = "macos")]
             setup_app_menu(app.handle())?;
@@ -5056,6 +5058,8 @@ pub fn run() {
             syndicate::syndication_save_settings,
             phone_stay_awake,
             install_claude,
+            cf_opt::cf_auto,
+            cf_opt::cf_optimize,
             verify_cf_token,
             connect_cloudflare,
             update_cloudflare_token,

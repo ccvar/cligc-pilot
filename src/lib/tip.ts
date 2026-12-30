@@ -1,4 +1,4 @@
-// 全局 tooltip 定位器：所有气泡统一挂到 body，按渲染后的真实尺寸避让视口边缘。
+// 全局 tooltip 定位器：气泡挂到当前原生弹窗或 body，按渲染后的真实尺寸避让视口边缘。
 // 这样不会被卡片、侧栏或抽屉的 overflow 裁剪，也不需要每个入口手工判断向左/向右。
 export type TipAlign = 'start' | 'center' | 'end';
 
@@ -106,7 +106,8 @@ function mountTip() {
   tipEl.className = 'ui-tip';
   tipEl.setAttribute('role', 'tooltip');
   tipEl.textContent = activeText;
-  document.body.appendChild(tipEl);
+  // 原生模态框位于顶层，body 上的气泡会被遮住。
+  (activeNode.closest("dialog[open]") ?? document.body).appendChild(tipEl);
   placeTip();
 
   window.addEventListener('scroll', onViewportScroll, true);
