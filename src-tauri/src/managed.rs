@@ -227,7 +227,7 @@ const OPEN_LETS: &[&str] = &["html", "package", "orphan", "jev"];
 pub struct Block {
     pub kind: &'static str,
     pub text: String,
-    /// 只给后台对比的新判定用（见 gate），原来的判定不看
+    /// 轻重，给 gate 用；原来的判定（「稳妥」档）不看，有一条就等人
     pub weight: Weight,
 }
 
@@ -3381,7 +3381,7 @@ pub fn managed_verdict(diff: &str, allow_new_content: bool, min_page: usize, cod
 /// sitemap 条目里的一行：<url> 块里的标签（网址、更新时间、频率、优先级、多语言和图片链接）或空行。
 /// 上线判定 / 验收规则的版本：改了 verdict、classify、线上验收的判断（放宽或收紧）就加 1。
 /// 等你确认的条目记着当时用的版本，旧版本判出来的会被调度按新规则自动重判一次（site_runner 调度里）。
-pub const RULES_V: u32 = 53;
+pub const RULES_V: u32 = 54;
 
 /// 内容技能取进工作区的线上文档（`.pilot/content/*.json`，见 content_skill）
 pub fn content_doc(file: &str) -> bool {
@@ -3666,7 +3666,9 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
     }
     let max = rules.max_changed();
     if changed > max {
-        reasons.push(block("size", format!("改动已有文件 {changed} 行，超过这个方案的单次替换上限（{max} 行，可以在方案的「发布规则」里改）")));
+        // 你自己填了上限的照着等人；没填用默认值的只记一笔（见 gate）
+        let of = if rules.max_lines.is_some() { ask } else { block };
+        reasons.push(of("size", format!("改动已有文件 {changed} 行，超过这个方案的单次替换上限（{max} 行，可以在方案的「发布规则」里改）")));
     }
     if new_lines > MAX_NEW_FILE_LINES && !rules.lets("size") {
         reasons.push(block("size", format!("新增文件共 {new_lines} 行，超过自动上线的上限（{MAX_NEW_FILE_LINES} 行）")));

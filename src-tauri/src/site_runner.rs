@@ -247,13 +247,27 @@ async fn base_pages_in(site: &Site, site_dir: &Path, job: &Job, main: &Path, bas
         return None;
     }
     let root = crate::sites::build_root(site_dir);
-    let cache = root.join("base-pages");
+    let cache = base_cache(site_dir);
     if let Some(prev) = prev.filter(|p| p != out_dir && crate::gate::has_pages(p)) {
         if built_from(&prev, &root, site_dir, base_sha).await {
             let _ = std::fs::remove_dir_all(&cache);
             return Some(prev);
         }
     }
+    if !crate::gate::has_pages(&cache.join(base_sha)) {
+        job.line("手里没有改动前这份代码的构建（站点在别处更新过，或上次是在站点文件夹里构建上线的）：先构建一份，拿来和这次的改动对比");
+    }
+    plain_base(site, site_dir, job, main, base_sha).await
+}
+
+fn base_cache(site_dir: &Path) -> PathBuf {
+    crate::sites::build_root(site_dir).join("base-pages")
+}
+
+/// 在干净的检出里构建改动前的代码（和 AI 的工作目录一样，没有站点文件夹里那些 git 不管的配置），同一份代码只构建一次
+async fn plain_base(site: &Site, site_dir: &Path, job: &Job, main: &Path, base_sha: &str) -> Option<PathBuf> {
+    let root = crate::sites::build_root(site_dir);
+    let cache = base_cache(site_dir);
     let kept = cache.join(base_sha);
     if crate::gate::has_pages(&kept) {
         return Some(kept);
@@ -262,7 +276,6 @@ async fn base_pages_in(site: &Site, site_dir: &Path, job: &Job, main: &Path, bas
     crate::site_git::remove_worktree(main, &dir).await;
     crate::site_git::worktree_at(main, &dir, base_sha, None).await.ok()?;
     crate::site_git::share_node_modules(main, &dir);
-    job.line("手里没有改动前这份代码的构建（站点在别处更新过，或上次是在站点文件夹里构建上线的）：先构建一份，拿来和这次的改动对比");
     // 只要网页，不跑检查；步骤条上的「构建 / 检查」说的是这次改动，跑完放回去
     let mut plain = site.clone();
     plain.build.checks.clear();
@@ -2923,19 +2936,35 @@ fn facts_message(title: &str, claims: &[String], unverified: &str, sources: &str
     msg
 }
 
-/// 新判定跟着跑一遍，把两套结果记下来（见 gate）。只记录，不改判定；出什么错都不影响上线
+/// 用 gate 判一遍：拿改动前后两份网页比。上次上线的构建带着站点文件夹里 git 不管的配置（gatesor 的邀请码写在 .env 里），
+/// 这次给 AI 的工作目录里没有，网页上就会「少」东西：看着有问题时，把改动前的代码也在同样的条件下构建一份再比，以那次为准。
 #[allow(clippy::too_many_arguments)]
-async fn shadow_gate(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, split: crate::gate::Split, old: &str, diff: &str, wt: &Path, base_sha: &str, head_sha: &str, prev: Option<PathBuf>, out: &Path, money_ok: bool) {
-    let started = std::time::Instant::now();
+async fn run_gate(ctx: &Ctx, site: &Site, job: &Job, main: &Path, split: crate::gate::Split, diff: &str, wt: &Path, base_sha: &str, head_sha: &str, prev: Option<PathBuf>, out: &Path, rules: &crate::managed::Rules<'_>) -> crate::gate::Outcome {
     // 产物目录就是源码目录的站（Go）没有静态网页可比
     let is_static = !matches!(site.build.out_dir.trim(), "" | "." | "./");
-    let case = crate::gate::Case { diff, wt, base_sha, head_sha, domain: &site.domain, money_ok, prev: prev.filter(|_| is_static), out: is_static.then(|| out.to_path_buf()) };
-    let (mode, why_source, ask, note) = crate::gate::compare(case, split).await;
-    if (old == "auto") != ask.is_empty() {
-        job.line(&format!("新判定（只在后台对比，不影响这次）：{}", if ask.is_empty() { "会自动上线".to_string() } else { format!("会等你确认：{}", ask.join("；")) }));
+    let site_dir = ctx.site_dir(&site.id);
+    gate_same_conditions(site, &site_dir, job, main, split, prev.filter(|_| is_static), |prev| crate::gate::Case {
+        diff, wt, base_sha, head_sha, domain: &site.domain, money_ok: rules.lets("money"), money_add_ok: rules.tier == "open", prev, out: is_static.then(|| out.to_path_buf()),
+    })
+    .await
+}
+
+async fn gate_same_conditions<'a>(site: &Site, site_dir: &Path, job: &Job, main: &Path, split: crate::gate::Split, prev: Option<PathBuf>, case: impl Fn(Option<PathBuf>) -> crate::gate::Case<'a>) -> crate::gate::Outcome {
+    let first = crate::gate::compare(case(prev.clone()), split.clone()).await;
+    // 手里那份本来就是在同样条件下构建的（见 plain_base）：不用再比
+    if !first.from_pages || job.canceled() || prev.is_none_or(|p| p.starts_with(base_cache(site_dir))) {
+        return first;
     }
-    let rec = crate::gate::Record { ts: now(), item: item.id.clone(), title: item.opp.title.clone(), base: base_sha.into(), head: head_sha.into(), old: old.into(), ask, note, mode, why_source, ms: started.elapsed().as_millis() as u64 };
-    crate::gate::save(&ctx.site_dir(&site.id), &rec);
+    job.line(&format!("和上次上线的网页比，有这些变化：{}。先确认是不是两次构建用的本机配置不一样：把改动前的代码也用这次的条件构建一份再比", first.ask.join("；")));
+    let sha = case(None).base_sha.to_string();
+    match plain_base(site, site_dir, job, main, &sha).await {
+        Some(base) => {
+            let again = crate::gate::compare(case(Some(base)), split).await;
+            job.line(if again.from_pages { "同样条件下比，还是有变化，确实是这次改动引起的" } else { "同样条件下比没有变化：是本机配置的差别，不是这次改动引起的" });
+            again
+        }
+        None => first,
+    }
 }
 
 async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, level: u8, cb: &CodeBase, wt: &Path, base_sha: &str, branch: &str) -> Result<String, String> {
@@ -3187,8 +3216,9 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     if docs_auto {
         blocks.retain(|b| b.kind != "content_api");
     }
-    // 新判定（gate）：只在后台对比，下面 `shadow` 收集的东西不参与这次的判定
+    // 两套判定都算：`reasons` 是原来的（「稳妥」档用），`shadow` 是 gate 的（别的档用），见下面 run_gate
     let mut shadow = crate::gate::Split::of(&blocks);
+    let ask_kinds: Vec<&str> = blocks.iter().filter(|b| b.weight == crate::managed::Weight::Ask).map(|b| b.kind).collect();
     // 能在卡片上点「这类以后不拦」的拦截类型
     let mut kinds: Vec<String> = blocks.iter().filter(|b| !b.kind.is_empty()).map(|b| b.kind.to_string()).collect();
     let mut reasons: Vec<String> = if level >= 5 { blocks.into_iter().map(|b| b.text).collect() } else { cls.reasons.clone() };
@@ -3418,6 +3448,25 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
     if verdict == "auto" && !unsafe_by.is_empty() {
         verdict = format!("站点现在被 {unsafe_by} 标记为危险网站，自动上线先暂停，留给你确认（标记解除后恢复）");
     }
+    // 由 gate 说了算：只有难挽回的等人，别的记一笔；原来那套的结果一起存下来对照
+    let mut record: Option<crate::gate::Record> = None;
+    let decides = level >= 5 && crate::gate::decides(&ctx.state().data_dir, rules.tier);
+    if checks_ok && level >= 5 && !job.canceled() {
+        let started = std::time::Instant::now();
+        let g = run_gate(ctx, site, job, &cb.main, shadow, &money_diff, &wt, &base_sha, &head_sha, base_built.clone(), &out_dir, &rules).await;
+        let old = verdict.clone();
+        if decides {
+            verdict = crate::gate::verdict(&g.ask);
+            kinds.retain(|k| ask_kinds.contains(&k.as_str()));
+            if g.ask.iter().any(|a| a.contains("推荐内容") || a.contains("推荐链接")) {
+                kinds.push("money".into());
+            }
+            if !g.note.is_empty() {
+                job.line(&format!("记一笔，不为它停下来：{}", g.note.join("；")));
+            }
+        }
+        record = Some(crate::gate::Record { ts: now(), item: item.id.clone(), title: item.opp.title.clone(), base: base_sha.clone(), head: head_sha.clone(), old, ask: g.ask, note: g.note, mode: g.mode, why_source: g.why_source, ms: started.elapsed().as_millis() as u64, live: if decides { "new" } else { "old" }.into() });
+    }
     // 判断模型（Jev）内容质检（托管方案里的规则）：规则都过了、马上要自动上线时，再看一眼新页面 / 大改的页面内容本身。
     // 方案没开、没接 TypeSafe 或调用失败都不影响原来的判定（只会加严，不会放宽）。流程上单独一步，跳过也写明为什么。
     // 「执行但不上线」也照常质检，只记分数给你审核时参考，不交回 AI 重写。
@@ -3506,13 +3555,23 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
                             fix.extend(more);
                         }
                         rewrite = Some((why, fix));
-                    } else if rules.lets("jev") {
-                        job.step("quality", "failed", &format!("没过：{why}（方案的拦截等级放行这类，照样上线，分数记在条目上）"));
-                        job.line(&format!("内容质检没过：{why}。方案放行质检没过的改动，照样上线"));
+                    } else if rules.lets("jev") || (decides && managed.jev_rewrite) {
+                        // 质检分数只是参考：AI 按原因重写过一次还没过的，记下分数照常上线。方案选了「直接留给你」的照旧等人
+                        job.step("quality", "failed", &format!("没过：{why}（照样上线，分数记在条目上）"));
+                        job.line(&format!("内容质检没过：{why}。只记一笔，照样上线"));
+                        if let Some(r) = record.as_mut() {
+                            r.note.push(format!("内容质检没过：{why}"));
+                            if r.old == "auto" && !rules.lets("jev") {
+                                r.old = format!("内容质检没过：{why}");
+                            }
+                        }
                     } else {
                         job.step("quality", "failed", &format!("没过：{why}"));
                         verdict = format!("内容质检没过（判断模型 Jev）{}：{why}，留给你确认", if item.jev_rewritten { "，AI 按原因重写过一次还是没过" } else { "" });
-                        shadow.note.push(format!("内容质检没过：{why}"));
+                        if let Some(r) = record.as_mut() {
+                            r.old = verdict.clone();
+                            if decides { &mut r.ask } else { &mut r.note }.push(format!("内容质检没过：{why}"));
+                        }
                         kinds.push("jev".into());
                     }
                 }
@@ -3544,8 +3603,9 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         // 再走一遍：构建、检查、规则、质检（这次 jev_rewritten 已经记上，不会再重写）
         return Box::pin(verify_and_ship(ctx, site, job, item, level, cb, &wt, &base_sha, &branch)).await;
     }
-    if checks_ok && level >= 5 && !job.canceled() {
-        shadow_gate(ctx, site, job, item, shadow, &verdict, &money_diff, &wt, &base_sha, &head_sha, base_built.clone(), &out_dir, rules.lets("money")).await;
+    let gate_notes: Vec<String> = record.as_ref().filter(|_| decides).map(|r| r.note.clone()).unwrap_or_default();
+    if let Some(r) = &record {
+        crate::gate::save(&site_dir, r);
     }
     // 推送 + 开 PR（GitHub）；本地来源留在本地分支。检查没通过的不推送。
     let mut pr = crate::site_github::Pr::default();
@@ -3582,6 +3642,7 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
         i.pr_url = pr.url.clone();
         i.note = if checks_ok { String::new() } else { "构建或检查没通过，改动留在分支上，可以在会话里让 AI 继续修。".into() };
         i.rules_v = crate::managed::RULES_V;
+        i.gate_notes = gate_notes.clone();
     })?;
     ctx.emit_queue(&site.id);
     if !checks_ok {
@@ -7112,6 +7173,44 @@ mod dirty_advice_tests {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn codes_from_local_config_are_not_taken_for_removed() {
+        // gatesor：邀请码写在 .env 里，上次上线的构建有，给 AI 的工作目录没有
+        use crate::site_git as git;
+        let t = tempfile::tempdir().unwrap();
+        let (main, site_dir) = (t.path().join("main"), t.path().join("site"));
+        std::fs::create_dir_all(&main).unwrap();
+        git::git_ok(&main, &["init", "-q", "-b", "main"], "").await.unwrap();
+        std::fs::write(main.join(".gitignore"), "/dist\n.env\n").unwrap();
+        std::fs::write(main.join("page.html"), "<a href=\"https://okx.com/join?ref=OURS\">x</a> CODE").unwrap();
+        git::git_ok(&main, &["add", "-A"], "").await.unwrap();
+        git::git_commit_ok(&main, &["commit", "-qm", "base"]).await.unwrap();
+        let base = git::head_sha(&main).await;
+        let mut site: crate::sites::Site = serde_json::from_value(serde_json::json!({ "id": "s", "name": "s", "source": "local", "created_at": 0, "updated_at": 0 })).unwrap();
+        site.build.build = "mkdir -p dist && c=$(cat .env 2>/dev/null); sed \"s/CODE/$c/\" page.html > dist/index.html".into();
+        site.build.out_dir = "dist".into();
+        let deployed = site_dir.join("deploy-local/dist");
+        std::fs::create_dir_all(&deployed).unwrap();
+        std::fs::write(deployed.join("index.html"), "<a href=\"https://okx.com/join?ref=OURS\">x</a> 邀请码 ABCD12").unwrap();
+        let jobs = crate::site_jobs::Jobs::default();
+        let job = jobs.start(None, "s", "ops:x", "x", &[("build", "构建")]).unwrap();
+        for (body, lost) in [("<a href=\"https://okx.com/join?ref=OURS\">x</a> <p>新的一段</p> CODE", None), ("<p>链接没了</p> CODE", Some("OURS"))] {
+            let wt = t.path().join("wt");
+            let _ = std::fs::remove_dir_all(&wt);
+            std::fs::create_dir_all(wt.join("dist")).unwrap();
+            std::fs::write(wt.join("dist/index.html"), body.replace("CODE", "")).unwrap();
+            let out = wt.join("dist");
+            let case = |prev| crate::gate::Case { diff: "", wt: &wt, base_sha: &base, head_sha: "HEAD", domain: "x.com", money_ok: false, money_add_ok: false, prev, out: Some(out.clone()) };
+            let g = super::gate_same_conditions(&site, &site_dir, &job, &main, Default::default(), Some(deployed.clone()), case).await;
+            assert_eq!(g.mode, "built");
+            assert!(!g.ask.iter().any(|a| a.contains("ABCD12")), "{:?}", g.ask);
+            match lost {
+                None => assert!(g.ask.is_empty(), "{:?}", g.ask),
+                Some(w) => assert!(g.ask.iter().any(|a| a.contains(w)), "真的删掉的照样等人：{:?}", g.ask),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn pages_are_compared_with_the_code_before_this_change() {
         use crate::site_git as git;

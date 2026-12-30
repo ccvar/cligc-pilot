@@ -173,11 +173,11 @@ export function newGroup(sites: string[] = []) {
 }
 /** 拦截等级（全自动时哪些改动留给你确认）。和后端 managed::TIERS 一致 */
 export const TIERS: { key: 'strict' | 'standard' | 'open'; label: string; tip: string }[] = [
-  { key: 'strict', label: '稳妥', tip: '代码改动（模板、组件、样式、站点脚本）都留给你确认；推荐链接、邀请码、返佣相关的行一碰就留给你。' },
-  { key: 'standard', label: '标准', tip: '代码改动检查通过就上线；推荐链接和邀请码真变了才拦（挪位置、改旁边的说法不算）。直接插入 HTML、读环境变量、引入外部包、单次替换已有内容超过上限（默认 400 行）、质检没过、AI 补过链接还是孤立的新页面，留给你确认。' },
-  { key: 'open', label: '放开', tip: '在「标准」基础上再放行：直接插入 HTML、引入外部包、质检没过（分数照记）、AI 补过链接还是孤立的新页面；单次替换上限默认放到 1500 行；推荐内容只拦删掉或换掉的，新加推荐链接不拦。' },
+  { key: 'strict', label: '稳妥', tip: '代码改动（模板、组件、样式、站点脚本）都留给你确认；推荐链接、邀请码、返佣相关的行一碰就留给你；直接插入 HTML、大段替换、正文偏短、质检没过也留给你。' },
+  { key: 'standard', label: '标准', tip: '看网页实际变了什么，难挽回的才留给你：推荐链接或邀请码变了、页面没了或不让收录、多了外部脚本、有没核实的内容、排版坏了、读环境变量。直接插入 HTML、替换行数多、正文偏短、质检没过这些只记一笔，照常上线。' },
+  { key: 'open', label: '放开', tip: '在「标准」基础上再放行：新加推荐链接不拦，只拦删掉或换掉的。' },
 ];
-export const TIER_COMMON = '不管哪一档：依赖、构建 / 部署配置、脚本、Worker / Functions / API 路由、删文件、调外部服务或执行命令、构建没过、站点被标成危险网站，都不会自动上线；上线后验收没过会自动回滚。';
+export const TIER_COMMON = '不管哪一档：依赖、构建 / 部署配置和脚本、Worker / Functions / API 路由、调外部服务或执行命令、构建没过、站点被标成危险网站，都不会自动上线；上线后验收没过会自动回滚。';
 /** 单次替换上限没自己设时用的默认值（和后端 MAX_CHANGED_LINES / MAX_CHANGED_LINES_OPEN 一致） */
 export const defaultMaxLines = (tier: string) => (tier === 'open' ? 1500 : 400);
 /** 方案的拦截等级（老方案按代码改动设置换算，和后端 ManagedGroup::tier 一致） */

@@ -1,5 +1,6 @@
-//! 上线判定的新版本（三层），现在只在后台跟着跑、做对比：结果写进站点目录的 `gate_shadow.jsonl`，
-//! 不改原来的判定，也不影响上线。
+//! 上线判定（三层）。全自动、拦截等级是「标准」「放开」的方案用它；「稳妥」照旧用原来那套（managed::verdict 的全部原因）。
+//! 两套每次都跑，结果写进站点目录的 `gate_shadow.jsonl`，用来查有没有放过不该放的。
+//! 要整个换回原来的：在数据目录放一个空文件 `gate-old`（见 OLD_FLAG），不用发版。
 //!
 //! 原来的判定看源码「像不像」危险写法，像就停下等人，误报补不完（到 RULES_V 50，留着拦截原因的 80 条里 77 条人工照样上线）。
 //! 新的分三层：
@@ -14,6 +15,33 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// 数据目录里有这个文件：上线与否改回原来的判定说了算，这套只记录
+pub const OLD_FLAG: &str = "gate-old";
+
+/// 这次由哪套说了算
+pub fn decides(data_dir: &Path, tier: &str) -> bool {
+    tier != "strict" && !data_dir.join(OLD_FLAG).exists()
+}
+
+/// 要等人的原因写成一句；没有就是可以自动上线
+pub fn verdict(ask: &[String]) -> String {
+    if ask.is_empty() {
+        return "auto".into();
+    }
+    let v: Vec<&str> = ask.iter().map(|a| ["，留给你确认", "，留给你核对"].iter().find_map(|s| a.strip_suffix(s)).unwrap_or(a).trim_end_matches(['。', '；'])).collect();
+    format!("{}，留给你确认", v.join("；"))
+}
+
+/// compare 的结果
+pub struct Outcome {
+    pub mode: String,
+    pub why_source: String,
+    pub ask: Vec<String>,
+    pub note: Vec<String>,
+    /// 有等人的原因是从两份网页的差别里看出来的
+    pub from_pages: bool,
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Record {
@@ -34,6 +62,9 @@ pub struct Record {
     #[serde(default)]
     pub why_source: String,
     pub ms: u64,
+    /// 这次由哪套说了算：new / old（空＝还在后台对比的时候）
+    #[serde(default)]
+    pub live: String,
 }
 
 pub struct Case<'a> {
@@ -45,6 +76,8 @@ pub struct Case<'a> {
     pub domain: &'a str,
     /// 方案里点过「推荐链接、邀请码变动以后不拦」
     pub money_ok: bool,
+    /// 「放开」档：新加推荐链接不拦，删掉或换掉的照拦
+    pub money_add_ok: bool,
     /// 改动前这份代码的构建（见 site_runner::base_pages）、这次的构建
     pub prev: Option<PathBuf>,
     /// 没有静态产物的站（Go，产物目录就是源码目录）是 None
@@ -52,7 +85,7 @@ pub struct Case<'a> {
 }
 
 /// 原来那套规则的结果按轻重分到两边；`Page` 类的在有网页可比时由网页说了算
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Split {
     pub ask: Vec<String>,
     pub note: Vec<String>,
@@ -83,7 +116,7 @@ pub fn has_pages(out: &Path) -> bool {
 
 const SCAN_LIMIT: Duration = Duration::from_secs(90);
 
-pub async fn compare(c: Case<'_>, mut s: Split) -> (String, String, Vec<String>, Vec<String>) {
+pub async fn compare(c: Case<'_>, mut s: Split) -> Outcome {
     let mut why = String::new();
     let trees = match (&c.prev, c.out.as_ref().filter(|o| has_pages(o))) {
         (_, None) => {
@@ -108,8 +141,11 @@ pub async fn compare(c: Case<'_>, mut s: Split) -> (String, String, Vec<String>,
         }
     };
     let built = trees.is_some();
+    let mut from_pages = false;
     if let Some((before, after)) = &trees {
-        s.ask.extend(after.problems(before, c.money_ok));
+        let found = after.problems(before, c.money_ok, c.money_add_ok);
+        from_pages = !found.is_empty();
+        s.ask.extend(found);
         s.note.append(&mut s.page);
     } else {
         s.ask.append(&mut s.page);
@@ -122,7 +158,7 @@ pub async fn compare(c: Case<'_>, mut s: Split) -> (String, String, Vec<String>,
         v.sort();
         v.dedup();
     }
-    (if built { "built" } else { "source" }.into(), why, s.ask, s.note)
+    Outcome { mode: if built { "built" } else { "source" }.into(), why_source: why, ask: s.ask, note: s.note, from_pages }
 }
 
 /// 源码里的推荐值（带码的链接、写着的码、推荐字段的值）：全站新出现、全站再也找不到的才算变动。测试代码不看。
@@ -139,7 +175,7 @@ async fn source_money(c: &Case<'_>, built: bool) -> Vec<String> {
         crate::site_git::git(c.wt, &args, "").await.map(|o| o.ok || !o.stderr.trim().is_empty()).unwrap_or(true)
     };
     for (f, v) in added.iter().take(60) {
-        if !built && !has(c.base_sha.into(), v.clone(), None).await {
+        if !built && !c.money_add_ok && !has(c.base_sha.into(), v.clone(), None).await {
             out.push(format!("{f}：多了站里原来没有的推荐内容「{}」", short(v)));
         }
     }
@@ -232,7 +268,7 @@ impl Tree {
     }
 
     /// 和上次上线的构建比，难挽回的变化
-    fn problems(&self, before: &Tree, money_ok: bool) -> Vec<String> {
+    fn problems(&self, before: &Tree, money_ok: bool, money_add_ok: bool) -> Vec<String> {
         let mut out = Vec::new();
         let gone: Vec<&String> = before.pages.iter().filter(|(k, p)| !p.noindex && *k != "/404" && !self.pages.contains_key(*k) && !self.redirects.iter().any(|r| managed::redirect_covers(r, k))).map(|(k, _)| k).collect();
         if !gone.is_empty() {
@@ -252,7 +288,7 @@ impl Tree {
         let all = |t: &Tree| t.pages.values().flat_map(|p| p.money.iter().cloned()).collect::<BTreeSet<_>>();
         let (old, new) = (all(before), all(self));
         let more: Vec<&String> = new.difference(&old).collect();
-        if !more.is_empty() {
+        if !more.is_empty() && !money_add_ok {
             out.push(format!("网页里多了站里原来没有的推荐内容：{}", list(more.iter().map(|s| s.as_str()))));
         }
         let less: Vec<&String> = old.difference(&new).collect();
@@ -352,7 +388,7 @@ mod tests {
     fn diff(a: &[(&str, &str)], b: &[(&str, &str)]) -> Vec<String> {
         let (a, b) = (site(a), site(b));
         let end = Instant::now() + SCAN_LIMIT;
-        Tree::read(b.path(), "x.com", end).unwrap().problems(&Tree::read(a.path(), "x.com", end).unwrap(), false)
+        Tree::read(b.path(), "x.com", end).unwrap().problems(&Tree::read(a.path(), "x.com", end).unwrap(), false, false)
     }
 
     #[test]
@@ -380,6 +416,35 @@ mod tests {
             assert!(diff(&[("index.html", old)], &[("index.html", &format!("{old}{add}"))]).iter().any(|s| s.contains("evil.io")), "{add}");
         }
         assert!(diff(&[("index.html", old)], &[("index.html", &old.replace("G-1", "G-2"))]).iter().any(|s| s.contains("G-2")));
+    }
+
+    #[test]
+    fn the_verdict_reads_as_one_sentence_and_strict_plans_keep_the_old_rules() {
+        assert_eq!(verdict(&[]), "auto");
+        assert_eq!(verdict(&["a.go：读环境变量，留给你确认".into(), "网页里原来的推荐内容没了：X".into()]), "a.go：读环境变量；网页里原来的推荐内容没了：X，留给你确认");
+        let t = tempfile::tempdir().unwrap();
+        assert!(decides(t.path(), "standard") && decides(t.path(), "open") && !decides(t.path(), "strict"));
+        std::fs::write(t.path().join(OLD_FLAG), "").unwrap();
+        assert!(!decides(t.path(), "standard"));
+        // 「放开」：新加的不拦，换掉、删掉的照拦
+        let (a, b) = (site(&[("index.html", "<a href=\"https://okx.com/join?ref=OURS\">x</a>")]), site(&[("index.html", "<a href=\"https://okx.com/join?ref=THEIRS\">x</a>")]));
+        let end = Instant::now() + SCAN_LIMIT;
+        let got = Tree::read(b.path(), "x.com", end).unwrap().problems(&Tree::read(a.path(), "x.com", end).unwrap(), false, true);
+        assert!(got.len() == 1 && got[0].contains("没了") && got[0].contains("OURS"), "{got:?}");
+    }
+
+    #[test]
+    fn structured_data_and_limits_you_set() {
+        let d = "diff --git a/src/pages/a.astro b/src/pages/a.astro\n--- a/src/pages/a.astro\n+++ b/src/pages/a.astro\n@@ -1 +1 @@\n-x\n+<script type=\"application/ld+json\" set:html={serializeJsonLd(faq)} />\n";
+        let mut rules = managed::Rules { tier: "standard", code: "all", allow: &[], new_content: true, min_page: 1500, content_code: &[], known: &[], generated: &[], build_scripts: Some(&[]), deps: &[], key_uses: &[], kept: &[], max_lines: None };
+        // iosur：给页面加常见问答的结构化数据
+        let s = Split::of(&managed::verdict(d, &rules));
+        assert!(s.ask.is_empty() && !s.note.is_empty(), "{s:?}");
+        // 替换上限：没自己设只记一笔，自己填了数就等人
+        let big = format!("diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1 +1 @@\n{}", "-x\n+y\n".repeat(500));
+        assert!(Split::of(&managed::verdict(&big, &rules)).ask.is_empty());
+        rules.max_lines = Some(300);
+        assert!(Split::of(&managed::verdict(&big, &rules)).ask.iter().any(|a| a.contains("300 行")));
     }
 
     #[test]
@@ -415,7 +480,7 @@ mod tests {
         let p: Vec<&str> = v.split(':').collect();
         let end = Instant::now() + SCAN_LIMIT;
         let read = |d: &str| Tree::read(Path::new(d), p[2], end).unwrap();
-        println!("REPLAY {:?}", read(p[1]).problems(&read(p[0]), false));
+        println!("REPLAY {:?}", read(p[1]).problems(&read(p[0]), false, false));
     }
 
     #[tokio::test]
@@ -440,8 +505,8 @@ mod tests {
             for (f, body) in &edits { std::fs::write(t.path().join(f), body).unwrap(); }
             commit();
             let d = crate::site_git::diff_zero_context(t.path(), &base, "HEAD").await.unwrap();
-            let c = Case { diff: &d, wt: t.path(), base_sha: &base, head_sha: "HEAD", domain: "x.com", money_ok: false, prev: None, out: None };
-            let (mode, _, ask, _) = compare(c, Split::default()).await;
+            let c = Case { diff: &d, wt: t.path(), base_sha: &base, head_sha: "HEAD", domain: "x.com", money_ok: false, money_add_ok: false, prev: None, out: None };
+            let Outcome { mode, ask, .. } = compare(c, Split::default()).await;
             assert_eq!(mode, "source");
             match want {
                 None => assert!(ask.is_empty(), "{edits:?} {ask:?}"),

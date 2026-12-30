@@ -359,6 +359,7 @@
         {#if myPlan?.autonomy === 'auto'}{#each (i.block_kinds ?? []).filter((k) => k in BLOCK_KIND_LABEL && !myPlan.allow_kinds?.includes(k)) as k (k)}<button class="link-btn allow" onclick={() => setBlockKind(site.id, k, true, myPlan.name)} data-tip={`托管方案「${myPlan.name}」以后遇到这类原因不再留给你确认；别的原因照样拦`}><Icon name="check" size={11} />「{BLOCK_KIND_LABEL[k] ?? k}」以后不拦</button>{/each}{/if}
         {#if myPlan}{#each blockedCode(i.verdict, site.ops.content_code) as f (f)}<button class="link-btn allow" onclick={() => setContentCode(site, f, true, myPlan)} data-tip="这个站点的页面内容（标题、描述、文章）写在这个代码文件里的话：放行后按托管方案的「拦截等级」判断，不再一律留给你确认"><Icon name="check" size={11} />{f} 是页面内容，以后按方案规则判断</button>{/each}{/if}
       {/if}
+      {#if i.gate_notes?.length}<p class="hint" data-tip={i.gate_notes.join('\n')}>检查时记下、没拦的 {i.gate_notes.length} 处：{i.gate_notes[0].replace(/，留给你确认$/, '')}{i.gate_notes.length > 1 ? ' 等' : ''}</p>{/if}
       {#if i.quality?.length}
         <!-- 判断模型（Jev）的内容质检：每页一行分数，没过的标出原因 -->
         <div class="quality">

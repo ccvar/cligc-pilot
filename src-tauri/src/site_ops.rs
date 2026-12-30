@@ -809,6 +809,9 @@ pub struct QueueItem {
     /// 托管方案自动重试过一次（中断、环境问题这类失败放回排队过）：再失败就留给你
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_retried: bool,
+    /// 上线判定时发现、但没为它停下来的问题（见 gate 的 note）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_notes: Vec<String>,
     /// 上线判定用的是哪一版规则（managed::RULES_V）：规则升级后，等你确认的条目按新规则自动重判一次
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub rules_v: u32,

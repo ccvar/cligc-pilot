@@ -241,7 +241,7 @@
           {#each TIERS as t (t.key)}<button class:on={tier === t.key} onclick={() => g && (g.strictness = t.key)}>{t.label}</button>{/each}
         </div>
         <!-- 人审人发：新页面本来就都等你审，拦截等级只管已有页面和代码的改动，说明里去掉新页面那条 -->
-        <small>{g.new_content === 'review' ? `新页面都等你审，这里只管已有页面和代码的改动：${tip.replace('、AI 补过链接还是孤立的新页面', '')}` : tip}</small>
+        <small>{g.new_content === 'review' ? `新页面都等你审，这里只管已有页面和代码的改动：${tip}` : tip}</small>
         {#if g.allow_kinds?.length}
           <div class="allowed"><span>另外单独放行</span>
             {#each g.allow_kinds as k (k)}<span class="chip">{BLOCK_KIND_LABEL[k] ?? k}<button class="chip-x" onclick={() => g && (g.allow_kinds = (g.allow_kinds ?? []).filter((x) => x !== k))} aria-label={`恢复拦截：${BLOCK_KIND_LABEL[k] ?? k}`} data-tip="恢复拦截（保存后生效）"><Icon name="x" size={10} /></button></span>{/each}
@@ -264,11 +264,11 @@
         <small>{cadenceLabel(g)}跑一轮，每次挑最值得做的 {g.per_round || 0} 个交给 AI；平均每周最多 {perWeek(g)} 个。</small>
       </div>
       <div class="grid2">
-        <div class="field"><label for="ge-minp">新页面正文下限（字）<InfoTip label="新页面正文下限" text="低于它的新页面不自动上线，转进「需要你」由你判断（术语解释这类短页可以直接放行）。0＝不检查。" /></label><input id="ge-minp" class="tin" type="number" min="0" max="10000" step="100" bind:value={g.min_page_chars} /></div>
-        <div class="field"><label for="ge-maxl">单次替换上限（行）<InfoTip label="单次替换上限" text={'一次改动替换或删掉的已有内容超过这么多行，就转进「需要你」由你看一眼再上线，防止 AI 没人看着就把已有页面大面积改写或删掉。\n换掉一行算一行；新写的文章和段落不算在内（新增内容另有 3000 行的固定上限）。\n留空＝跟着拦截等级（稳妥、标准 400 行，放开 1500 行），0＝不限。\n改了以后，已经等你确认的改动点「重新检查」按新上限判断。'} /></label>{#if g.allow_kinds?.includes('size')}<input id="ge-maxl" class="tin" type="text" disabled value="" placeholder="不限（上面已单独放行）" />{:else}<input id="ge-maxl" class="tin" type="number" min="0" max="100000" step="100" placeholder={`默认 ${defaultMaxLines(tier)}`} bind:value={g.max_changed_lines} />{/if}</div>
+        <div class="field"><label for="ge-minp">新页面正文下限（字）<InfoTip label="新页面正文下限" text="会写进给 AI 的要求里。写出来还是低于它的，照常上线、记一笔；拦截等级是「稳妥」时留给你确认。0＝不检查。" /></label><input id="ge-minp" class="tin" type="number" min="0" max="10000" step="100" bind:value={g.min_page_chars} /></div>
+        <div class="field"><label for="ge-maxl">单次替换上限（行）<InfoTip label="单次替换上限" text={'在这里填了数：一次改动替换或删掉的已有内容超过这么多行，就转进「需要你」由你看一眼再上线，防止 AI 没人看着就把已有页面大面积改写或删掉。\n换掉一行算一行；新写的文章和段落不算在内（新增内容另有 3000 行的固定上限）。\n留空＝「稳妥」超过 400 行留给你；「标准」「放开」超过了只记一笔。0＝不限。\n改了以后，已经等你确认的改动点「重新检查」按新上限判断。'} /></label>{#if g.allow_kinds?.includes('size')}<input id="ge-maxl" class="tin" type="text" disabled value="" placeholder="不限（上面已单独放行）" />{:else}<input id="ge-maxl" class="tin" type="number" min="0" max="100000" step="100" placeholder={tier === 'strict' ? `默认 ${defaultMaxLines(tier)}` : '不拦，只记一笔'} bind:value={g.max_changed_lines} />{/if}</div>
         <div class="field"><label for="ge-tok">每站每周模型用量上限（token）<InfoTip label="模型用量上限" text="用完就暂停这个站点到下周并通知你。0＝不限。" /></label><input id="ge-tok" class="tin" type="number" min="0" step="100000" bind:value={g.tokens_per_week} /></div>
       </div>
-      <div class="field"><span class="lbl"><TypeSafeMark size={13} />上线前内容质检<InfoTip label="上线前内容质检" text={'判断模型（TypeSafe）。规则都过了、马上要自动上线时，再看一眼新页面和大改的页面：要讲清楚目标搜索问题、信息够具体、和站点定位相关、没有没来源的数字和遗留的说明文字。\n有一项不过：选「先让 AI 重写一次」就把原因交回 AI 改一遍、重新构建和质检，过了照常自动上线，还不过才留给你确认；选「直接留给你」就不重写。分数记在待处理条目上。'} /></span>
+      <div class="field"><span class="lbl"><TypeSafeMark size={13} />上线前内容质检<InfoTip label="上线前内容质检" text={'判断模型（TypeSafe）。规则都过了、马上要自动上线时，再看一眼新页面和大改的页面：要讲清楚目标搜索问题、信息够具体、和站点定位相关、没有没来源的数字和遗留的说明文字。\n有一项不过：选「先让 AI 重写一次」就把原因交回 AI 改一遍、重新构建和质检，之后不管过没过都照常上线，没过的记下分数（拦截等级是「稳妥」时留给你确认）；选「直接留给你」就不重写，没过就等你确认。分数记在待处理条目上。'} /></span>
         <div class="seg"><button class:on={g.jev_gate !== false} onclick={() => g && (g.jev_gate = true)} disabled={!jev.configured}>做质检</button><button class:on={g.jev_gate === false} onclick={() => g && (g.jev_gate = false)} disabled={!jev.configured}>不做</button></div>
         {#if jev.configured && g.jev_gate !== false}
           <div class="sub-opt"><span>质检没过时</span>

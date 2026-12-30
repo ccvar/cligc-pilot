@@ -423,6 +423,8 @@ export interface OpsItem {
   /** 不能自动上线的原因里，可以点「这类以后不拦」的类型（money / html / env / package / size / leak / thin / orphan / jev）；
    *  content_api＝改的是线上数据库里的正文，要试运行、写入线上，不能放行 */
   block_kinds?: string[];
+  /** 上线判定时发现、但没为它停下来的问题 */
+  gate_notes?: string[];
   /** 正文在线上数据库里的改动：最近一次试运行 / 写入的记录 */
   content_runs?: ContentRun[];
   /** 正文写入线上的时间（0＝还没写） */
@@ -628,9 +630,9 @@ export interface ManagedGroup {
   topics: string;
   /** 衡量标准：clicks / ctr / impressions / position / conversions / health */
   metric: string;
-  /** 新页面正文下限（字），低于它不自动上线；0＝不检查 */
+  /** 新页面正文下限（字），写进 AI 的要求；低于它只记一笔，稳妥档留给你确认；0＝不检查 */
   min_page_chars: number;
-  /** 单次替换 / 删掉已有内容的行数上限，超过不自动上线；空＝跟着拦截等级（标准 400、放开 1500），0＝不限 */
+  /** 单次替换 / 删掉已有内容的行数上限，自己填了数的超过就留给你确认；空＝默认（400、放开 1500），超过只记一笔（稳妥档留给你）；0＝不限 */
   max_changed_lines?: number | null;
   /** 自动上线前用判断模型（Jev）做内容质检（接上 TypeSafe 才生效）；老数据没有＝开 */
   jev_gate?: boolean;
