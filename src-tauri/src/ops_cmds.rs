@@ -187,6 +187,31 @@ pub fn queue_accept(app: tauri::AppHandle, id: String, item_id: String) -> Resul
     site_runner::start(ctx(&app), &id, "accept", "manual", Some(item_id))
 }
 
+/// 「提交并继续」先看一眼：站点文件夹里有哪些没提交的改动
+#[tauri::command]
+pub async fn folder_changes(state: tauri::State<'_, AppState>, id: String) -> Result<site_runner::FolderChanges, String> {
+    site_runner::folder_changes(&state.sites.get(&id)?).await
+}
+
+/// 提交站点文件夹里没提交的改动（只提交确认框里列的那些），再接着上线被它卡住的这条。返回提交了几个文件
+#[tauri::command]
+pub async fn queue_commit_continue(app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: String, item_id: String, stamp: String) -> Result<usize, String> {
+    let site = state.sites.get(&id)?;
+    let item = crate::site_ops::load_queue(&state.sites.data_dir(&id)).into_iter().find(|i| i.id == item_id).ok_or("这条改动不存在")?;
+    let task = match item.status.as_str() {
+        // 自动上线卡住的：和调度一样重新检查再按方案上线。你自己点「上线」被拦的：直接接着上线，不再等你确认一次
+        "proposed" if item.verdict.starts_with("自动上线失败") => "recheck",
+        "proposed" | "merged" => "accept",
+        _ => return Err("这条已经不在等上线了，请刷新看看".into()),
+    };
+    if state.site_jobs.running(&id) {
+        return Err("这个站点正在跑别的任务，等它跑完再提交".into());
+    }
+    let n = site_runner::commit_folder_changes(&site, &stamp).await?;
+    site_runner::start(ctx(&app), &id, task, "manual", Some(item_id)).map_err(|e| format!("改动已经提交，但没能马上接着上线（{e}）。稍后再点一次，托管中的站点会自己接着上线"))?;
+    Ok(n)
+}
+
 /// 一起合并上线：几条待确认的改动按顺序合并，合完只上线一次。
 #[tauri::command]
 pub fn queue_accept_many(app: tauri::AppHandle, id: String, item_ids: Vec<String>) -> Result<String, String> {

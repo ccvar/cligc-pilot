@@ -138,6 +138,33 @@ export async function acceptItem(site: Site, item: OpsItem) {
   try { await invoke('queue_accept', { id: site.id, itemId: item.id }); if (item.branch) say(`${site.name} 开始合并上线，合并后这条会从待处理里移走，上线进度在站点的作业里`); }
   catch (e) { say(String(e), 'err'); }
 }
+/** 被站点文件夹里没提交的改动卡住、没能上线的条目 */
+export function folderDirty(i: OpsItem): boolean {
+  return ((i.status === 'proposed' && !!i.branch) || (i.status === 'merged' && !i.deployed_at)) && /站点文件夹没准备好：.*有(未|没)提交的改动/.test(`${i.verdict ?? ''}\n${i.note ?? ''}`);
+}
+/** 提交并继续：先列出没提交的文件，确认后由 Pilot 提交，再接着上线这一条 */
+export async function commitAndContinue(site: Site, item: OpsItem) {
+  try {
+    const c = await invoke<{ changed: string[]; added: string[]; other: string[]; changed_at: number; stamp: string }>('folder_changes', { id: site.id });
+    const list = (fs: string[], n = 12) => fs.slice(0, n).map((f) => `·\u00a0${f}`).join('\n') + (fs.length > n ? `\n·\u00a0还有 ${fs.length - n} 个` : '');
+    let msg = `站点文件夹里已经没有要提交的改动了。接着上线「${item.opp.title}」？`;
+    if (c.changed.length) {
+      const mins = Math.max(0, Math.floor((Date.now() / 1000 - c.changed_at) / 60));
+      const when = mins < 1 ? '刚刚' : mins < 60 ? `${mins} 分钟前` : mins < 1440 ? `${Math.floor(mins / 60)} 小时前` : `${Math.floor(mins / 1440)} 天前`;
+      msg = [
+        `把站点文件夹里没提交的改动提交到 ${site.default_branch}，再接着上线「${item.opp.title}」。`,
+        `提交后，这些改动会跟着一起发布到 ${site.domain || site.name}。请确认都已经改好，没有改到一半的。`,
+        ...(mins < 30 ? ['注意：半小时内还改过，可能有人或 AI 正在改。'] : []),
+        `改过的 ${c.changed.length} 个（最后改动：${when}）：\n${list(c.changed)}`,
+        ...(c.added.length ? [`新建的 ${c.added.length} 个：\n${list(c.added, 6)}`] : []),
+        ...(c.other.length ? [`这些看着不像网站内容，不会提交：\n${list(c.other, 4)}`] : []),
+      ].join('\n\n');
+    }
+    if (!(await confirmDialog(msg, { title: '提交并继续', kind: c.changed.length ? 'warning' : 'info', confirmText: c.changed.length ? '提交并继续' : '接着上线' }))) return;
+    const n = await invoke<number>('queue_commit_continue', { id: site.id, itemId: item.id, stamp: c.stamp });
+    say(`${n ? `已提交 ${n} 个文件，` : ''}${site.name} 开始接着上线，进度在站点的作业里`);
+  } catch (e) { say(String(e), 'err'); }
+}
 // ---- 算网站内容的代码文件（站点级放行清单）----
 // 和后端 managed::never_allow 同一套：依赖、锁文件、构建 / 部署 / CI 配置、密钥配置、迁移、脚本永远不放行（后端加的时候会再查一遍）
 const NEVER_NAMES = new Set(['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'wrangler.toml', 'wrangler.json', 'wrangler.jsonc', 'pilot.json', '.env', '.dev.vars', '_headers', '_redirects', '_worker.js', 'tsconfig.json', 'go.mod', 'go.sum', 'Makefile', 'Dockerfile', 'Cargo.toml', 'Cargo.lock', 'requirements.txt', 'pyproject.toml']);

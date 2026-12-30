@@ -5257,6 +5257,8 @@ pub fn run() {
             ops_cmds::queue_work_many,
             ops_cmds::queue_ack,
             ops_cmds::queue_accept,
+            ops_cmds::folder_changes,
+            ops_cmds::queue_commit_continue,
             ops_cmds::queue_content_check,
             ops_cmds::queue_content_apply,
             ops_cmds::site_content_skill,

@@ -16,7 +16,7 @@
   import { sites } from '$lib/state/sites.svelte.js';
   import { synd } from '$lib/state/syndication.svelte.js';
   import ContentRuns from './ContentRuns.svelte';
-  import { ops, loadQueue, runTask, workItem, redoItem, recheckItem, reshipItem, acceptItem, acceptItems, blockedCode, setContentCode, needsContentApply, contentChecked, contentCheckItem, contentApplyItem, workItems, dismissItems, ackItem, dismissItem, restoreItem, markDone, rollbackItem, showDiff, sourceOf, KIND_LABEL, CHANGE_LABEL, STATUS_LABEL } from '$lib/state/ops.svelte.js';
+  import { ops, loadQueue, runTask, workItem, redoItem, recheckItem, reshipItem, acceptItem, acceptItems, folderDirty, commitAndContinue, blockedCode, setContentCode, needsContentApply, contentChecked, contentCheckItem, contentApplyItem, workItems, dismissItems, ackItem, dismissItem, restoreItem, markDone, rollbackItem, showDiff, sourceOf, KIND_LABEL, CHANGE_LABEL, STATUS_LABEL } from '$lib/state/ops.svelte.js';
   import { openConv } from '$lib/state/conversations';
   import { mdRender, mdClick } from '$lib/state/messages.svelte.js';
   import { invoke } from '@tauri-apps/api/core';
@@ -388,6 +388,7 @@
         {:else if needsContentApply(i)}
           <button class="btn tiny" class:primary={!contentChecked(i)} onclick={() => contentCheckItem(site, i)} disabled={busy} data-tip="用站点仓库里的内容技能校验改好的文档，不写入线上"><Icon name="check" size={11} />试运行</button>
           <button class="btn tiny" class:primary={contentChecked(i)} onclick={() => contentApplyItem(site, i)} disabled={busy || !contentChecked(i)} data-tip={contentChecked(i) ? '把改好的文档写入线上数据库（马上生效），写完照常线上验收' : '先试运行通过才能写入'}><Icon name="rocket" size={11} />写入线上</button>
+        {:else if i.status === 'proposed' && folderDirty(i)}<button class="btn tiny primary" onclick={() => commitAndContinue(site, i)} disabled={busy} data-tip="列出站点文件夹里没提交的文件，你确认后由 Pilot 提交，再接着上线这一条"><Icon name="check" size={11} />提交并继续</button>
         {:else if i.status === 'proposed'}<button class="btn tiny primary" onclick={() => acceptItem(site, i)} disabled={busy}><Icon name={i.branch ? 'merge' : 'check'} size={11} />{i.branch ? (site.source === 'github' ? '合并并上线' : '合并到主分支并上线') : '标记已处理'}</button>{/if}
         {#if (i.status === 'failed' || (i.status === 'proposed' && i.verdict !== 'auto' && !conflicts.has(i.id))) && i.branch && i.head_sha && !i.merge_sha}<button class="btn tiny" class:primary={i.status === 'failed'} onclick={() => recheckItem(site.id, i)} disabled={busy} data-tip="AI 的改动还在分支上：重新构建、检查，通过后按方案规则上线或留给你确认，不再让 AI 改一遍"><Icon name="refresh" size={11} />重新检查</button>{/if}
         {#if canWork(i)}<span class="split"><button class="btn tiny" onclick={() => workItem(site.id, i)} oncontextmenu={(e) => openModelMenu(e, i)} disabled={busy} data-tip={`用 ${mt.name} ${i.status === 'failed' && i.head_sha ? '重新改一遍' : '改'}：${modelNote || `这个站点默认的模型${siteModel ? '' : '（还没设好，会提示你去设）'}`}\n右边 ▾ 可以换个模型，只用这一次`}>{#if mt.icon}<span class="bi-w"><BrainIcon brain={mt.icon} size={12} /></span>{:else}<Icon name="sparkles" size={11} />{/if}用 {mt.name} {i.status === 'failed' && i.head_sha ? '重新改' : '改'}</button><button class="btn tiny caret" onclick={(e) => openModelMenu(e, i)} disabled={busy} aria-label="换个模型改" data-tip="换个模型改（只用这一次）"><svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg></button></span>{/if}
@@ -396,7 +397,7 @@
         {#if i.status === 'failed' && i.conv_id}<button class="btn tiny" onclick={() => markDone(site.id, i)}><Icon name="check" size={11} />我已手动处理</button>{/if}
         {#if ['dismissed', 'failed'].includes(i.status)}<button class="btn tiny" onclick={() => restoreItem(site.id, i)}><Icon name="inbox" size={11} />放回待处理</button>{/if}
         {#if i.status === 'deployed' && i.attention}<button class="btn tiny" onclick={() => ackItem(site.id, i)}><Icon name="check" size={11} />已核对</button>{/if}
-        {#if i.status === 'merged' && !i.deployed_at && site.deploy.mode !== 'none'}<button class="btn tiny primary" onclick={() => reshipItem(site, i)} disabled={busy} data-tip="已经合并，上次上线没完成：重新构建并上线"><Icon name="rocket" size={11} />重新上线</button>{/if}
+        {#if i.status === 'merged' && !i.deployed_at && site.deploy.mode !== 'none'}{#if folderDirty(i)}<button class="btn tiny primary" onclick={() => commitAndContinue(site, i)} disabled={busy} data-tip="列出站点文件夹里没提交的文件，你确认后由 Pilot 提交，再接着上线这一条"><Icon name="check" size={11} />提交并继续</button>{/if}<button class="btn tiny" class:primary={!folderDirty(i)} onclick={() => reshipItem(site, i)} disabled={busy} data-tip="已经合并，上次上线没完成：重新构建并上线"><Icon name="rocket" size={11} />重新上线</button>{/if}
         {#if ['merged', 'deployed'].includes(i.status) && i.merge_sha}<button class="btn tiny danger" onclick={() => rollbackItem(site, i)} disabled={busy}><Icon name="undo" size={11} />回滚</button>{/if}
         {#if ['open', 'proposed', 'failed'].includes(i.status)}<span class="grow"></span><button class="btn tiny quiet" onclick={() => dismissItem(site, i)} disabled={busy}><Icon name="x" size={11} />驳回</button>{/if}
       </div>

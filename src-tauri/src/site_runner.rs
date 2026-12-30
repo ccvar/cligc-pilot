@@ -3917,6 +3917,63 @@ async fn commit_folder(site: &Site, job: &Job) -> Result<String, String> {
     Ok(crate::site_git::head_sha(&dir).await)
 }
 
+/// 站点文件夹里没提交的改动，给「提交并继续」的确认框看
+#[derive(Debug, Default, serde::Serialize)]
+pub struct FolderChanges {
+    /// 改过、删掉的文件
+    pub changed: Vec<String>,
+    /// 新建的站点文件，一起提交
+    pub added: Vec<String>,
+    /// 新建的、看着不像站点内容：不提交，只列出来
+    pub other: Vec<String>,
+    /// 最后一次改动的时间
+    pub changed_at: u64,
+    /// 这一刻的样子。确认期间又有变化就对不上，不提交
+    pub stamp: String,
+}
+
+pub async fn folder_changes(site: &Site) -> Result<FolderChanges, String> {
+    use std::hash::{Hash, Hasher};
+    if site.source != "local" {
+        return Err("这个站点的代码在 GitHub 上，没有本地文件夹要提交".into());
+    }
+    let dir = crate::site_git::code_dir(site, None)?;
+    let cur = crate::site_git::current_branch(&dir).await;
+    if cur != site.default_branch {
+        return Err(format!("站点文件夹当前在 {} 上，不在 {} 分支。先切回去再提交", if cur.is_empty() { "分离 HEAD".to_string() } else { format!("{cur} 分支") }, site.default_branch));
+    }
+    let (dirty, _) = dirty_files(site, &dir).await.ok_or("读不到 git 状态")?;
+    let outs = crate::managed::build_outputs(&site.app_dir(&dir));
+    // 构建脚本自动写的不提交：上线前会自己还原
+    let changed: Vec<String> = dirty.into_iter().filter(|f| !regenerated(&outs, f)).collect();
+    let fresh = crate::new_files::new_files(site, &dir).await;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::site_git::head_sha(&dir).await.hash(&mut h);
+    let mut changed_at = 0;
+    for f in changed.iter().chain(&fresh.site) {
+        let m = std::fs::metadata(dir.join(f)).ok();
+        let at = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        (f, at.map(|d| d.as_nanos()), m.map(|m| m.len())).hash(&mut h);
+        changed_at = changed_at.max(at.map_or(0, |d| d.as_secs()));
+    }
+    Ok(FolderChanges { changed, added: fresh.site, other: fresh.other, changed_at, stamp: format!("{:x}", h.finish()) })
+}
+
+/// 提交确认框里列出来的那些文件。返回提交了几个；文件夹已经干净就是 0
+pub async fn commit_folder_changes(site: &Site, stamp: &str) -> Result<usize, String> {
+    let c = folder_changes(site).await?;
+    if c.changed.is_empty() {
+        return Ok(0);
+    }
+    if c.stamp != stamp {
+        return Err("站点文件夹里刚才又有新的改动，没有提交。请重新点一次，看过最新的文件再确认".into());
+    }
+    let dir = crate::site_git::code_dir(site, None)?;
+    let files: Vec<String> = c.changed.iter().chain(&c.added).cloned().collect();
+    crate::site_deploy::commit_only(&dir, &files, &c.added, &format!("提交站点改动：{}", crate::site_deploy::file_names(&files))).await?;
+    Ok(files.len())
+}
+
 /// 上线成功后记下验收结果，安排 1 小时后复查；有一般问题就标成待核对（全自动方案顺手开一条后续任务）。
 fn record_shipped(ctx: &Ctx, site: &Site, item_id: &str, sh: &Shipped) -> Result<(), String> {
     let site_dir = ctx.site_dir(&site.id);
@@ -4438,6 +4495,11 @@ async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: boo
         }
         Err(e) => {
             job.step("merge", "failed", "");
+            // 手动点的「上线」被没提交的改动拦住：记到卡片上，才有「提交并继续」可点（自动上线的由 verify_and_ship 写进 verdict）
+            if !auto && e.starts_with(LOCAL_NOT_READY) {
+                let _ = site_ops::update_item(&site_dir, item_id, now(), |i| i.note = e.clone());
+                ctx.emit_queue(&site.id);
+            }
             return Err(e);
         }
     };
@@ -4789,6 +4851,10 @@ async fn mark_merged(ctx: &Ctx, site: &Site, item: &QueueItem, merge_sha: &str, 
         i.status = "merged".into();
         i.merge_sha = merge_sha.to_string();
         i.auto = auto;
+        // 合进去了，之前「文件夹没准备好」的说明就过时了
+        if i.note.contains(LOCAL_NOT_READY) {
+            i.note.clear();
+        }
         snapshot(i);
     })?;
     let heads = crate::page_guard::live_heads(&site.domain, &focus_pages(merged.as_ref().unwrap_or(item))).await;
@@ -4841,7 +4907,7 @@ pub async fn accept_many(ctx: &Ctx, site: &Site, job: &Job, ids: &str) -> Result
             }
             Err(e) => {
                 job.line(&format!("「{}」没合并：{e}", item.opp.title));
-                let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| i.note = format!("一起合并上线时没合并：{e}。可以让 AI 在最新代码上重改"));
+                let _ = site_ops::update_item(&site_dir, &item.id, now(), |i| i.note = format!("一起合并上线时没合并：{e}{}", if e.starts_with(LOCAL_NOT_READY) { "" } else { "。可以让 AI 在最新代码上重改" }));
                 skipped.push((item.clone(), e));
             }
         }
@@ -6515,7 +6581,8 @@ fn dirty_advice(files: &[String], live: &[String]) -> String {
     let all = file_list(files);
     const KEEP: &str = "要提交，别撤销（撤销后下次上线会把它们从线上去掉）";
     if live.is_empty() {
-        format!("有未提交的改动（{all}），提交或撤销都行")
+        // 不经过 Pilot 发布的（在终端、别的 AI 会话里跑发布脚本）这里看不出来，不能说撤销也行：oaneo 的交易所大图就是这样，照做会从线上消失
+        format!("有未提交的改动（{all}）。改好的、已经发布到线上的，要提交，别撤销（撤销后下次上线会把它们从线上去掉）；确定不要的才撤销")
     } else if live.len() == files.len() {
         format!("有未提交的改动（{all}），这些改动已经上线了，{KEEP}")
     } else {
@@ -6950,10 +7017,58 @@ mod failure_notice_tests {
 mod dirty_advice_tests {
     use super::dirty_advice;
 
+    #[tokio::test]
+    async fn committing_the_folder_takes_only_what_was_shown() {
+        use super::{commit_folder_changes, folder_changes, local_ready_now};
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("site");
+        std::fs::create_dir_all(dir.join("content")).unwrap();
+        let g = |args: &[&str]| {
+            let o = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&dir).output().unwrap();
+            assert!(o.status.success(), "{args:?} {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        g(&["init", "-q", "-b", "main"]);
+        g(&["config", "user.name", "t"]);
+        g(&["config", "user.email", "t@t"]);
+        for f in ["content/a.md", "content/b.md"] {
+            std::fs::write(dir.join(f), "old").unwrap();
+        }
+        g(&["add", "."]);
+        g(&["commit", "-qm", "base"]);
+        let site: crate::sites::Site = serde_json::from_value(serde_json::json!({"id":"s","name":"t","source":"local","local_dir":dir,"default_branch":"main","created_at":1,"updated_at":1})).unwrap();
+        let clean = folder_changes(&site).await.unwrap();
+        assert!(clean.changed.is_empty() && commit_folder_changes(&site, &clean.stamp).await.unwrap() == 0, "干净的不用提交");
+
+        std::fs::write(dir.join("content/a.md"), "new").unwrap();
+        std::fs::remove_file(dir.join("content/b.md")).unwrap();
+        std::fs::write(dir.join("content/图 1.svg"), "<svg/>").unwrap();
+        std::fs::write(dir.join("notes.zip"), "x").unwrap();
+        let c = folder_changes(&site).await.unwrap();
+        assert_eq!((c.changed.len(), c.added.clone(), c.other.clone()), (2, vec!["content/图 1.svg".to_string()], vec!["notes.zip".to_string()]));
+        assert!(c.changed_at > 0 && !local_ready_now(&site, None).await);
+
+        // 确认期间又改了：不提交
+        std::fs::write(dir.join("content/a.md"), "newer!").unwrap();
+        assert!(commit_folder_changes(&site, &c.stamp).await.unwrap_err().contains("又有新的改动"));
+        assert_eq!(g(&["rev-list", "--count", "HEAD"]), "1");
+
+        let c = folder_changes(&site).await.unwrap();
+        assert_eq!(commit_folder_changes(&site, &c.stamp).await.unwrap(), 3);
+        assert_eq!(g(&["-c", "core.quotepath=off", "show", "--name-status", "--format=", "HEAD"]), "M\tcontent/a.md\nD\tcontent/b.md\nA\tcontent/图 1.svg");
+        assert!(local_ready_now(&site, None).await, "提交完就能接着上线");
+        assert_eq!(g(&["status", "--short"]), "?? notes.zip", "拿不准的留着不动");
+
+        // 不在主分支：不提交
+        g(&["checkout", "-qb", "wip"]);
+        assert!(folder_changes(&site).await.unwrap_err().contains("wip 分支"));
+    }
+
     #[test]
     fn files_already_live_are_not_offered_for_undo() {
         let (a, b) = ("a.css".to_string(), "b.css".to_string());
-        assert_eq!(dirty_advice(&[a.clone()], &[]), "有未提交的改动（a.css），提交或撤销都行");
+        let unknown = dirty_advice(&[a.clone()], &[]);
+        assert!(unknown.starts_with("有未提交的改动（a.css）") && unknown.contains("要提交，别撤销") && !unknown.contains("都行"), "{unknown}");
         // Python 字节码缓存和构建脚本重写的数据文件一样，还原了不丢东西
         let outs = vec!["fees.json".to_string()];
         assert!(super::regenerated(&outs, "deploy/__pycache__/remote-release.cpython-313.pyc"));

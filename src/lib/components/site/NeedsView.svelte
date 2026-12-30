@@ -13,7 +13,7 @@
   import { ago, full as fullTime } from './fmt';
   import { modelTarget } from '$lib/state/fleet.svelte.js';
   import { sites, openSite, authorizeDeploy } from '$lib/state/sites.svelte.js';
-  import { acceptItem, acceptItems, reshipItem, blockedCode, setContentCode, dismissItem, workItem, redoItem, recheckItem, ackItem, rollbackItem, showDiff, sourceOf, needsContentApply, contentChecked, contentCheckItem, contentApplyItem } from '$lib/state/ops.svelte.js';
+  import { acceptItem, acceptItems, folderDirty, commitAndContinue, reshipItem, blockedCode, setContentCode, dismissItem, workItem, redoItem, recheckItem, ackItem, rollbackItem, showDiff, sourceOf, needsContentApply, contentChecked, contentCheckItem, contentApplyItem } from '$lib/state/ops.svelte.js';
   import ContentRuns from './ContentRuns.svelte';
   import { openConv } from '$lib/state/conversations';
   import { invoke } from '@tauri-apps/api/core';
@@ -65,7 +65,7 @@
   // 失败的显示失败原因（note）；verdict 是上线前判定留下的，失败后还在，不能拿来当原因
   // 这一条什么时候变成现在这样：上线后待核对的看上线时间（之后的复查也会刷新 updated_at）
   const whenOf = (i: OpsItem) => (i.status === 'deployed' && i.deployed_at) || i.updated_at;
-  const why = (i: OpsItem) => (i.status === 'deployed' ? i.attention : i.status === 'failed' || i.status === 'merged' ? i.note : i.verdict && i.verdict !== 'auto' ? i.verdict : i.note) || '';
+  const why = (i: OpsItem) => (i.status === 'deployed' ? i.attention : i.status === 'failed' || i.status === 'merged' || (i.status === 'proposed' && i.note?.includes('站点文件夹没准备好')) ? i.note : i.verdict && i.verdict !== 'auto' ? i.verdict : i.note) || '';
 
   const bySite = $derived.by(() => {
     const m = new Map<string, { id: string; name: string; n: number; bad: boolean }>();
@@ -202,9 +202,11 @@
                               <!-- 改的是线上数据库里的正文：先试运行（只校验），通过了再写入线上 -->
                               <button class="btn tiny" class:primary={!contentChecked(i)} onclick={() => contentCheckItem(site, i)} data-tip="用站点仓库里的内容技能校验改好的文档，不写入线上"><Icon name="check" size={11} />试运行</button>
                               <button class="btn tiny" class:primary={contentChecked(i)} onclick={() => contentApplyItem(site, i)} disabled={!contentChecked(i)} data-tip={contentChecked(i) ? '把改好的文档写入线上数据库（马上生效），写完照常线上验收' : '先试运行通过才能写入'}><Icon name="rocket" size={11} />写入线上</button>
+                            {:else if folderDirty(i)}<button class="btn tiny primary" onclick={() => commitAndContinue(site, i)} data-tip="列出站点文件夹里没提交的文件，你确认后由 Pilot 提交，再接着上线这一条"><Icon name="check" size={11} />提交并继续</button>
                             {:else}<button class="btn tiny primary" onclick={() => acceptItem(site, i)}><Icon name={i.branch ? 'rocket' : 'check'} size={11} />{i.branch ? '上线' : '标记已处理'}</button>{/if}
                           {:else if i.status === 'merged'}
-                            <button class="btn tiny primary" onclick={() => reshipItem(site, i)} data-tip="改动已经在主分支里，不再合并，直接用主分支最新的代码重新构建上线"><Icon name="rocket" size={11} />重新上线</button>
+                            {#if folderDirty(i)}<button class="btn tiny primary" onclick={() => commitAndContinue(site, i)} data-tip="列出站点文件夹里没提交的文件，你确认后由 Pilot 提交，再接着上线这一条"><Icon name="check" size={11} />提交并继续</button>{/if}
+                            <button class="btn tiny" class:primary={!folderDirty(i)} onclick={() => reshipItem(site, i)} data-tip="改动已经在主分支里，不再合并，直接用主分支最新的代码重新构建上线"><Icon name="rocket" size={11} />重新上线</button>
                           {:else if i.status === 'failed'}
                             {#if i.branch && i.head_sha && !i.merge_sha}<button class="btn tiny primary" onclick={() => recheckItem(site.id, i)} data-tip="改动还在分支上：重新构建、检查，不再让 AI 改一遍"><Icon name="refresh" size={11} />重新检查</button>{/if}
                             {@const mt = modelTarget(siteModels[site.id] ?? '')}
