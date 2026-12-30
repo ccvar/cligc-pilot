@@ -6332,15 +6332,23 @@ pub fn digest(app: &tauri::AppHandle) -> Result<String, String> {
 // 调度：客户端在运行（托盘常驻）时每 10 分钟看一次；启动后先补跑错过的任务。
 // ---------------------------------------------------------------------------
 
-/// 每天几点自动同步站点数据（本地时间）。
-pub const DATA_SYNC_HOUR: u8 = 7;
+/// 每天几点自动同步站点数据（本地时间）。早上那次 Bing 多半还停在大前天，中午前后才出前天的数，下午再拉一次就能早看到一天
+pub const DATA_SYNC_HOURS: [u32; 2] = [7, 15];
+
+/// 今天到点了、还没同步：最近一个到了的时间点之后没同步过。关着机错过的，之后第一次检查时补一次（两次都错过也只补一次）
+fn data_sync_due(last_at: u64, t: u64) -> bool {
+    use chrono::TimeZone;
+    let Some(day) = chrono::Local.timestamp_opt(t as i64, 0).single().map(|d| d.date_naive()) else { return false };
+    DATA_SYNC_HOURS
+        .iter()
+        .filter_map(|h| Some(chrono::Local.from_local_datetime(&day.and_hms_opt(*h, 0, 0)?).earliest()?.timestamp() as u64))
+        .filter(|slot| *slot <= t)
+        .max()
+        .is_some_and(|slot| last_at < slot)
+}
 
 fn data_sync_path(data_dir: &Path) -> PathBuf {
     data_dir.join("data_sync.json")
-}
-
-fn last_data_sync(data_dir: &Path) -> String {
-    std::fs::read(data_sync_path(data_dir)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v["date"].as_str().map(str::to_string)).unwrap_or_default()
 }
 
 fn set_last_data_sync(data_dir: &Path, date: &str) {
@@ -6375,7 +6383,7 @@ async fn daily_data_sync(ctx: Ctx) {
 }
 
 /// 一个一个站点拉取数据（不占站点作业，不和构建、运营任务抢）；每个站点拉完发 site-data 事件，开着的看板会刷新。
-/// 每天早上自动跑一次，「全部站点 → ⋯ → 立即同步数据」也走这里；已经在跑就直接返回 false。
+/// 每天早上 7 点、下午 3 点各自动跑一次，「全部站点 → ⋯ → 立即同步数据」也走这里；已经在跑就直接返回 false。
 pub async fn sync_all_data(app: tauri::AppHandle) -> bool {
     use std::sync::atomic::Ordering;
     if DATA_SYNCING.swap(true, Ordering::SeqCst) {
@@ -6742,8 +6750,8 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                 let _ = digest(&app);
                 let _ = crate::managed::modify(&st.data_dir, |c| c.last_digest = today());
             }
-            // 每天早上 7 点同步一次所有站点的 GA4 / Search Console / Bing（错过了就在之后第一次检查时补上）
-            if hour >= DATA_SYNC_HOUR && last_data_sync(&st.data_dir) != today() {
+            // 每天早上 7 点、下午 3 点各同步一次所有站点的 GA4 / Search Console / Bing（错过了就在之后第一次检查时补上）
+            if data_sync_due(last_data_sync_at(&st.data_dir), now()) {
                 set_last_data_sync(&st.data_dir, &today());
                 // 几十个站点各拉三个数据源要跑好几分钟：放到后台，别把这一轮的任务和上线复查都拖住
                 tauri::async_runtime::spawn(daily_data_sync(ctx.clone()));
@@ -7010,6 +7018,26 @@ mod failure_notice_tests {
         assert!(!failed_for_you(&item("failed", site_ops::ENV_BLOCKED), "构建没过"), "站点环境问题单独提示");
         assert!(!failed_for_you(&item("open", ""), "x"));
         assert_eq!(brief("\n  上传失败：退出码 1\n⛅️ wrangler"), "上传失败：退出码 1");
+    }
+}
+
+#[cfg(test)]
+mod data_sync_tests {
+    #[test]
+    fn data_is_synced_in_the_morning_and_again_in_the_afternoon() {
+        use super::data_sync_due as due;
+        use chrono::TimeZone;
+        let at = |d: u32, h: u32, m: u32| chrono::Local.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap().timestamp() as u64;
+        assert!(!due(at(29, 15, 2), at(30, 6, 59)), "没到 7 点");
+        assert!(due(at(29, 15, 2), at(30, 7, 0)));
+        assert!(!due(at(30, 7, 1), at(30, 14, 59)), "早上同步过，等下午");
+        assert!(due(at(30, 7, 1), at(30, 15, 0)));
+        assert!(!due(at(30, 15, 4), at(30, 23, 59)), "下午同步过，今天不再拉");
+        // 晚上才开机：补一次就够
+        assert!(due(at(28, 7, 1), at(30, 19, 30)) && !due(at(30, 19, 30), at(30, 19, 40)));
+        // 半夜手动同步过，早上那次照跑
+        assert!(due(at(30, 1, 0), at(30, 7, 3)));
+        assert!(due(0, at(30, 8, 0)), "从没同步过");
     }
 }
 

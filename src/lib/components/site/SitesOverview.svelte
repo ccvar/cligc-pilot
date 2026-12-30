@@ -77,7 +77,7 @@
     document.addEventListener('keydown', esc);
     return () => document.removeEventListener('keydown', esc);
   });
-  // 正在拉数据 / 排队的站点（导入后、每天早上 7 点、⋯ 里立即同步）
+  // 正在拉数据 / 排队的站点（导入后、每天早上 7 点和下午 3 点、⋯ 里立即同步）
   const syncRun = $derived(new Set(fleet.sync.running));
   const syncQ = $derived(new Set(fleet.sync.queued));
   const syncLeft = $derived(new Set([...fleet.sync.running, ...fleet.sync.queued]).size);
@@ -284,7 +284,7 @@
                       {:else if !r.has_data}<button class="link-btn" onclick={(e) => { e.stopPropagation(); openSite(r.id, 'settings'); }} data-tip="在站点设置里接上 GA4、Search Console、Bing">还没接数据源</button>
                       {:else if dataErrors(r).length}<span class="err-t" data-tip={dataErrors(r).join('\n')}>没拉到数据</span>
                       {:else if noAccess(r).length}<span data-tip={noAccess(r).join('\n')}>{noAccessNames(r).join('、')} 没接入</span>
-                      {:else}<span data-tip="每天早上 7 点自动同步，也可以点右上角 ⋯ 立即同步">还没拉到数据</span>{/if}
+                      {:else}<span data-tip="每天早上 7 点、下午 3 点自动同步，也可以点右上角 ⋯ 立即同步">还没拉到数据</span>{/if}
                     </td><td class="c-ai"></td><td class="c-impr"></td><td class="c-impr"></td><td class="c-idx"></td><td class="c-trend"></td>
                   {/if}
                   {#if showRev}<td class="num c-rev">{#if r.money?.tracked}<span class="v" data-tip={revTip(r)}>{usd(r.money.month)}</span>{#if (r.cost_month_usd ?? 0) >= 0.01}<small class="ai">AI {usd(r.cost_month_usd ?? 0)}</small>{/if}{:else}<span class="faint">—</span>{/if}</td>{/if}
