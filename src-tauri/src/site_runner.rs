@@ -3787,11 +3787,14 @@ async fn ship_inner(ctx: &Ctx, site: &Site, job: &Job, spec: crate::site_verify:
                 let main = crate::site_git::code_dir(site, None)?;
                 let branch = if site.deploy.branch.is_empty() { site.default_branch.clone() } else { site.deploy.branch.clone() };
                 job.step("upload", "running", &format!("推送到 GitHub 的 {branch}"));
-                job.line(&format!("$ git push origin {}:{branch}", commit.get(..7).unwrap_or(commit)));
-                crate::site_git::git_ok(&main, &["push", "origin", &format!("{commit}:refs/heads/{branch}")], "").await.map_err(|e| {
-                    job.step("upload", "failed", "");
-                    format!("推送到 GitHub 失败（Cloudflare 要从 GitHub 拉代码构建）：{e}")
-                })?;
+                match crate::site_git::ensure_pushed(&main, commit, &branch, &crate::site_git::PUSH_WAITS, || job.canceled(), |l| job.line(l)).await {
+                    Ok(true) => {}
+                    Ok(false) => job.line("GitHub 上已经有这次的代码，不用再推"),
+                    Err(e) => {
+                        job.step("upload", "failed", "");
+                        return Err(e);
+                    }
+                }
             }
             job.step("upload", "running", "等待 Cloudflare 构建");
             let cf = st.conns.get(&site.deploy.cf_conn_id)?;
@@ -4558,7 +4561,7 @@ async fn merge_item(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, pull: P
 
 /// 合并了、上线没完成的条目写什么。网络问题写人话，托管中的站点会自己再试（见调度循环），不用你动手。
 fn unshipped_note(ctx: &Ctx, site: &Site, e: &str) -> String {
-    let retries = (e.starts_with(crate::site_deploy::UPLOAD_NETWORK) || e.starts_with(GITHUB_OFFLINE)) && {
+    let retries = [crate::site_deploy::UPLOAD_NETWORK, crate::site_git::PUSH_NETWORK, GITHUB_OFFLINE].iter().any(|p| e.starts_with(p)) && {
         let cfg = crate::managed::load(&ctx.state().data_dir);
         !cfg.paused && cfg.group_of(&site.id).is_some_and(|g| g.active_for(&site.id))
     };

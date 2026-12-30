@@ -20,7 +20,13 @@ pub async fn push_origin(main: &Path, branch: &str) -> Result<bool, String> {
         let refspec = format!("HEAD:refs/heads/{branch}");
         let args = ["-c", "core.sshCommand=ssh -o BatchMode=yes", "push", "-q", "origin", refspec.as_str()];
         let push = || git_ok(main, &args, "");
-        match push().await {
+        let mut first = push().await;
+        // 网络断了一下：隔几秒再推一次，不然 GitHub 上一直是旧代码，要等下次合并才跟上
+        if first.as_ref().is_err_and(|e| git_network_blip(e) && !e.contains("超时")) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            first = push().await;
+        }
+        match first {
             // 远端有本地没有的提交：先合进来再推一次（合不进来就把原来的错误报上去）
             Err(e) if e.contains("rejected") || e.contains("fetch first") || e.contains("non-fast-forward") => match sync_origin(main, branch).await {
                 Ok(n) if n > 0 => push().await.map(|_| true),
@@ -30,6 +36,68 @@ pub async fn push_origin(main: &Path, branch: &str) -> Result<bool, String> {
         }
     } else {
         Ok(false)
+    }
+}
+
+/// 推送重试后还是连不上 GitHub 时，错误以这个开头
+pub const PUSH_NETWORK: &str = "连不上 GitHub，代码没推上去";
+
+/// 推送失败后隔多少秒再试
+pub const PUSH_WAITS: [u64; 2] = [15, 45];
+
+/// git 报的是网络问题（再试一次多半就好），不是没权限、仓库不存在、远端有新提交这类再试也没用的。
+/// 「unable to access」不能单独算：403、404 也是这么开头的
+fn git_network_blip(e: &str) -> bool {
+    const SIGNS: [&str; 19] = [
+        "ssl_connect", "ssl_error_syscall", "ssl_read", "could not resolve host", "failed to connect", "couldn't connect", "timed out", "connection reset", "connection refused",
+        "connection closed", "network is unreachable", "early eof", "hung up unexpectedly", "empty reply", "http2 framing", "returned error: 500", "returned error: 502", "returned error: 503", "returned error: 504",
+    ];
+    let low = e.to_ascii_lowercase();
+    SIGNS.iter().any(|s| low.contains(s)) || e.contains("超时")
+}
+
+/// 上线前保证 GitHub 的这个分支上有 `commit`（Cloudflare 从 GitHub 拉代码构建）。返回 false＝本来就有，没有再推：
+/// 合并完已经推过一次，再推一遍是多余的，正好断网就会把已经上线的说成没上线（dexask 的 USDC 网络那篇）。
+/// 网络抖动隔一会儿再试；每次重试都先看一眼，上一次可能其实推上去了、只是没收到回应。只推快进，不强推
+pub async fn ensure_pushed(main: &Path, commit: &str, branch: &str, waits: &[u64], canceled: impl Fn() -> bool, mut say: impl FnMut(&str)) -> Result<bool, String> {
+    let ssh = "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=15";
+    let refspec = format!("{commit}:refs/heads/{branch}");
+    let mut waits = waits.iter();
+    loop {
+        if canceled() {
+            return Err("已取消".into());
+        }
+        let e = match git_ok(main, &["-c", ssh, "fetch", "-q", "origin", branch], "").await {
+            Err(e) if git_network_blip(&e) => e,
+            seen => {
+                // 取不到（没有这个分支、没权限）就直接推，让推送自己报原因
+                if seen.is_ok() && git(main, &["merge-base", "--is-ancestor", commit, &format!("origin/{branch}")], "").await.is_ok_and(|o| o.ok) {
+                    return Ok(false);
+                }
+                say(&format!("$ git push origin {}:{branch}", commit.get(..7).unwrap_or(commit)));
+                match git_ok(main, &["-c", ssh, "push", "origin", &refspec], "").await {
+                    Ok(_) => return Ok(true),
+                    Err(e) if git_network_blip(&e) => e,
+                    Err(e) => return Err(format!("推送到 GitHub 失败（Cloudflare 要从 GitHub 拉代码构建）：{}", e.replacen("git -c ", "git push ", 1))),
+                }
+            }
+        };
+        // 原始报错留在作业日志里
+        say(&e);
+        // git 自己等满几分钟才超时的，不再接着等
+        match waits.next().filter(|_| !e.contains("超时")) {
+            Some(s) => {
+                say(&format!("连不上 GitHub，{s} 秒后重试"));
+                // 等的时候点了取消：马上停，不再推
+                for _ in 0..*s {
+                    if canceled() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            None => return Err(format!("{PUSH_NETWORK}（网络超时或连接中断）")),
+        }
     }
 }
 
@@ -753,6 +821,94 @@ mod tests {
         let head = head_sha(&repo).await;
         git_ok(&repo, &["push", "-q", "origin", &format!("{head}:refs/heads/main")], "").await.unwrap();
         assert!(!ahead_of_origin(&repo, "main").await);
+    }
+
+    #[test]
+    fn git_network_trouble_is_told_apart_from_real_push_errors() {
+        for e in [
+            "fatal: unable to access 'https://github.com/a/b.git/': LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to github.com:443",
+            "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com",
+            "ssh: connect to host github.com port 22: Operation timed out",
+            "fatal: unable to access 'https://github.com/a/b.git/': The requested URL returned error: 502",
+            "git push 超时",
+        ] {
+            assert!(git_network_blip(e), "{e}");
+        }
+        for e in [
+            "fatal: unable to access 'https://github.com/a/b.git/': The requested URL returned error: 403",
+            "remote: Repository not found.",
+            "! [rejected] main -> main (fetch first)",
+            "git@github.com: Permission denied (publickey). fatal: Could not read from remote repository.",
+        ] {
+            assert!(!git_network_blip(e), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shipping_does_not_push_twice_and_rides_out_network_trouble() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, bare) = (t.path().join("repo"), t.path().join("bare.git"));
+        let run = |d: &Path, a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(d).args(a).output().unwrap().status.success(), "{a:?}");
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+        let commit = |m: &str| run(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", m]);
+        commit("a");
+        run(t.path(), &["init", "-q", "--bare", "-b", "main", "bare.git"]);
+        run(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let first = head_sha(&repo).await;
+        assert!(ensure_pushed(&repo, &first, "main", &[], || false, |_| {}).await.unwrap(), "远端还没有这个分支：推");
+        let mut said = Vec::new();
+        assert!(!ensure_pushed(&repo, &first, "main", &[], || false, |l| said.push(l.to_string())).await.unwrap() && said.is_empty(), "已经有了：不再推");
+        commit("b");
+        let second = head_sha(&repo).await;
+        assert!(ensure_pushed(&repo, &second, "main", &[], || false, |_| {}).await.unwrap());
+        assert_eq!(head_sha(&bare).await, second);
+        assert!(!ensure_pushed(&repo, &first, "main", &[], || false, |_| {}).await.unwrap(), "线上已经更新：旧提交在里面，不推也不报错");
+
+        // 断网（连一个没人听的端口）：重试完给人话；中途恢复了就接着推上去
+        commit("c");
+        let third = head_sha(&repo).await;
+        run(&repo, &["remote", "set-url", "origin", "http://127.0.0.1:9/a.git"]);
+        let mut said = Vec::new();
+        let e = ensure_pushed(&repo, &third, "main", &[0, 0], || false, |l| said.push(l.to_string())).await.unwrap_err();
+        assert!(e.starts_with(PUSH_NETWORK) && !e.contains("fatal"), "{e}");
+        assert_eq!(said.iter().filter(|l| l.contains("秒后重试")).count(), 2, "{said:?}");
+        let ok = ensure_pushed(&repo, &third, "main", &[0], || false, |l| {
+            if l.contains("秒后重试") {
+                run(&repo, &["remote", "set-url", "origin", bare.to_str().unwrap()]);
+            }
+        });
+        assert!(ok.await.unwrap());
+        assert_eq!(head_sha(&bare).await, third);
+
+        // 等着重试时点了取消：不等完，也不再推
+        commit("d");
+        let fourth = head_sha(&repo).await;
+        run(&repo, &["remote", "set-url", "origin", "http://127.0.0.1:9/a.git"]);
+        let stop = std::cell::Cell::new(false);
+        let at = std::time::Instant::now();
+        let e = ensure_pushed(&repo, &fourth, "main", &[60, 60], || stop.get(), |l| if l.contains("秒后重试") {
+            stop.set(true);
+            run(&repo, &["remote", "set-url", "origin", bare.to_str().unwrap()]);
+        }).await.unwrap_err();
+        assert!(e == "已取消" && at.elapsed().as_secs() < 20, "{e}");
+        assert_eq!(head_sha(&bare).await, third, "取消后没有再推");
+
+        // 合并后的那次推送（各种站点都会推）：断一下也再试一次
+        run(&repo, &["remote", "set-url", "origin", "http://127.0.0.1:9/a.git"]);
+        let heal = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            run(&repo, &["remote", "set-url", "origin", bare.to_str().unwrap()]);
+        };
+        let (r, _) = tokio::join!(push_origin(&repo, "main"), heal);
+        assert!(r.unwrap());
+        assert_eq!(head_sha(&bare).await, fourth);
+
+        // 不是网络问题：不重试，原样报出来
+        run(&repo, &["remote", "set-url", "origin", t.path().join("none.git").to_str().unwrap()]);
+        let mut said = Vec::new();
+        let e = ensure_pushed(&repo, &third, "main", &[0, 0], || false, |l| said.push(l.to_string())).await.unwrap_err();
+        assert!(e.starts_with("推送到 GitHub 失败") && e.contains("：git push 失败：") && !said.iter().any(|l| l.contains("重试")), "{e} {said:?}");
     }
 
     #[tokio::test]
