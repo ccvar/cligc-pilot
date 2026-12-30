@@ -228,6 +228,24 @@ fn needs_install(dir: &Path, stamp: Option<&Path>) -> bool {
     std::fs::read_to_string(stamp).ok().as_deref() != Some(hash.as_str())
 }
 
+/// 装好依赖后在 node_modules 里留个记号；AI 自己重装过（npm ci、pnpm install 会先清掉旧的），记号就没了
+const INSTALLED_MARK: &str = ".pilot-installed";
+
+/// node_modules 在、但 package.json 里点名的包缺了哪些（往上几层的 node_modules 里有也算）。
+/// cexask：AI 断网跑 pnpm install 装到一半，只留下 .pnpm，看着「装过了」，构建就报找不到 astro。
+fn missing_deps(dir: &Path, install: &str) -> Vec<String> {
+    let nm = dir.join("node_modules");
+    if !nm.exists() || nm.join(INSTALLED_MARK).is_file() {
+        return Vec::new();
+    }
+    let Some(pkg) = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { return Vec::new() };
+    let prod = ["--prod", "--omit=dev", "--omit dev"].iter().any(|f| install.contains(f));
+    let groups: &[&str] = if prod { &["dependencies"] } else { &["dependencies", "devDependencies"] };
+    let optional = |n: &str| pkg["optionalDependencies"].get(n).is_some();
+    let names = groups.iter().filter_map(|k| pkg[*k].as_object()).flat_map(|o| o.keys());
+    names.filter(|n| !optional(n) && !dir.ancestors().take(4).any(|a| a.join("node_modules").join(n.as_str()).exists())).cloned().collect()
+}
+
 fn write_install_stamp(dir: &Path, stamp: &Path) {
     if let Some(lock) = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"]
         .iter()
@@ -235,6 +253,11 @@ fn write_install_stamp(dir: &Path, stamp: &Path) {
     {
         let _ = std::fs::write(stamp, format!("{:x}", Sha256::digest(&lock)));
     }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(a) == real(b)
 }
 
 /// 构建要用的环境：站点构建变量（钥匙串）。
@@ -362,9 +385,23 @@ pub async fn build_and_check(site: &Site, code: &Path, stamp: Option<&Path>, job
     let app = site.app_dir(code);
     let dir = app.as_path();
     let env = local_env(site, code, job);
+    // 依赖残缺：清掉，能从站点文件夹带就带，不能就在下面重装。站点文件夹里你自己装的那份不动
+    let own = site.source != "local" || !same_dir(Path::new(&site.local_dir), code);
+    let missing = if own { missing_deps(dir, &site.build.install) } else { Vec::new() };
+    if !missing.is_empty() {
+        job.line(&format!("依赖没装完整，缺 {}{}：清掉重新装", missing.iter().take(3).cloned().collect::<Vec<_>>().join("、"), if missing.len() > 3 { format!(" 等 {} 个包", missing.len()) } else { String::new() }));
+        crate::site_git::drop_deps(&dir.join("node_modules"));
+        if site.source == "local" && !site.local_dir.is_empty() {
+            crate::site_git::share_node_modules(Path::new(&site.local_dir), code);
+            // 站点文件夹里那份也不全：带过来没用，照样自己装
+            if !missing_deps(dir, &site.build.install).is_empty() {
+                crate::site_git::drop_deps(&dir.join("node_modules"));
+            }
+        }
+    }
     // 安装。没配安装命令的本地站（依赖是你自己装在站点文件夹里的）在 Pilot 自己的构建目录里构建、又带不上那份依赖（锁文件变了）时，按锁文件装一份
     let install = match site.build.install.trim() {
-        "" if stamp.is_some() && !dir.join("node_modules").exists() => crate::sites::install_cmd(dir),
+        "" if (stamp.is_some() || !missing.is_empty()) && !dir.join("node_modules").exists() => crate::sites::install_cmd(dir),
         "" => String::new(),
         c => c.to_string(),
     };
@@ -376,6 +413,9 @@ pub async fn build_and_check(site: &Site, code: &Path, stamp: Option<&Path>, job
         })?;
         if let Some(s) = stamp {
             write_install_stamp(dir, s);
+        }
+        if own && dir.join("node_modules").is_dir() {
+            let _ = std::fs::write(dir.join("node_modules").join(INSTALLED_MARK), "");
         }
         job.step("install", "ok", "");
     } else {
@@ -1588,5 +1628,30 @@ mod tests {
         assert!(!needs_install(d, Some(&stamp)));
         std::fs::write(d.join("package-lock.json"), "v2").unwrap();
         assert!(needs_install(d, Some(&stamp)));
+    }
+
+    #[test]
+    fn half_installed_packages_are_noticed() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("repo/site");
+        let put = |f: &str| { let p = d.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, "{}").unwrap(); };
+        put("package.json");
+        std::fs::write(d.join("package.json"), r#"{"dependencies":{"astro":"1","@astrojs/rss":"1"},"devDependencies":{"vitest":"1"},"optionalDependencies":{"fsevents":"1"}}"#).unwrap();
+        assert!(missing_deps(&d, "").is_empty(), "没装过的走正常安装");
+        // cexask：断网装到一半，只有 .pnpm
+        put("node_modules/.pnpm/lock.yaml");
+        assert_eq!(missing_deps(&d, "").len(), 3);
+        put("node_modules/astro/package.json");
+        put("node_modules/@astrojs/rss/package.json");
+        assert_eq!(missing_deps(&d, "npm ci"), vec!["vitest"]);
+        assert!(missing_deps(&d, "npm ci --omit=dev").is_empty());
+        // 提到上一层 node_modules 的也算有
+        put("../node_modules/vitest/package.json");
+        assert!(missing_deps(&d, "npm ci").is_empty());
+        // Pilot 自己装成功过的不再怀疑，免得每次重装
+        std::fs::remove_dir_all(d.join("node_modules/astro")).unwrap();
+        assert_eq!(missing_deps(&d, "npm ci"), vec!["astro"]);
+        put("node_modules/.pilot-installed");
+        assert!(missing_deps(&d, "npm ci").is_empty());
     }
 }

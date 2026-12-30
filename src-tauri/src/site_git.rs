@@ -389,8 +389,10 @@ pub async fn clean_ignored(worktree: &Path) -> Vec<String> {
             gone.push(rel.to_string());
         }
     }
-    if deps_linked(worktree) && std::fs::read_link(worktree.join("node_modules")).is_err() {
-        drop_content_caches(&worktree.join("node_modules"));
+    for app in std::iter::once(worktree.to_path_buf()).chain(nested_apps(worktree).iter().map(|r| worktree.join(r))) {
+        if deps_linked(&app) && std::fs::read_link(app.join("node_modules")).is_err() {
+            drop_content_caches(&app.join("node_modules"));
+        }
     }
     gone
 }
@@ -497,7 +499,40 @@ fn same_files(a: &Path, b: &Path, names: &[&str]) -> bool {
 /// 整个文件夹链过去的话，Astro 读好的文章存在 node_modules/.astro/data-store.json，同一个站同时有两处在构建
 /// （Pilot 在工作树里，你或别的 AI 在站点文件夹里）就会互相覆盖，把另一版的内容构建出来（dzsor 实测 59 个文件串了）。
 /// 每次用之前都调：已经挂好的跟着主检出补上新装的包、去掉没了的。
+/// 代码在子文件夹里的站（cexask 的 site/）依赖也在那里，一样要挂：没挂的话 AI 自己断网装，装到一半留下残缺的一份。
 pub fn share_node_modules(main: &Path, worktree: &Path) {
+    share_one(main, worktree);
+    for rel in nested_apps(main) {
+        if worktree.join(&rel).join("package.json").is_file() {
+            share_one(&main.join(&rel), &worktree.join(&rel));
+        }
+    }
+}
+
+/// 子文件夹里自己带锁文件的项目（最多往下两层）。没有自己的锁文件的是工作区里的子包，依赖跟着根目录走
+fn nested_apps(root: &Path) -> Vec<PathBuf> {
+    fn walk(root: &Path, rel: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(root.join(rel)).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // 不跟着软链接走
+            if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "dist" | "build" | "vendor") || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let (sub, dir) = (rel.join(&name), e.path());
+            if dir.join("package.json").is_file() && LOCKS.iter().any(|l| dir.join(l).is_file()) {
+                out.push(sub.clone());
+            }
+            if depth > 1 {
+                walk(root, &sub, depth - 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, Path::new(""), 2, &mut out);
+    out
+}
+
+fn share_one(main: &Path, worktree: &Path) {
     let src = main.join("node_modules");
     let dst = worktree.join("node_modules");
     let next = uses_next(worktree);
@@ -602,7 +637,7 @@ fn remove_link(p: &Path) -> std::io::Result<()> {
 }
 
 /// 拆掉工作树里挂着的依赖；只拆链接和自己的缓存，不顺着链接动主检出
-fn drop_deps(dst: &Path) -> bool {
+pub fn drop_deps(dst: &Path) -> bool {
     if std::fs::read_link(dst).is_ok() { remove_link(dst).is_ok() } else { std::fs::remove_dir_all(dst).is_ok() }
 }
 
@@ -631,6 +666,14 @@ fn uses_next(dir: &Path) -> bool {
 /// AI 在工作树里动了锁文件（装了包、升了版本）：拆掉共享的 node_modules，让构建按这份锁文件在工作树里重装，
 /// 不然检查用的还是主检出的旧依赖，结果不可信。返回拆没拆。
 pub fn unshare_node_modules_if_changed(worktree: &Path) -> bool {
+    let mut changed = unshare_one(worktree);
+    for rel in nested_apps(worktree) {
+        changed |= unshare_one(&worktree.join(rel));
+    }
+    changed
+}
+
+fn unshare_one(worktree: &Path) -> bool {
     let dst = worktree.join("node_modules");
     let Some(src) = shared_from(&dst) else { return false };
     let Some(main) = src.parent() else { return false };
@@ -1076,6 +1119,29 @@ mod tests {
         std::fs::remove_dir_all(&nm).unwrap();
         share_node_modules(&main, &wt);
         assert!(!w.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apps_in_a_subfolder_get_their_packages_too() {
+        // cexask：代码在 site/ 里
+        let t = tempfile::tempdir().unwrap();
+        let (main, wt) = (t.path().join("main"), t.path().join("wt"));
+        let put = |f: PathBuf, body: &str| { std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, body).unwrap(); };
+        for d in [&main, &wt] {
+            put(d.join("site/pnpm-lock.yaml"), "1");
+            put(d.join("site/package.json"), "{}");
+            // 工作区里的子包：没有自己的锁文件，不单独挂
+            put(d.join("packages/ui/package.json"), "{}");
+        }
+        put(main.join("site/node_modules/astro/index.js"), "astro");
+        put(main.join("packages/ui/node_modules/x/index.js"), "x");
+        share_node_modules(&main, &wt);
+        assert!(deps_linked(&wt.join("site")) && wt.join("site/node_modules/astro/index.js").is_file());
+        assert!(!wt.join("node_modules").exists() && !wt.join("packages/ui/node_modules").exists());
+        put(wt.join("site/pnpm-lock.yaml"), "2");
+        assert!(unshare_node_modules_if_changed(&wt) && !wt.join("site/node_modules").exists());
+        assert!(main.join("site/node_modules/astro/index.js").is_file());
     }
 
     #[tokio::test]
