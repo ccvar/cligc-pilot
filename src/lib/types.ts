@@ -530,6 +530,7 @@ export interface FleetTotals {
   channels: { key: string; sessions: number; engaged: number }[];
   /** 自然搜索按搜索引擎（GA4 会话），多的在前 */
   engines?: [string, number][];
+  engine_visits?: TotalMetric;
   ga_sites: number;
   channel_sites: number;
 }
