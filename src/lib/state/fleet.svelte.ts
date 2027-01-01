@@ -12,7 +12,7 @@ import { aiByName } from '$lib/aiNames';
 import { num } from '$lib/components/site/fmt';
 
 export type SiteFilter = 'all' | 'attention' | 'unsafe' | 'offline' | 'expiry' | 'failed' | 'links' | 'indexnow' | 'dataerr' | 'down' | 'proposed' | 'nodata';
-export type SiteSort = 'name' | 'updated' | 'clicks' | 'change' | 'pending' | 'users' | 'ai' | 'impr' | 'ctr' | 'indexed' | 'revenue';
+export type SiteSort = 'name' | 'updated' | 'clicks' | 'change' | 'pending' | 'users' | 'ai' | 'visits' | 'impr' | 'ctr' | 'indexed' | 'revenue';
 
 /** 点击比前 28 天跌了 20% 以上（且原来至少 20 次）算「流量下滑」。 */
 export function trafficDown(r: SiteRow): boolean {
@@ -29,13 +29,19 @@ export function win(r: SiteRow) {
   const s = r.summary;
   const w = s.wins?.[fleet.days];
   // clicks_base：算涨跌用的本段点击（只算前一段也有数据的来源）
-  if (w) return { users: w.users, users_prev: w.users_prev, clicks: w.clicks, clicks_prev: w.clicks_prev, clicks_base: w.clicks_base ?? w.clicks, impr: w.impressions, ai: w.ai ?? 0, ai_prev: w.ai_prev ?? 0, trend: w.trend };
-  return { users: s.users ?? 0, users_prev: s.users_prev ?? 0, clicks: s.search_clicks ?? s.gsc_clicks, clicks_prev: s.search_clicks_prev ?? s.gsc_clicks_prev, clicks_base: s.search_clicks ?? s.gsc_clicks, impr: s.search_impressions ?? s.gsc_impressions, ai: s.ai_sessions ?? 0, ai_prev: s.ai_sessions_prev ?? 0, trend: s.sessions_trend ?? [] };
+  if (w) return { users: w.users, users_prev: w.users_prev, clicks: w.clicks, clicks_prev: w.clicks_prev, clicks_base: w.clicks_base ?? w.clicks, impr: w.impressions, ai: w.ai ?? 0, ai_prev: w.ai_prev ?? 0, visits: w.search_visits ?? null, visits_prev: w.search_visits_prev ?? 0, trend: w.trend };
+  return { users: s.users ?? 0, users_prev: s.users_prev ?? 0, clicks: s.search_clicks ?? s.gsc_clicks, clicks_prev: s.search_clicks_prev ?? s.gsc_clicks_prev, clicks_base: s.search_clicks ?? s.gsc_clicks, impr: s.search_impressions ?? s.gsc_impressions, ai: s.ai_sessions ?? 0, ai_prev: s.ai_sessions_prev ?? 0, visits: null as number | null, visits_prev: 0, trend: s.sessions_trend ?? [] };
 }
 /** 悬停说明：从哪几家 AI 来的 */
 export function aiTip(r: SiteRow): string {
   const by = aiByName(r.summary.wins?.[fleet.days]?.ai_sources ?? []);
   return by.length ? by.slice(0, 8).map(([k, v]) => `${k} ${num(v)}`).join('\n') : `近 ${fleet.days} 天没有从 AI 点进来的访问`;
+}
+/** 悬停说明：从哪几家搜索引擎来的 */
+export function visitsTip(r: SiteRow): string {
+  const w = r.summary.wins?.[fleet.days], by = w?.engines ?? [];
+  if (w?.search_visits == null) return r.summary.ga4_end ? `近 ${fleet.days} 天的，下次同步数据后显示` : '没有 GA4 数据';
+  return by.length ? by.slice(0, 8).map(([k, v]) => `${k} ${num(v)}（${((v / w.search_visits!) * 100).toFixed(v / w.search_visits! < 0.1 ? 1 : 0)}%）`).join('\n') + (by.length > 8 ? `\n另有 ${by.length - 8} 家` : '') : `近 ${fleet.days} 天没有从搜索引擎点进来的访问`;
 }
 /** 悬停说明：Google、Bing 各自多少（没接或没数据的写明） */
 export function engineTip(r: SiteRow, k: 'clicks' | 'impr' | 'ctr'): string | null {
@@ -251,6 +257,7 @@ export function sortRows(rows: SiteRow[], sort: SiteSort, desc: boolean): SiteRo
           : sort === 'change' ? clicksChange(r)
             : sort === 'users' ? -win(r).users
               : sort === 'ai' ? -win(r).ai
+              : sort === 'visits' ? -(win(r).visits ?? -1)
               : sort === 'impr' ? -win(r).impr
                 : sort === 'ctr' ? -searchCtr(r)
                   : sort === 'indexed' ? -(r.summary.google_pages ?? 0)

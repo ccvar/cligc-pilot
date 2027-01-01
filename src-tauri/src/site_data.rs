@@ -235,6 +235,11 @@ pub fn engine_totals(rows: impl Iterator<Item = (String, f64)>) -> Vec<(String, 
     out
 }
 
+/// 近 28 天各搜索引擎带来的会话（按来源合计算）
+fn engines_28d(cache: &Path) -> Vec<(String, f64)> {
+    engine_totals(read_json::<Vec<GaRow>>(cache, "ga4_sources.json").into_iter().filter_map(|r| engine_of(&r.key).map(|e| (e, r.sessions))))
+}
+
 /// 按天 × 来源的明细合成按天 × 搜索引擎（只留自然搜索）
 fn by_engine(rows: &[GaRow]) -> Vec<GaRow> {
     let mut m: std::collections::BTreeMap<(String, String), f64> = Default::default();
@@ -748,6 +753,13 @@ pub struct Win {
     pub ai_prev: f64,
     #[serde(default)]
     pub ai_sources: Vec<(String, f64)>,
+    /// 从各搜索引擎点进来的会话（GA4），和按引擎的明细（多的在前）。None＝没有 GA4 数据，或升级后还没同步过
+    #[serde(default)]
+    pub search_visits: Option<f64>,
+    #[serde(default)]
+    pub search_visits_prev: f64,
+    #[serde(default)]
+    pub engines: Vec<(String, f64)>,
     #[serde(default)]
     pub trend: Vec<f64>,
 }
@@ -755,7 +767,7 @@ pub struct Win {
 /// 全部站点列表能选的统计时间段（天）
 pub const WIN_DAYS: [u32; 4] = [7, 14, 28, 90];
 
-pub const SUMMARY_V: u32 = 10;
+pub const SUMMARY_V: u32 = 11;
 
 /// 按天数据够不够覆盖「前一段」：最早一天要早于最新一天往前 2×days−1 天
 fn covers<T>(rows: &[T], date: impl Fn(&T) -> &str, days: i64) -> bool {
@@ -802,6 +814,7 @@ pub fn compute_summary(site_dir: &Path) -> Summary {
     let users = windows(&gad, |r| &r.key, |r| r.users, 28);
     let ai_rows: Vec<GaRow> = read_json(&dir, "ga4_ai.json");
     let ai = windows(&ai_rows, |r| &r.key, |r| r.sessions, 28);
+    let engine_rows: Option<Vec<GaRow>> = (!gad.is_empty() && dir.join("ga4_engines.json").is_file()).then(|| read_json(&dir, "ga4_engines.json"));
     let sessions = windows(&gad, |r| &r.key, |r| r.sessions, 28);
     let g = windows(&gsd, |r| &r.key, |r| r.clicks, 28);
     let steady = steady_clicks(&gsd);
@@ -856,7 +869,22 @@ pub fn compute_summary(site_dir: &Path) -> Summary {
                 let (gc, bc) = (covers(&gsd, |r| &r.key, d), covers(&bsd, |r| &r.key, d));
                 let (base, prev) = (if gc { g.0 } else { 0.0 } + if bc { b.0 } else { 0.0 }, if gc { g.1 } else { 0.0 } + if bc { b.1 } else { 0.0 });
                 let (ai, ai_prev, ai_sources) = ai_window(&ai_rows, gad.iter().map(|r| r.key.as_str()).max().unwrap_or_default(), d);
+                // 按天明细和 AI 访问一样算；升级后还没同步过的，近 28 天先用来源合计
+                let (search_visits, search_prev, engines) = match &engine_rows {
+                    Some(rows) => {
+                        let (now, prev, by) = ai_window(rows, gad.iter().map(|r| r.key.as_str()).max().unwrap_or_default(), d);
+                        (Some(now), prev, by)
+                    }
+                    None if n == 28 && !gad.is_empty() => {
+                        let by = engines_28d(&dir);
+                        (Some(by.iter().map(|x| x.1).sum()), 0.0, by)
+                    }
+                    None => (None, 0.0, Vec::new()),
+                };
                 let w = Win {
+                    search_visits,
+                    search_visits_prev: if d * 2 <= 80 && covers(&gad, |r| &r.key, d) { search_prev } else { 0.0 },
+                    engines,
                     users: u.0,
                     users_prev: if covers(&gad, |r| &r.key, d) { u.1 } else { 0.0 },
                     clicks: g.0 + b.0,
@@ -1080,7 +1108,7 @@ pub fn dashboard(site_dir: &Path) -> Dashboard {
         bing_crawl: read_json(&dir, "bing_crawl.json"),
         opportunities: read_json(&dir, "opportunities.json"),
         ga4_ai: read_json(&dir, "ga4_ai.json"),
-        ga4_engines: engine_totals(read_json::<Vec<GaRow>>(&dir, "ga4_sources.json").into_iter().filter_map(|r| engine_of(&r.key).map(|e| (e, r.sessions)))),
+        ga4_engines: engines_28d(&dir),
     }
 }
 
@@ -1203,6 +1231,28 @@ mod tests {
         let r = |k2: &str, n: f64| GaRow { key: "2026-12-01".into(), key2: k2.into(), sessions: n, ..Default::default() };
         let out = by_engine(&[r("sogou / organic", 2.0), r("m.sogou.com / referral", 3.0), r("google / organic", 9.0), r("(direct) / (none)", 1.0)]);
         assert_eq!(engine_totals(out.into_iter().map(|x| (x.key2, x.sessions))), [("Google".to_string(), 9.0), ("搜狗".to_string(), 5.0)]);
+    }
+
+    #[test]
+    fn the_site_list_gets_search_visits_even_before_the_next_sync() {
+        let t = tempfile::tempdir().unwrap();
+        let c = cache_dir(t.path());
+        std::fs::create_dir_all(&c).unwrap();
+        let day = |ago: i64| (chrono::NaiveDate::from_ymd_opt(2026, 12, 30).unwrap() - chrono::Duration::days(ago)).to_string();
+        let put = |f: &str, v: &Vec<GaRow>| std::fs::write(c.join(f), serde_json::to_vec(v).unwrap()).unwrap();
+        // 没有 GA4 数据：不知道，不是 0
+        assert!(compute_summary(t.path()).wins[&28].search_visits.is_none());
+        put("ga4_daily.json", &(0..100).map(|i| GaRow { key: day(i), sessions: 1.0, ..Default::default() }).collect());
+        put("ga4_sources.json", &vec![GaRow { key: "m.sogou.com / referral".into(), sessions: 5.0, ..Default::default() }]);
+        let w = compute_summary(t.path()).wins;
+        assert_eq!((w[&28].search_visits, w[&28].engines.clone()), (Some(5.0), vec![("搜狗".to_string(), 5.0)]));
+        assert!(w[&7].search_visits.is_none(), "不拿 28 天的数顶 7 天");
+        let r = |ago: i64, e: &str, n: f64| GaRow { key: day(ago), key2: e.into(), sessions: n, ..Default::default() };
+        put("ga4_engines.json", &vec![r(1, "搜狗", 2.0), r(2, "Bing", 3.0), r(9, "Bing", 4.0)]);
+        let w = compute_summary(t.path()).wins;
+        assert_eq!((w[&7].search_visits, w[&7].search_visits_prev), (Some(5.0), 4.0));
+        assert_eq!(w[&7].engines[0].0, "Bing");
+        assert_eq!((w[&90].search_visits, w[&90].search_visits_prev), (Some(9.0), 0.0));
     }
 
     #[test]

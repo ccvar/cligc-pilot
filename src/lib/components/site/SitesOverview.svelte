@@ -12,7 +12,7 @@
   import { startDrag } from '$lib/state/ui.svelte.js';
   import { openSite, openSiteImport, pendingDeploys, loadPendingDeploys, deployAllPending } from '$lib/state/sites.svelte.js';
   import { openSiteCreate, isMaking } from '$lib/state/siteCreate.svelte.js';
-  import { fleet, inPicks, applyFilter, sortRows, change, searchCtr, engineTip, aiTip, win, setDays, STAT_DAYS, syncAllData, checkAllHealth, loadPending, PAGE_SIZE, ISSUE_GROUPS, issueRows, ignoreIssues, dataErrors, noAccess, noAccessNames, type SiteSort } from '$lib/state/fleet.svelte.js';
+  import { fleet, inPicks, applyFilter, sortRows, change, searchCtr, engineTip, aiTip, visitsTip, win, setDays, STAT_DAYS, syncAllData, checkAllHealth, loadPending, PAGE_SIZE, ISSUE_GROUPS, issueRows, ignoreIssues, dataErrors, noAccess, noAccessNames, type SiteSort } from '$lib/state/fleet.svelte.js';
   import { STATUS_LABEL, KIND_LABEL } from '$lib/state/ops.svelte.js';
   import { AUTONOMY_LABEL, openManaged } from '$lib/state/managed.svelte.js';
   import { ago, full, num } from './fmt';
@@ -213,7 +213,7 @@
             <Icon name={privacy.on ? 'eye-off' : 'eye'} size={14} /><span><b>{privacy.on ? '关闭脱敏显示' : '脱敏显示'}</b><small>{privacy.on ? '正在遮住域名中间几位，点一下恢复' : '整个 Pilot 的域名只露头尾，方便截图分享；对话、代码、终端里的不遮'}</small></span>
           </button>
           <button role="menuitem" disabled={syncLeft > 0} onclick={() => { moreOpen = false; void syncAllData(); }}>
-            <Icon name="refresh" size={14} /><span><b>立即同步所有站点数据</b><small>{syncLeft ? `正在同步，还剩 ${syncLeft} 个站点` : `${fleet.sync.last_at ? `上次 ${ago(fleet.sync.last_at)}；` : ''}每天早上 7 点会自动同步`}</small></span>
+            <Icon name="refresh" size={14} /><span><b>立即同步所有站点数据</b><small>{syncLeft ? `正在同步，还剩 ${syncLeft} 个站点` : `${fleet.sync.last_at ? `上次 ${ago(fleet.sync.last_at)}；` : ''}每天早上 7 点、下午 3 点会自动同步`}</small></span>
           </button>
           <button role="menuitem" disabled={fleet.sync.health} onclick={() => { moreOpen = false; void checkAllHealth(); }}>
             <Icon name="activity" size={14} /><span><b>全部站点重新检查健康</b><small>{fleet.sync.health ? '正在检查…' : '在线情况、证书、域名、安全标记、推广链接'}</small></span>
@@ -245,9 +245,9 @@
               <th class="c-lvl">托管</th>
               <th class="num"><button class="th" onclick={() => sortBy('users')} data-tip="GA4 近 {D} 天用户（按天加总），下面是和前 {D} 天比"><GaMark size={11} />用户{arrow('users')}</button></th>
               <th class="num c-ai"><button class="th" onclick={() => sortBy('ai')} data-tip="近 {D} 天从 ChatGPT、Gemini 等 AI 点进来的会话（GA4），下面是和前 {D} 天比"><GaMark size={11} />AI 访问{arrow('ai')}</button></th>
+              <th class="num c-ai"><button class="th" onclick={() => sortBy('visits')} data-tip={`近 ${D} 天从搜狗、百度、Google、Bing 等所有搜索引擎点进来的会话（GA4），下面是和前 ${D} 天比\n和「搜索点击」口径不同：那个是 Google、Bing 后台记的点击，不含别的搜索引擎`}><GaMark size={11} />搜索访问{arrow('visits')}</button></th>
               <th class="num"><button class="th" onclick={() => sortBy('clicks')} data-tip="Google + Bing 近 {D} 天搜索点击，下面是和前 {D} 天比"><GscMark size={11} /><BingMark size={11} />搜索点击{arrow('clicks')}</button></th>
-              <th class="num c-impr"><button class="th" onclick={() => sortBy('impr')} data-tip="Google + Bing 近 {D} 天展示"><GscMark size={11} /><BingMark size={11} />展示{arrow('impr')}</button></th>
-              <th class="num c-impr"><button class="th" onclick={() => sortBy('ctr')} data-tip="Google + Bing 近 {D} 天点击率"><GscMark size={11} /><BingMark size={11} />点击率{arrow('ctr')}</button></th>
+              <th class="num c-impr"><button class="th" onclick={() => sortBy('impr')} data-tip="Google + Bing 近 {D} 天展示，下面是点击率；点一下按展示排序"><GscMark size={11} /><BingMark size={11} />展示{arrow('impr')}</button><span class="th-sep">/</span><button class="th" onclick={() => sortBy('ctr')} data-tip="Google + Bing 近 {D} 天点击率；点一下按点击率排序">点击率{arrow('ctr')}</button></th>
               <th class="num c-idx"><button class="th" onclick={() => sortBy('indexed')} data-tip={'Google：近 28 天有展示的页面 / 站点地图提交的网址（Search Console 接口不再给收录数，用有展示的页面近似）\nBing：索引里的网址数'}><GscMark size={11} /><BingMark size={11} />已编入{arrow('indexed')}</button></th>
               <th class="c-trend"><span class="th-l"><GaMark size={11} />会话趋势</span></th>
               {#if showRev}<th class="num c-rev"><button class="th" onclick={() => sortBy('revenue')} data-tip="这个月的收益（AdSense + 手动记的，美元），下面是本月 AI 花费">本月收益{arrow('revenue')}</button></th>{/if}
@@ -267,13 +267,13 @@
                     {@const w = win(r)}
                     <td class="num"><span class="v">{n(w.users)}</span>{@render delta(w.users, w.users_prev)}</td>
                     <td class="num c-ai"><span class="v" data-tip={aiTip(r)}>{n(w.ai)}</span>{#if w.ai}{@render delta(w.ai, w.ai_prev)}{/if}</td>
+                    <td class="num c-ai"><span class="v" data-tip={visitsTip(r)}>{w.visits === null ? '—' : n(w.visits)}</span>{#if w.visits}{@render delta(w.visits, w.visits_prev)}{/if}</td>
                     {#if r.has_gsc && !sm.gsc_days && !w.clicks && !w.impr}
                       <!-- 接了 Search Console 但一天数据都没有：多半是新验证的站，Google 还没出数据 -->
-                      <td class="num nodata" data-tip="Search Console 还没出数据：新验证的站一般要等几天才有">Google 还没数据</td><td class="num c-impr nodata">—</td><td class="num c-impr nodata">—</td>
+                      <td class="num nodata" data-tip="Search Console 还没出数据：新验证的站一般要等几天才有">Google 还没数据</td><td class="num c-impr nodata">—</td>
                     {:else}
                       <td class="num"><span class="v" data-tip={engineTip(r, 'clicks')}>{n(w.clicks)}</span>{@render delta(w.clicks_base, w.clicks_prev)}</td>
-                      <td class="num c-impr"><span class="v" data-tip={engineTip(r, 'impr')}>{n(w.impr)}</span></td>
-                      <td class="num c-impr"><span class="v" data-tip={engineTip(r, 'ctr')}>{w.impr > 0 ? `${(searchCtr(r) * 100).toFixed(1)}%` : '—'}</span></td>
+                      <td class="num c-impr"><span class="v" data-tip={engineTip(r, 'impr')}>{n(w.impr)}</span>{#if w.impr > 0}<small class="ctr" data-tip={engineTip(r, 'ctr')}>{(searchCtr(r) * 100).toFixed(1)}%</small>{/if}</td>
                     {/if}
                     <td class="num c-idx"><span class="v">{sm.google_pages ?? 0}{#if sm.sitemap_urls}<span class="of">/{n(sm.sitemap_urls)}</span>{/if}</span>{#if sm.bing_indexed}<small class="bi"><BingMark size={10} />{n(sm.bing_indexed)}</small>{/if}</td>
                     <td class="c-trend">{@render spark(w.trend)}</td>
@@ -285,7 +285,7 @@
                       {:else if dataErrors(r).length}<span class="err-t" data-tip={dataErrors(r).join('\n')}>没拉到数据</span>
                       {:else if noAccess(r).length}<span data-tip={noAccess(r).join('\n')}>{noAccessNames(r).join('、')} 没接入</span>
                       {:else}<span data-tip="每天早上 7 点、下午 3 点自动同步，也可以点右上角 ⋯ 立即同步">还没拉到数据</span>{/if}
-                    </td><td class="c-ai"></td><td class="c-impr"></td><td class="c-impr"></td><td class="c-idx"></td><td class="c-trend"></td>
+                    </td><td class="c-ai"></td><td class="c-ai"></td><td class="c-impr"></td><td class="c-idx"></td><td class="c-trend"></td>
                   {/if}
                   {#if showRev}<td class="num c-rev">{#if r.money?.tracked}<span class="v" data-tip={revTip(r)}>{usd(r.money.month)}</span>{#if (r.cost_month_usd ?? 0) >= 0.01}<small class="ai">AI {usd(r.cost_month_usd ?? 0)}</small>{/if}{:else}<span class="faint">—</span>{/if}</td>{/if}
                   <td class="faint when c-when"><span data-tip={r.updated_at ? `${full(r.updated_at)}\n${r.updated_by}` : '还没有更新记录'}>{when(r.updated_at)}</span></td>
@@ -444,7 +444,9 @@
   td.num .v { display: block; font-variant-numeric: tabular-nums; }
   .dl { display: block; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .of { color: var(--faint); font-weight: 400; }
+  .ctr { display: block; font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; }
   .bi { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--dim); }
+  .th-sep { margin: 0 4px; color: var(--faint); }
   .c-trend { width: 96px; }
   .spark { display: block; }
   .gh { display: inline-flex; align-items: center; border: 0; background: none; padding: 0; color: var(--faint); cursor: pointer; }
