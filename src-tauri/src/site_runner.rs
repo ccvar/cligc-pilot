@@ -1104,8 +1104,9 @@ pub fn start_with_pick(ctx: Ctx, site_id: &str, task: &str, trigger: &str, item_
             );
         }
         if let Err(e) = &r {
-            // 额度用完停下的到点自动接着做，不提醒
-            if trigger == "schedule" && !e.contains(site_ops::AI_LIMIT) {
+            // 额度用完停下的到点自动接着做、网络问题没上线的过半小时自己再试，都不提醒（几个小时还没好才提醒）
+            let quiet = ship_network(e) && site_ops::load_queue(&ctx.site_dir(&site.id)).iter().any(|i| stuck_unshipped(i) && i.ship_quiet_until > now());
+            if trigger == "schedule" && !e.contains(site_ops::AI_LIMIT) && !quiet {
                 ctx.notify_failure(&format!("{} · {}失败", site.name, task_label(&task)), &brief(e));
             }
         }
@@ -4490,9 +4491,7 @@ async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: boo
                 None => pull_latest(site, &main, job, pull).await.err(),
             };
             if let Some(e) = blocked {
-                let note = unshipped_note(ctx, site, &e);
-                let _ = site_ops::update_item(&site_dir, item_id, now(), |x| x.note = note);
-                ctx.emit_queue(&site.id);
+                mark_unshipped(ctx, site, &[item_id], &e);
                 return Err(e);
             }
         }
@@ -4508,10 +4507,7 @@ async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: boo
             Ok(sh) => sh,
             Err(e) if e.starts_with(crate::site_verify::HARD_PREFIX) => return on_verify_failed(ctx, site, job, item_id, &e).await,
             Err(e) => {
-                // 记下这次的时间：调度隔半小时再试，不是每一轮都试
-                let note = unshipped_note(ctx, site, &e);
-                let _ = site_ops::update_item(&site_dir, item_id, now(), |x| x.note = note);
-                ctx.emit_queue(&site.id);
+                mark_unshipped(ctx, site, &[item_id], &e);
                 let stuck: Vec<QueueItem> = std::iter::once(item.clone()).chain(ride.iter().cloned()).collect();
                 return match repair_main(ctx, site, job, &stuck, &e).await {
                     Some(m) if shipped_now(ctx, site, item_id) => Ok(format!("上线卡在本地的检查上（{}）；{m}", brief(&e))),
@@ -4580,9 +4576,7 @@ async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: boo
         Ok(sh) => sh,
         Err(e) if e.starts_with(crate::site_verify::HARD_PREFIX) => return on_verify_failed(ctx, site, job, item_id, &e).await,
         Err(e) => {
-            let note = unshipped_note(ctx, site, &e);
-            let _ = site_ops::update_item(&site_dir, item_id, now(), |x| x.note = note);
-            ctx.emit_queue(&site.id);
+            mark_unshipped(ctx, site, &[item_id], &e);
             let stuck: Vec<QueueItem> = std::iter::once(item.clone()).chain(ride.iter().cloned()).collect();
             return match repair_main(ctx, site, job, &stuck, &e).await {
                 Some(m) if shipped_now(ctx, site, item_id) => Ok(format!("上线卡在本地的检查上（{}）；{m}", brief(&e))),
@@ -4682,13 +4676,35 @@ async fn merge_item(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, pull: P
     }
 }
 
-/// 合并了、上线没完成的条目写什么。网络问题写人话，托管中的站点会自己再试（见调度循环），不用你动手。
-fn unshipped_note(ctx: &Ctx, site: &Site, e: &str) -> String {
-    let retries = [crate::site_deploy::UPLOAD_NETWORK, crate::site_git::PUSH_NETWORK, GITHUB_OFFLINE].iter().any(|p| e.starts_with(p)) && {
+/// 网络问题没上线的，多久以后还没好才叫你
+const SHIP_QUIET: u64 = 3 * 3600;
+
+/// 上线没完成是不是网络问题：过一阵再试多半就好，和改动本身无关
+fn ship_network(e: &str) -> bool {
+    [crate::site_deploy::SERVER_OFFLINE, crate::site_deploy::UPLOAD_NETWORK, crate::site_git::PUSH_NETWORK, GITHUB_OFFLINE].iter().any(|p| e.starts_with(p))
+}
+
+/// 合并了、上线没完成：记下原因。网络问题写人话，托管中的站点会自己再试（见调度循环），先不叫你。
+/// 顺便记下这次的时间：调度隔半小时再试，不是每一轮都试
+fn mark_unshipped(ctx: &Ctx, site: &Site, ids: &[&str], e: &str) {
+    let retries = ship_network(e) && {
         let cfg = crate::managed::load(&ctx.state().data_dir);
         !cfg.paused && cfg.group_of(&site.id).is_some_and(|g| g.active_for(&site.id))
     };
-    format!("已合并进主分支，上线没完成：{e}{}", if retries { "。Pilot 约半小时后会自动再试，也可以现在点「重新上线」" } else { "" })
+    for id in ids {
+        let _ = site_ops::update_item(&ctx.site_dir(&site.id), id, now(), |x| set_unshipped(x, e, retries, now()));
+    }
+    ctx.emit_queue(&site.id);
+}
+
+fn set_unshipped(x: &mut QueueItem, e: &str, retries: bool, now: u64) {
+    x.note = format!("已合并进主分支，上线没完成：{e}{}", if retries { "。Pilot 约半小时后会自动再试，也可以现在点「重新上线」" } else { "" });
+    // 从第一次连不上算起，后面再失败不往后推；换成别的原因就马上叫你
+    x.ship_quiet_until = match (retries, x.ship_quiet_until) {
+        (false, _) => 0,
+        (true, 0) => now + SHIP_QUIET,
+        (true, t) => t,
+    };
 }
 
 /// 「修好主分支上线失败」的任务（见 repair_main）
@@ -4911,6 +4927,7 @@ async fn mark_merged(ctx: &Ctx, site: &Site, item: &QueueItem, merge_sha: &str, 
     let merged = site_ops::update_item(&site_dir, &item.id, now(), |i| {
         i.status = "merged".into();
         i.merge_sha = merge_sha.to_string();
+        i.ship_quiet_until = 0;
         i.auto = auto;
         // 合进去了，之前「文件夹没准备好」的说明就过时了
         if i.note.contains(LOCAL_NOT_READY) {
@@ -5046,11 +5063,7 @@ pub async fn accept_many(ctx: &Ctx, site: &Site, job: &Job, ids: &str) -> Result
             Err(format!("{e}。已把这次合并的 {} 条全部回退", merged.len()))
         }
         Err(e) => {
-            let note = unshipped_note(ctx, site, &e);
-            for (i, _) in &merged {
-                let _ = site_ops::update_item(&site_dir, &i.id, now(), |x| x.note = note.clone());
-            }
-            ctx.emit_queue(&site.id);
+            mark_unshipped(ctx, site, &merged.iter().map(|(i, _)| i.id.as_str()).collect::<Vec<_>>(), &e);
             let stuck: Vec<QueueItem> = merged.iter().map(|(i, _)| i.clone()).chain(ride.iter().cloned()).collect();
             match repair_main(ctx, site, job, &stuck, &e).await {
                 Some(m) if merged.iter().all(|(i, _)| shipped_now(ctx, site, &i.id)) => Ok(format!("{} 条上线时卡在本地的检查上（{}）；{m}{skip_note}", merged.len(), brief(&e))),
@@ -7064,6 +7077,32 @@ mod failure_notice_tests {
         assert!(reship_due(&waiting, 1001), "文件夹好了就接着上线");
         assert!(site_ops::deploy_stuck(&waiting), "还算上线没完成，留在「需要你」");
         assert!(!reship_due(&QueueItem { deployed_at: 5, ..item.clone() }, 9999) && !reship_due(&QueueItem { merge_sha: String::new(), ..item }, 9999));
+    }
+
+    #[test]
+    fn an_unreachable_server_is_retried_quietly_for_a_few_hours() {
+        let t = crate::now_secs();
+        let off = format!("{} 1.2.3.4（x）", crate::site_deploy::SERVER_OFFLINE);
+        assert!(ship_network(&off) && !ship_network("发布失败：退出码 1"));
+        let mut i = QueueItem { status: "merged".into(), merge_sha: "abc".into(), ..Default::default() };
+        set_unshipped(&mut i, &off, true, t);
+        assert!(!site_ops::deploy_stuck(&i) && !site_ops::needs_you(&i) && !failed_for_you(&i, &off));
+        assert!(i.note.contains("自动再试"));
+        i.updated_at = t;
+        assert!(reship_due(&i, t + 1801), "安静归安静，照样会再试");
+        let first = i.ship_quiet_until;
+        set_unshipped(&mut i, &off, true, t + 1800);
+        assert_eq!(i.ship_quiet_until, first, "再失败不往后推");
+        let mut late = i.clone();
+        set_unshipped(&mut late, &off, true, t);
+        late.ship_quiet_until = t - 1;
+        assert!(site_ops::needs_you(&late), "几个小时还没好就叫你");
+        // 换成别的原因、或者没有托管会去再试：马上叫你
+        set_unshipped(&mut i, "发布失败：退出码 1", false, t);
+        assert!(site_ops::needs_you(&i));
+        i.ship_quiet_until = 0;
+        set_unshipped(&mut i, &off, false, t);
+        assert!(site_ops::needs_you(&i) && !i.note.contains("自动再试"));
     }
 
     #[test]

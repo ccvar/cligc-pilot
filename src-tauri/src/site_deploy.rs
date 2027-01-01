@@ -567,6 +567,8 @@ mod routes_failure_tests {
 /// 用 wrangler 上传构建产物。返回部署地址。
 /// 上传重试后还是连不上 Cloudflare 时，错误以这个开头
 pub const UPLOAD_NETWORK: &str = "上传失败：连不上 Cloudflare";
+/// 发布脚本自始至终没登录上服务器（重连过还是不行）时，错误以这个开头：线上没动过
+pub const SERVER_OFFLINE: &str = "暂时连不上服务器";
 
 /// 这次失败是网络抖动（再试一次多半就好），不是配置、权限这类再试也没用的问题。
 fn network_blip(e: &str) -> bool {
@@ -1174,6 +1176,9 @@ async fn deploy_vps(site: &Site, conns: &ConnStore, site_dir: &Path, job: &Job, 
     remove_lent_config(&dir, &lent);
     result.map_err(|e| {
         job.step("upload", "failed", "");
+        if let Some(why) = shim.never_connected() {
+            return format!("{SERVER_OFFLINE} {}（{why}；重连了 2 次也没成功），线上还是原来的样子", ssh.ssh_host);
+        }
         match missing_args(&site.deploy.command, &e) {
             Some(full) => format!("发布失败：发布命令少了参数。脚本的用法是「{full}」，现在设的是「{}」。改好发布命令再重新上线（脚本的完整输出见日志）", site.deploy.command.trim()),
             None => format!("发布失败：{e}"),

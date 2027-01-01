@@ -806,6 +806,9 @@ pub struct QueueItem {
     /// 上次失败的原因，重做时交给 AI。
     #[serde(default)]
     pub retry_note: String,
+    /// 合并了、因为网络问题没上线，托管会自己再试：这个时间之前不叫你处理（从第一次连不上算起，见 SHIP_QUIET）
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ship_quiet_until: u64,
     /// 托管方案自动重试过一次（中断、环境问题这类失败放回排队过）：再失败就留给你
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_retried: bool,
@@ -850,9 +853,10 @@ pub fn env_blocked(i: &QueueItem) -> bool {
     i.status == "failed" && i.note.starts_with(ENV_BLOCKED)
 }
 
-/// 已经合并进主分支、上线那一步失败的（发布命令不对、上传失败…）：不显示的话改动就悄悄躺在主分支里没上线
+/// 已经合并进主分支、上线那一步失败的（发布命令不对、上传失败…）：不显示的话改动就悄悄躺在主分支里没上线。
+/// 网络问题 Pilot 会自己再试，几个小时还没好才叫你（见 ship_quiet_until）
 pub fn deploy_stuck(i: &QueueItem) -> bool {
-    i.status == "merged" && i.deployed_at == 0 && i.note.starts_with("已合并进主分支，上线没完成")
+    i.status == "merged" && i.deployed_at == 0 && i.note.starts_with("已合并进主分支，上线没完成") && i.ship_quiet_until <= crate::now_secs()
 }
 
 fn is_zero_u64(v: &u64) -> bool {

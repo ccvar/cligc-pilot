@@ -435,6 +435,8 @@ export interface OpsItem {
   quality?: PageQuality[];
   merge_sha: string;
   deployed_at: number;
+  /** 因为网络问题没上线、托管会自己再试：这个时间（秒）之前不用你处理 */
+  ship_quiet_until?: number;
   review: string;
   review_note: string;
   note: string;

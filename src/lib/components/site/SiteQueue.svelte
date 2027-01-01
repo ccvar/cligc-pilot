@@ -37,9 +37,11 @@
   // 合并了但上线没完成的：还没上线，要你改好问题后「重新上线」
   const unshipped = (i: OpsItem) => i.status === 'merged' && !i.deployed_at && site.deploy.mode !== 'none';
   // 要你动手的：改好等你确认、失败、上线没完成、上线了但验收有待核对
-  const needOf = (i: OpsItem) => i.status === 'proposed' || i.status === 'failed' || unshipped(i) || (i.status === 'deployed' && !!i.attention);
+  // 网络问题没上线、Pilot 过半小时自己会再试的：先不算要你处理，和 AI 在做的放一起
+  const retrying = (i: OpsItem) => unshipped(i) && (i.ship_quiet_until ?? 0) > Date.now() / 1000;
+  const needOf = (i: OpsItem) => i.status === 'proposed' || i.status === 'failed' || (unshipped(i) && !retrying(i)) || (i.status === 'deployed' && !!i.attention);
   const inGroup = (i: OpsItem, k: 'todo' | 'live' | 'closed') =>
-    k === 'todo' ? needOf(i) || i.status === 'working' || i.status === 'open' : !needOf(i) && (groups[k] as readonly string[]).includes(i.status);
+    k === 'todo' ? needOf(i) || retrying(i) || i.status === 'working' || i.status === 'open' : !needOf(i) && !retrying(i) && (groups[k] as readonly string[]).includes(i.status);
   // 这一批交给 AI 的（按顺序）：还没轮到的放在「AI 处理中」里写排第几，不混在机会里
   const batchIds = $derived(job?.status === 'running' && job.kind === 'ops:batch' ? (ops.batch[site.id] ?? []) : []);
   const queued = (i: OpsItem) => i.status === 'open' && batchIds.includes(i.id);
@@ -47,7 +49,7 @@
   // 站点自己构建不过卡住的（改动前的代码也过不了，不是 AI 改坏的）：上面说一次原因，修好后 Pilot 自动接着检查
   const ENV_BLOCKED = '站点自己的构建 / 检查没通过，和这次改动无关：';
   const envItems = $derived(all.filter((i) => i.status === 'failed' && i.note?.startsWith(ENV_BLOCKED)));
-  const runningItems = $derived([...all.filter((i) => i.status === 'working'), ...batchIds.map((id) => all.find((i) => i.id === id)).filter((i): i is OpsItem => !!i && queued(i))]);
+  const runningItems = $derived([...all.filter((i) => i.status === 'working' || retrying(i)), ...batchIds.map((id) => all.find((i) => i.id === id)).filter((i): i is OpsItem => !!i && queued(i))]);
   const openItems = $derived(all.filter((i) => i.status === 'open' && !queued(i)));
   const shown = $derived(filter === 'todo' ? [] : all.filter((i) => inGroup(i, filter)));
   // 这一栏空了，但刚处理的条目只是挪到了别的栏（已经好了自动关掉去了「已上线」…）：
@@ -309,7 +311,7 @@
         {#if pick}<input class="pick" type="checkbox" checked={picked.has(i.id)} onchange={() => togglePick(i.id)} aria-label="选中这一条" />{/if}
         {#if foldable}<button class="fold" class:open={!folded(i)} onclick={() => flipFold(i.id)} aria-label={folded(i) ? '展开' : '收起'} aria-expanded={!folded(i)}><svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.5 3L7.5 6L4.5 9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg></button>{/if}
         {#if queued(i)}<span class="pill run" data-tip="这一批交给 AI 的，前面的改完就轮到它">排队中 · 第 {batchIds.indexOf(i.id) + 1}/{batchIds.length} 条</span>
-        {:else if i.status === 'deployed' && i.attention}<span class="pill warn">已上线 · 待核对</span>{:else if unshipped(i)}<span class="pill warn">已合并 · 没上线</span>{:else}<span class="pill {tone(i.status)}">{#if i.status === 'working'}<span class="spin"></span>{/if}{STATUS_LABEL[i.status] ?? i.status}</span>{/if}
+        {:else if i.status === 'deployed' && i.attention}<span class="pill warn">已上线 · 待核对</span>{:else if retrying(i)}<span class="pill run" data-tip="网络问题没上线，Pilot 约半小时试一次；3 小时还没好会挪到「需要你处理」">等着自动重新上线</span>{:else if unshipped(i)}<span class="pill warn">已合并 · 没上线</span>{:else}<span class="pill {tone(i.status)}">{#if i.status === 'working'}<span class="spin"></span>{/if}{STATUS_LABEL[i.status] ?? i.status}</span>{/if}
         {#if foldable}<button class="it-title as-btn" title={i.opp.title} onclick={() => flipFold(i.id)}>{i.opp.title}</button>{:else}<b class="it-title" title={i.opp.title}>{i.opp.title}</b>{/if}
         {#if targetOf(i)}<button class="it-url mono" onclick={() => openUrl(targetOf(i))} data-tip={`在浏览器打开：${targetOf(i)}`}><span>{shortPath(targetOf(i))}</span><Icon name="external" size={11} /></button>{/if}
         <span class="grow"></span>
