@@ -51,7 +51,7 @@
       tip: `各站 GA4 用户按天加总，同一个人看了两个站会算两次。\n有互动的会话：停留超过 10 秒、看了两页以上或触发关键事件，更接近真人访问（共 ${num(t.sessions)} 次会话）` },
     { k: 'clicks', l: '搜索点击', m: t.clicks, end: t.search_end, src: 'search', color: '#1a9a72',
       sub: `Google + Bing 后台${t.impressions.now ? ` · 点击率 ${((t.clicks.now / t.impressions.now) * 100).toFixed(1)}%` : ''}`, tip: `Google ${num(t.google_clicks)}${rate(t.google_clicks, t.google_impressions)}\nBing ${num(t.clicks.now - t.google_clicks)}${rate(t.clicks.now - t.google_clicks, t.impressions.now - t.google_impressions)}` },
-    { k: 'impr', l: '搜索曝光', m: t.impressions, end: t.search_end, src: 'search', color: '',
+    { k: 'impr', l: '搜索曝光', m: t.impressions, end: t.search_end, src: 'search', color: '#2f7fd6',
       sub: '', tip: `Google ${num(t.google_impressions)}\nBing ${num(t.impressions.now - t.google_impressions)}` },
     { k: 'eng', l: '搜索引擎带来的访问', m: t.engine_visits ?? { now: 0, base: 0, prev: 0, trend: [] }, end: t.ga_end, src: 'ga', color: '#2f7fd6',
       sub: 'GA4 会话', tip: `从搜索引擎点进来的会话，GA4 记的，和 Google、Bing 后台的点击口径不同${engineLines ? `\n${engineLines}` : ''}` },
@@ -85,6 +85,20 @@
 {#snippet marks(src: string)}{#if src === 'ga'}<GaMark size={11} />{:else}<GscMark size={11} /><BingMark size={11} />{/if}{/snippet}
 {#snippet delta(m: TotalMetric)}{@const d = growth(m)}{#if d !== null}<span class="fs-d" class:up={d > 0} class:down={d < 0}>{gtext(d)}</span>{/if}{/snippet}
 
+<!-- 走势线。同一张卡片里的两条用同一个 hover 键：移到哪条上，两条都标出同一天 -->
+{#snippet spark(c: (typeof cells)[number], key: string)}
+  {@const p = pts(c.m.trend)}
+  {@const h = hover?.k === key && hover.i < p.length ? hover.i : -1}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="fs-p" onpointermove={(e) => move(e, key, p.length)} onpointerleave={() => (hover = null)}>
+    <svg viewBox="0 0 100 {H}" preserveAspectRatio="none" aria-hidden="true">
+      <polygon points="0,{H} {p.join(' ')} 100,{H}" fill={c.color} fill-opacity=".08" />
+      <polyline points={p.join(' ')} fill="none" stroke={c.color} stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+    </svg>
+    {#if h >= 0}{@const [x, y] = p[h].split(',')}<i class="fs-dot" style="left:{x}%;top:{y}px;background:{c.color}"></i>{/if}
+  </div>
+{/snippet}
+
 {#if t && any}
   <section class="card fs" class:fold={summaryFold.on} aria-label="{rows.length} 个站点近 {t.days} 天汇总">
     {#if summaryFold.on}
@@ -117,15 +131,11 @@
             <div class="fs-h"><span data-tip={cellTip(c)}>{c.l}</span>{@render delta(c.m)}</div>
             <b class="fs-n"><span data-tip={cellTip(c)}>{num(c.m.now)}</span></b>
             {/if}
-            <div class="fs-s" data-tip={h >= 0 ? null : cellTip(c)}>{@render marks(c.src)}<span>{#if h >= 0}{md(Date.parse(c.end) - (p.length - 1 - h) * DAY)} <b>{num(c.m.trend[h])}</b>{#if c.k === 'clicks'}{' '}点击 · <b>{num(t.impressions.trend[h] ?? 0)}</b> 曝光{/if}{:else}{c.sub}{/if}</span></div>
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div class="fs-p" onpointermove={(e) => move(e, c.k, p.length)} onpointerleave={() => (hover = null)}>
-              <svg viewBox="0 0 100 {H}" preserveAspectRatio="none" aria-hidden="true">
-                <polygon points="0,{H} {p.join(' ')} 100,{H}" fill={c.color} fill-opacity=".08" />
-                <polyline points={p.join(' ')} fill="none" stroke={c.color} stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />
-              </svg>
-              {#if h >= 0}{@const [x, y] = p[h].split(',')}<i class="fs-dot" style="left:{x}%;top:{y}px;background:{c.color}"></i>{/if}
-            </div>
+            <div class="fs-s" data-tip={h >= 0 ? null : cellTip(c)}>{@render marks(c.src)}<span>{#if h >= 0}{md(Date.parse(c.end) - (p.length - 1 - h) * DAY)} {#if c.k === 'clicks'}{@const iv = t.impressions.trend[h] ?? 0}点击 <b>{num(c.m.trend[h])}</b> · 曝光 <b>{num(iv)}</b>{iv ? ` · ${((c.m.trend[h] / iv) * 100).toFixed(1)}%` : ''}{:else}<b>{num(c.m.trend[h])}</b>{/if}{:else}{c.sub}{/if}</span></div>
+            {#if c.k === 'clicks'}
+              {@const im = cells.find((x) => x.k === 'impr')!}
+              <div class="fs-two">{@render spark(c, 'clicks')}{@render spark(im, 'clicks')}</div>
+            {:else}{@render spark(c, c.k)}{/if}
           </div>
           {/if}
         {/each}
@@ -160,7 +170,7 @@
   .fs-s { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--faint); white-space: nowrap; min-width: 0; }
   .fs-s span { overflow: hidden; text-overflow: ellipsis; }
   .fs-s b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
-  .fs-two { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .fs-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
   .fs-e { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 18px; }
   .fs-bars { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 3px 8px; align-items: center; align-content: start; padding-top: 6px; font-size: 11px; color: var(--dim); white-space: nowrap; }
   .fs-bars i { display: block; height: 6px; border-radius: 2px; }
