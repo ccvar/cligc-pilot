@@ -37,13 +37,19 @@
     return sum > 0 && sum >= (t?.channels.find((c) => c.key === 'search')?.sessions ?? 0) * 0.9 ? { list, sum } : null;
   });
   const engineLines = $derived(engines ? engines.list.slice(0, 10).map(([k, v]) => `${k} ${num(v)}（${pct(v / engines.sum)}%）`).join('\n') + (engines.list.length > 10 ? `\n另有 ${engines.list.length - 10} 家` : '') : '');
-  // 卡片上的横条：前三家 + 其他
+  // 卡片上的圆环：前三家 + 其他
   const engineBars = $derived.by(() => {
     if (!engines) return [];
     const top = engines.list.slice(0, 3), rest = engines.sum - top.reduce((a, [, v]) => a + v, 0);
     return [...top.map(([l, v]) => ({ l, v, rest: false })), ...(rest > 0 ? [engines.list.length === 4 ? { l: engines.list[3][0], v: rest, rest: false } : { l: '其他', v: rest, rest: true }] : [])];
   });
-  const barMax = $derived(Math.max(1, ...engineBars.map((b) => b.v)));
+  // 都是搜索，用同一种蓝由深到浅；其他用灰
+  const ENG = ['#1f5fae', '#5b9fe6', '#a9cdf3', '#c9c5bb'];
+  // 圆环每段：从哪开始、多长（周长按 100 算），段与段之间留一点缝
+  const ring = $derived.by(() => {
+    let at = 0;
+    return engineBars.map((b, i) => { const len = engines ? (b.v / engines.sum) * 100 : 0, seg = { ...b, at, len: Math.max(0.6, len - (engineBars.length > 1 ? 1.4 : 0)), c: b.rest ? ENG[3] : ENG[i] ?? ENG[3] }; at += len; return seg; });
+  });
   const rate = (c: number, i: number) => (i > 0 ? `（点击率 ${((c / i) * 100).toFixed(1)}%）` : '');
   const cells = $derived(t ? [
     { k: 'users', l: '用户', m: t.users, end: t.ga_end, src: 'ga', color: '#7a6bd8',
@@ -118,7 +124,10 @@
             {#if engines}
               <div class="fs-e">
                 <div><b class="fs-n"><span data-tip={cellTip(c)}>{num(engines.sum)}</span></b><div class="fs-s" data-tip={cellTip(c)}>{@render marks(c.src)}<span>{c.sub}</span></div></div>
-                <div class="fs-bars" data-tip={engineLines}>{#each engineBars as b (b.l)}<span>{b.l}</span><i><i class:rest={b.rest} style="width:{(b.v / barMax) * 100}%"></i></i><span>{pct(b.v / engines.sum)}%</span>{/each}</div>
+                <div class="fs-pie" data-tip={engineLines}>
+                  <svg viewBox="0 0 42 42" role="img" aria-label={engineLines}>{#each ring as b (b.l)}<circle cx="21" cy="21" r="15.915" fill="none" stroke={b.c} stroke-width="8" stroke-dasharray="{b.len} {100 - b.len}" stroke-dashoffset={25 - b.at} />{/each}</svg>
+                  <div>{#each ring as b (b.l)}<i style="background:{b.c}"></i><span>{b.l}</span><b>{pct(b.v / engines.sum)}%</b>{/each}</div>
+                </div>
               </div>
             {:else}<p class="fs-none fs-wait">{t.channels.some((x) => x.key === 'search') ? `近 ${t.days} 天的，下次同步数据后显示` : '还没有从搜索引擎来的访问'}</p>{/if}
           </div>
@@ -171,12 +180,12 @@
   .fs-s span { overflow: hidden; text-overflow: ellipsis; }
   .fs-s b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
   .fs-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
-  .fs-e { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 18px; }
-  .fs-bars { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 3px 8px; align-items: center; align-content: start; padding-top: 6px; font-size: 11px; color: var(--dim); white-space: nowrap; }
-  .fs-bars i { display: block; height: 6px; border-radius: 2px; }
-  .fs-bars i i { background: #2f7fd6; min-width: 2px; }
-  .fs-bars i i.rest { background: var(--faint); }
-  .fs-bars span:nth-child(3n) { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
+  .fs-e { display: flex; justify-content: space-between; gap: 14px; }
+  .fs-pie { display: flex; align-items: center; gap: 12px; min-width: 0; font-size: 11px; color: var(--dim); white-space: nowrap; }
+  .fs-pie svg { flex: none; width: 68px; height: 68px; }
+  .fs-pie div { display: grid; grid-template-columns: 8px auto auto; gap: 2px 6px; align-items: center; }
+  .fs-pie i { width: 8px; height: 8px; border-radius: 2px; }
+  .fs-pie b { color: var(--text); font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
   .fs-p { position: relative; height: 28px; margin-top: 6px; }
   .fs-p svg { display: block; width: 100%; height: 28px; overflow: visible; }
   .fs-dot { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; box-shadow: 0 0 0 2px var(--card); pointer-events: none; }
@@ -198,7 +207,12 @@
   .fs-x:hover { background: var(--su-hover); color: var(--text); }
   .fs-x svg { transition: transform .15s; }
   .fs-x svg.open { transform: rotate(180deg); }
-  @container page (max-width: 760px) {
+  @container page (max-width: 1080px) {
+    .fs-e { gap: 10px; }
+    .fs-pie { gap: 8px; }
+    .fs-pie svg { width: 54px; height: 54px; }
+  }
+  @container page (max-width: 920px) {
     .fs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .fs-c:nth-child(3) { border-left: none; }
     .fs-c:nth-child(n + 3) { border-top: 1px solid var(--border); }
