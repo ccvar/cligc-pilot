@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::site_data::{cache_dir, channel_of, read_json, GaRow, Row};
+use crate::site_data::{cache_dir, channel_of, engine_of, engine_totals, read_json, GaRow, Row};
 
 /// 一项数据：本段合计、每天的数；base / prev 是算涨跌用的（只算前一段也有数据的站点和来源）
 #[derive(Serialize, Default, Debug, PartialEq)]
@@ -43,6 +43,8 @@ pub struct Totals {
     /// AI 访问按来源（GA4 的 sessionSource），多的在前
     pub ai_sources: Vec<(String, f64)>,
     pub channels: Vec<Channel>,
+    /// 自然搜索按搜索引擎（GA4 会话），多的在前；升级后还没同步过的站点可能不在里面
+    pub engines: Vec<(String, f64)>,
     /// 有 GA4 数据的站点数、其中能算出这段时间渠道的站点数
     pub ga_sites: usize,
     pub channel_sites: usize,
@@ -133,6 +135,7 @@ pub fn totals(sites: &[(String, PathBuf)], picked: &HashSet<String>, days: u32) 
     let covers = |first: Option<NaiveDate>, end: NaiveDate| first.is_some_and(|f| f <= end - Duration::days(d * 2 - 1));
     let mut sources: HashMap<String, f64> = HashMap::new();
     let mut chans: HashMap<&'static str, (f64, f64)> = HashMap::new();
+    let mut engines: Vec<(String, f64)> = Vec::new();
     for (_, l) in loaded.iter().filter(|(p, _)| *p) {
         if let Some(end) = search_end {
             for (_, r) in l.gsc.iter().filter(|(k, _)| (0..d).contains(&(end - *k).num_days())) {
@@ -164,9 +167,16 @@ pub fn totals(sites: &[(String, PathBuf)], picked: &HashSet<String>, days: u32) 
             *sources.entry(r.key2.clone()).or_default() += r.sessions;
         }
         add_channels(&mut chans, &mut t.channel_sites, &l.dir, end, d);
+        if l.dir.join("ga4_engines.json").is_file() {
+            engines.extend(dated(read_json::<Vec<GaRow>>(&l.dir, "ga4_engines.json"), |r| &r.key).into_iter().filter(|(k, _)| inside(*k)).map(|(_, r)| (r.key2, r.sessions)));
+        } else if d == 28 {
+            // 升级后还没同步过：先用近 28 天的来源合计
+            engines.extend(read_json::<Vec<GaRow>>(&l.dir, "ga4_sources.json").into_iter().filter_map(|r| engine_of(&r.key).map(|e| (e, r.sessions))));
+        }
     }
     t.ai_sources = sources.into_iter().collect();
     t.ai_sources.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    t.engines = engine_totals(engines.into_iter());
     t.channels = CHANNELS
         .iter()
         .filter_map(|k| chans.get(k).filter(|c| c.0 > 0.0).map(|c| Channel { key: k.to_string(), sessions: c.0, engaged: c.1 }))
@@ -249,6 +259,7 @@ mod tests {
             let src = vec![
                 GaRow { key: "(direct) / (none)".into(), sessions: 9.0, ..Default::default() },
                 GaRow { key: "chatgpt.com / referral".into(), sessions: 1.0, ..Default::default() },
+                GaRow { key: "m.sogou.com / referral".into(), sessions: 4.0, ..Default::default() },
             ];
             std::fs::write(c.join("ga4_sources.json"), serde_json::to_vec(&src).unwrap()).unwrap();
             (id.to_string(), dir)
@@ -258,7 +269,8 @@ mod tests {
         let one: HashSet<String> = ["b"].map(String::from).into();
         let t = totals(&sites, &all, 28);
         assert_eq!((t.users.now, t.users.prev, t.engaged, t.ga_sites), (308.0, 308.0, 56.0, 2));
-        assert_eq!(t.channels.iter().map(|c| (c.key.as_str(), c.sessions)).collect::<Vec<_>>(), [("direct", 18.0), ("ai", 2.0)]);
+        assert_eq!(t.channels.iter().map(|c| (c.key.as_str(), c.sessions)).collect::<Vec<_>>(), [("direct", 18.0), ("search", 8.0), ("ai", 2.0)]);
+        assert_eq!(t.engines, [("搜狗".to_string(), 8.0)]);
         assert_eq!(totals(&sites, &one, 28).users.now, 280.0);
         // 别的时间段没有按天渠道：不拿 28 天的数顶替
         let w = totals(&sites, &all, 7);
@@ -267,6 +279,10 @@ mod tests {
         std::fs::write(cache_dir(&sites[0].1).join("ga4_channels.json"), serde_json::to_vec(&ch).unwrap()).unwrap();
         let w = totals(&sites, &all, 7);
         assert_eq!((w.channels[0].key.as_str(), w.channels[0].sessions, w.channel_sites), ("search", 3.0, 1));
+        assert!(w.engines.is_empty());
+        let en = vec![GaRow { key: d(1).to_string(), key2: "百度".into(), sessions: 3.0, ..Default::default() }, GaRow { key: d(20).to_string(), key2: "百度".into(), sessions: 50.0, ..Default::default() }];
+        std::fs::write(cache_dir(&sites[0].1).join("ga4_engines.json"), serde_json::to_vec(&en).unwrap()).unwrap();
+        assert_eq!(totals(&sites, &all, 7).engines, [("百度".to_string(), 3.0)]);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

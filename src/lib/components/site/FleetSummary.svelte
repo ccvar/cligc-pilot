@@ -31,6 +31,14 @@
   const aiBy = $derived(aiByName(t?.ai_sources ?? []));
 
   const aiList = $derived(aiBy.slice(0, 8).map(([n, v]) => `${n} ${num(v)}`).join(' · ') + (aiBy.length > 8 ? ' 等' : ''));
+  // 自然搜索按引擎。升级后没同步过的站点拆不出来：拆出来的不到九成就先不显示，免得把少数站当成全部
+  const engines = $derived.by(() => {
+    const list = t?.engines ?? [], sum = list.reduce((a, [, v]) => a + v, 0);
+    return sum > 0 && sum >= (t?.channels.find((c) => c.key === 'search')?.sessions ?? 0) * 0.9 ? { list, sum } : null;
+  });
+  const engineLines = $derived(engines ? engines.list.slice(0, 10).map(([k, v]) => `${k} ${num(v)}（${pct(v / engines.sum)}%）`).join('\n') + (engines.list.length > 10 ? `\n另有 ${engines.list.length - 10} 家` : '') : '');
+  const otherEngines = $derived(engines ? engines.list.filter(([k]) => k !== 'Google' && k !== 'Bing') : []);
+  const otherTip = $derived(otherEngines.length ? `\n\n其他搜索引擎另有约 ${num(otherEngines.reduce((a, [, v]) => a + v, 0))} 次访问，没算在内（GA4 记的是访问，不是点击）：\n${otherEngines.slice(0, 4).map(([k, v]) => `${k} ${num(v)}`).join(' · ')}${otherEngines.length > 4 ? ' 等' : ''}\n` : '');
   const rate = (c: number, i: number) => (i > 0 ? `（点击率 ${((c / i) * 100).toFixed(1)}%）` : '');
   const cells = $derived(t ? [
     { k: 'users', l: '用户', m: t.users, end: t.ga_end, src: 'ga', color: '#7a6bd8',
@@ -39,7 +47,7 @@
     { k: 'impr', l: '搜索曝光', m: t.impressions, end: t.search_end, src: 'search', color: '#2f7fd6',
       sub: 'Google + Bing', tip: `Google ${num(t.google_impressions)}\nBing ${num(t.impressions.now - t.google_impressions)}` },
     { k: 'clicks', l: '搜索点击', m: t.clicks, end: t.search_end, src: 'search', color: '#1a9a72',
-      sub: t.impressions.now ? `点击率 ${((t.clicks.now / t.impressions.now) * 100).toFixed(1)}%` : 'Google + Bing', tip: `Google ${num(t.google_clicks)}${rate(t.google_clicks, t.google_impressions)}\nBing ${num(t.clicks.now - t.google_clicks)}${rate(t.clicks.now - t.google_clicks, t.impressions.now - t.google_impressions)}` },
+      sub: t.impressions.now ? `点击率 ${((t.clicks.now / t.impressions.now) * 100).toFixed(1)}%` : 'Google + Bing', tip: `Google ${num(t.google_clicks)}${rate(t.google_clicks, t.google_impressions)}\nBing ${num(t.clicks.now - t.google_clicks)}${rate(t.clicks.now - t.google_clicks, t.impressions.now - t.google_impressions)}${otherTip}` },
     { k: 'ai', l: 'AI 带来的访问', m: t.ai, end: t.ga_end, src: 'ga', color: '#d1548a',
       sub: aiBy.length ? `主要来自 ${aiBy[0][0]}` : '还没有',
       tip: `从 ChatGPT、Perplexity 等点进来的会话，不是 AI 回答里引用的次数${aiBy.length ? `\n${aiList}` : ''}` },
@@ -54,7 +62,7 @@
   const chOk = $derived(!!t && chTotal > 0 && t.channel_sites * 2 >= t.ga_sites);
   const chTip = (c: { key: string; sessions: number; engaged: number }) => {
     const e = c.sessions ? c.engaged / c.sessions : 0;
-    return `${CH[c.key].l}：${num(c.sessions)} 次会话，${pct(e)}% 有互动${c.key === 'direct' && c.sessions >= 100 && e < 0.2 ? '\n互动这么少，可能混有机器人或采集程序' : ''}${c.key === 'ai' && aiBy.length ? `\n${aiList}` : ''}`;
+    return `${CH[c.key].l}：${num(c.sessions)} 次会话，${pct(e)}% 有互动${c.key === 'direct' && c.sessions >= 100 && e < 0.2 ? '\n互动这么少，可能混有机器人或采集程序' : ''}${c.key === 'ai' && aiBy.length ? `\n${aiList}` : ''}${c.key === 'search' ? `\n${engineLines || '按搜索引擎拆分，下次同步数据后显示'}` : ''}`;
   };
 
   const H = 28;

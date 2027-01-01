@@ -390,6 +390,8 @@ export interface Dashboard {
   opportunities: Opportunity[];
   /** AI 搜索 / 聊天带来的访问：key＝日期，key2＝来源（近 90 天） */
   ga4_ai?: GaRow[];
+  /** 各搜索引擎带来的会话（GA4 近 28 天），多的在前 */
+  ga4_engines?: [string, number][];
 }
 
 // ---- 运营 ----
@@ -526,6 +528,8 @@ export interface FleetTotals {
   ai: TotalMetric;
   ai_sources: [string, number][];
   channels: { key: string; sessions: number; engaged: number }[];
+  /** 自然搜索按搜索引擎（GA4 会话），多的在前 */
+  engines?: [string, number][];
   ga_sites: number;
   channel_sites: number;
 }

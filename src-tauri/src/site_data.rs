@@ -208,6 +208,44 @@ pub fn channel_of(source_medium: &str) -> &'static str {
     }
 }
 
+/// 自然搜索里是哪家搜索引擎（显示名）；不是自然搜索的返回 None。没列到的引擎原样用来源名
+pub fn engine_of(source_medium: &str) -> Option<String> {
+    if channel_of(source_medium) != "search" {
+        return None;
+    }
+    // 顺序有讲究：so.qq.com 要先于 so.com
+    const NAMES: [(&str, &str); 22] = [
+        ("google", "Google"), ("bing", "Bing"), ("sogou", "搜狗"), ("so.qq.com", "QQ 搜索"), ("yahoo", "雅虎"), ("baidu", "百度"), ("duckduckgo", "DuckDuckGo"), ("yandex", "Yandex"), ("ya.ru", "Yandex"),
+        ("360", "360 搜索"), ("so.com", "360 搜索"), ("quark", "夸克"), ("sm.cn", "夸克"), ("ecosia", "Ecosia"), ("qwant", "Qwant"), ("brave", "Brave"), ("kagi", "Kagi"), ("startpage", "Startpage"),
+        ("naver", "Naver"), ("petalsearch", "Petal"), ("coccoc", "Cốc Cốc"), ("seznam", "Seznam"),
+    ];
+    let s = source_medium.to_lowercase();
+    let src = s.split(" / ").next().unwrap_or_default();
+    Some(NAMES.iter().find(|(k, _)| src.contains(k)).map_or_else(|| src.to_string(), |(_, n)| n.to_string()))
+}
+
+/// 各搜索引擎带来的会话，多的在前
+pub fn engine_totals(rows: impl Iterator<Item = (String, f64)>) -> Vec<(String, f64)> {
+    let mut m: std::collections::HashMap<String, f64> = Default::default();
+    for (k, v) in rows {
+        *m.entry(k).or_default() += v;
+    }
+    let mut out: Vec<_> = m.into_iter().filter(|x| x.1 > 0.0).collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+/// 按天 × 来源的明细合成按天 × 搜索引擎（只留自然搜索）
+fn by_engine(rows: &[GaRow]) -> Vec<GaRow> {
+    let mut m: std::collections::BTreeMap<(String, String), f64> = Default::default();
+    for r in rows {
+        if let Some(e) = engine_of(&r.key2) {
+            *m.entry((r.key.clone(), e)).or_default() += r.sessions;
+        }
+    }
+    m.into_iter().map(|((key, key2), sessions)| GaRow { key, key2, sessions, ..Default::default() }).collect()
+}
+
 /// 按天 × 来源的明细合成按天 × 渠道（明细行太多，不留）
 fn by_channel(rows: Vec<GaRow>) -> Vec<GaRow> {
     let mut m: std::collections::BTreeMap<(String, &'static str), GaRow> = Default::default();
@@ -279,6 +317,7 @@ async fn fetch_ga4(token: &str, property: &str, dir: &Path) -> Result<(String, S
                 r.key = format!("{}-{}-{}", &r.key[..4], &r.key[4..6], &r.key[6..]);
             }
         }
+        write_json(dir, "ga4_engines.json", &by_engine(&rows))?;
         write_json(dir, "ga4_channels.json", &by_channel(rows))?;
     }
     // 事件：先按事件名，再按注册过的事件级自定义维度拆分（如 exchange / placement）。
@@ -993,6 +1032,8 @@ pub struct Dashboard {
     pub opportunities: Vec<crate::site_ops::Opportunity>,
     /// AI 带来的访问：按天 × 来源（近 90 天）
     pub ga4_ai: Vec<GaRow>,
+    /// 各搜索引擎带来的会话（GA4 近 28 天），多的在前
+    pub ga4_engines: Vec<(String, f64)>,
 }
 
 fn sort_rows(mut v: Vec<Row>) -> Vec<Row> {
@@ -1039,6 +1080,7 @@ pub fn dashboard(site_dir: &Path) -> Dashboard {
         bing_crawl: read_json(&dir, "bing_crawl.json"),
         opportunities: read_json(&dir, "opportunities.json"),
         ga4_ai: read_json(&dir, "ga4_ai.json"),
+        ga4_engines: engine_totals(read_json::<Vec<GaRow>>(&dir, "ga4_sources.json").into_iter().filter_map(|r| engine_of(&r.key).map(|e| (e, r.sessions)))),
     }
 }
 
@@ -1151,6 +1193,16 @@ mod tests {
         let r = |k2: &str, n: f64| GaRow { key: "2026-12-01".into(), key2: k2.into(), sessions: n, ..Default::default() };
         let out = by_channel(vec![r("google / organic", 2.0), r("bing / organic", 3.0), r("(direct) / (none)", 1.0)]);
         assert_eq!(out.iter().map(|x| (x.key2.as_str(), x.sessions)).collect::<Vec<_>>(), [("direct", 1.0), ("search", 5.0)]);
+    }
+
+    #[test]
+    fn search_visits_are_split_by_engine() {
+        for (s, want) in [("google / organic", Some("Google")), ("www.google.com.hk / referral", Some("Google")), ("cn.bing.com / referral", Some("Bing")), ("m.sogou.com / referral", Some("搜狗")), ("so.qq.com / referral", Some("QQ 搜索")), ("m.so.com / referral", Some("360 搜索")), ("hk.search.yahoo.com / referral", Some("雅虎")), ("ya.ru / referral", Some("Yandex")), ("newone / organic", Some("newone")), ("aisearch.sogou.com / referral", None), ("chatgpt.com / organic", None), ("google / cpc", None), ("tieba.baidu.com / referral", None), ("(direct) / (none)", None)] {
+            assert_eq!(engine_of(s).as_deref(), want, "{s}");
+        }
+        let r = |k2: &str, n: f64| GaRow { key: "2026-12-01".into(), key2: k2.into(), sessions: n, ..Default::default() };
+        let out = by_engine(&[r("sogou / organic", 2.0), r("m.sogou.com / referral", 3.0), r("google / organic", 9.0), r("(direct) / (none)", 1.0)]);
+        assert_eq!(engine_totals(out.into_iter().map(|x| (x.key2, x.sessions))), [("Google".to_string(), 9.0), ("搜狗".to_string(), 5.0)]);
     }
 
     #[test]

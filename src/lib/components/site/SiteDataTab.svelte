@@ -38,6 +38,8 @@
   let hideLow = $state(false);
   const opps = $derived(hideLow ? allOpps.filter((o) => o.relevance == null || o.relevance >= 1.5) : allOpps);
   const prevOf = (r: object) => (r as { prev_clicks?: number }).prev_clicks;
+  const engines = $derived(d?.ga4_engines ?? []);
+  const engineSum = $derived(engines.reduce((a, [, v]) => a + v, 0));
   // AI 搜索 / 聊天带来的访问：以最新一天为终点的近 28 天（和前 28 天），按来源合计
   const ai = $derived.by(() => {
     const rows = d?.ga4_ai ?? [];
@@ -201,6 +203,18 @@
               <thead><tr><th>来源 / 媒介</th><th class="num">会话</th><th class="num">用户</th></tr></thead>
               <tbody>{#each d.ga4_sources.slice(0, 15) as r (r.key)}<tr><td class="trunc">{r.key}</td><td class="num">{n(r.sessions)}</td><td class="num">{n(r.users)}</td></tr>{:else}<tr><td colspan="3" class="faint">没有数据</td></tr>{/each}</tbody>
             </table>
+          </div>
+          <div class="card">
+            <h3><Icon name="search" />搜索引擎 <span class="sub src"><GaMark size={11} />GA4 · 近 28 天</span></h3>
+            {#if engineSum}
+              <table class="tbl">
+                <thead><tr><th>搜索引擎</th><th class="num">会话</th><th class="num">占比</th></tr></thead>
+                <tbody>{#each engines.slice(0, 10) as [name, v] (name)}<tr><td class="trunc">{name}</td><td class="num">{n(v)}</td><td class="num">{((v / engineSum) * 100).toFixed(1)}%</td></tr>{/each}</tbody>
+              </table>
+              <p class="hint">这是 GA4 记到的访问，和 Search Console、Bing 后台的点击数口径不同，会有出入。</p>
+            {:else}
+              <p class="hint">近 28 天还没有从搜索引擎来的访问。</p>
+            {/if}
           </div>
           <div class="card">
             <h3><Icon name="target" />转化事件 <span class="sub src"><GaMark size={11} />GA4 · 近 28 天</span></h3>
