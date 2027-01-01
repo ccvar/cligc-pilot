@@ -37,18 +37,18 @@
     return sum > 0 && sum >= (t?.channels.find((c) => c.key === 'search')?.sessions ?? 0) * 0.9 ? { list, sum } : null;
   });
   const engineLines = $derived(engines ? engines.list.slice(0, 10).map(([k, v]) => `${k} ${num(v)}（${pct(v / engines.sum)}%）`).join('\n') + (engines.list.length > 10 ? `\n另有 ${engines.list.length - 10} 家` : '') : '');
-  // 卡片上的圆环：前三家 + 其他
+  // 卡片上的圆环：前五家 + 其他
   const engineBars = $derived.by(() => {
     if (!engines) return [];
-    const top = engines.list.slice(0, 3), rest = engines.sum - top.reduce((a, [, v]) => a + v, 0);
-    return [...top.map(([l, v]) => ({ l, v, rest: false })), ...(rest > 0 ? [engines.list.length === 4 ? { l: engines.list[3][0], v: rest, rest: false } : { l: '其他', v: rest, rest: true }] : [])];
+    const top = engines.list.slice(0, 5), rest = engines.sum - top.reduce((a, [, v]) => a + v, 0);
+    return [...top.map(([l, v]) => ({ l, v, rest: false })), ...(rest > 0 ? [engines.list.length === 6 ? { l: engines.list[5][0], v: rest, rest: false } : { l: '其他', v: rest, rest: true }] : [])];
   });
   // 都是搜索，用同一种蓝由深到浅；其他用灰
-  const ENG = ['#1f5fae', '#5b9fe6', '#a9cdf3', '#c9c5bb'];
+  const ENG = ['#174a8c', '#2f7fd6', '#6aa9ea', '#a3cbf4', '#cde2f9', '#c9c5bb'];
   // 圆环每段：从哪开始、多长（周长按 100 算），段与段之间留一点缝
   const ring = $derived.by(() => {
     let at = 0;
-    return engineBars.map((b, i) => { const len = engines ? (b.v / engines.sum) * 100 : 0, seg = { ...b, at, len: Math.max(0.6, len - (engineBars.length > 1 ? 1.4 : 0)), c: b.rest ? ENG[3] : ENG[i] ?? ENG[3] }; at += len; return seg; });
+    return engineBars.map((b, i) => { const len = engines ? (b.v / engines.sum) * 100 : 0, seg = { ...b, at, len: Math.max(0.6, len - (engineBars.length > 1 ? 1.1 : 0)), c: ENG[b.rest ? 5 : i] }; at += len; return seg; });
   });
   const rate = (c: number, i: number) => (i > 0 ? `（点击率 ${((c / i) * 100).toFixed(1)}%）` : '');
   const cells = $derived(t ? [
@@ -59,7 +59,7 @@
       sub: `Google + Bing 后台${t.impressions.now ? ` · 点击率 ${((t.clicks.now / t.impressions.now) * 100).toFixed(1)}%` : ''}`, tip: `Google ${num(t.google_clicks)}${rate(t.google_clicks, t.google_impressions)}\nBing ${num(t.clicks.now - t.google_clicks)}${rate(t.clicks.now - t.google_clicks, t.impressions.now - t.google_impressions)}` },
     { k: 'impr', l: '搜索曝光', m: t.impressions, end: t.search_end, src: 'search', color: '#2f7fd6',
       sub: '', tip: `Google ${num(t.google_impressions)}\nBing ${num(t.impressions.now - t.google_impressions)}` },
-    { k: 'eng', l: '搜索引擎带来的访问', m: t.engine_visits ?? { now: 0, base: 0, prev: 0, trend: [] }, end: t.ga_end, src: 'ga', color: '#2f7fd6',
+    { k: 'eng', l: '搜索引擎访问', m: t.engine_visits ?? { now: 0, base: 0, prev: 0, trend: [] }, end: t.ga_end, src: 'ga', color: '#2f7fd6',
       sub: 'GA4 会话', tip: `从搜索引擎点进来的会话，GA4 记的，和 Google、Bing 后台的点击口径不同${engineLines ? `\n${engineLines}` : ''}` },
     { k: 'ai', l: 'AI 带来的访问', m: t.ai, end: t.ga_end, src: 'ga', color: '#d1548a',
       sub: aiBy.length ? `主要来自 ${aiBy[0][0]}` : '还没有',
@@ -120,16 +120,18 @@
           {#if c.k === 'impr'}<!-- 和点击在同一张卡片里 -->
           {:else if c.k === 'eng'}
           <div class="fs-c">
-            <div class="fs-h"><span data-tip={cellTip(c)}>{c.l}</span>{#if engines}{@render delta(c.m)}{/if}</div>
             {#if engines}
               <div class="fs-e">
-                <div><b class="fs-n"><span data-tip={cellTip(c)}>{num(engines.sum)}</span></b><div class="fs-s" data-tip={cellTip(c)}>{@render marks(c.src)}<span>{c.sub}</span></div></div>
-                <div class="fs-pie" data-tip={engineLines}>
-                  <svg viewBox="0 0 42 42" role="img" aria-label={engineLines}>{#each ring as b (b.l)}<circle cx="21" cy="21" r="15.915" fill="none" stroke={b.c} stroke-width="8" stroke-dasharray="{b.len} {100 - b.len}" stroke-dashoffset={25 - b.at} />{/each}</svg>
-                  <div>{#each ring as b (b.l)}<i style="background:{b.c}"></i><span>{b.l}</span><b>{pct(b.v / engines.sum)}%</b>{/each}</div>
+                <div class="fs-el">
+                  <div class="fs-h"><span data-tip={cellTip(c)}>{c.l}</span>{@render delta(c.m)}</div>
+                  <div class="fs-eb">
+                    <div><b class="fs-n"><span data-tip={cellTip(c)}>{num(engines.sum)}</span></b><div class="fs-s" data-tip={cellTip(c)}>{@render marks(c.src)}<span>{c.sub}</span></div></div>
+                    <svg class="fs-ring" viewBox="0 0 42 42" role="img" aria-label={engineLines} data-tip={engineLines}>{#each ring as b (b.l)}<circle cx="21" cy="21" r="15.915" fill="none" stroke={b.c} stroke-width="8" stroke-dasharray="{b.len} {100 - b.len}" stroke-dashoffset={25 - b.at} />{/each}</svg>
+                  </div>
                 </div>
+                <div class="fs-el2" data-tip={engineLines}>{#each ring as b (b.l)}<i style="background:{b.c}"></i><span>{b.l}</span><b>{pct(b.v / engines.sum)}%</b>{/each}</div>
               </div>
-            {:else}<p class="fs-none fs-wait">{t.channels.some((x) => x.key === 'search') ? `近 ${t.days} 天的，下次同步数据后显示` : '还没有从搜索引擎来的访问'}</p>{/if}
+            {:else}<div class="fs-h"><span>{c.l}</span></div><p class="fs-none fs-wait">{t.channels.some((x) => x.key === 'search') ? `近 ${t.days} 天的，下次同步数据后显示` : '还没有从搜索引擎来的访问'}</p>{/if}
           </div>
           {:else}
           <div class="fs-c">
@@ -180,12 +182,15 @@
   .fs-s span { overflow: hidden; text-overflow: ellipsis; }
   .fs-s b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
   .fs-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
-  .fs-e { display: flex; justify-content: space-between; gap: 14px; }
-  .fs-pie { display: flex; align-items: center; gap: 12px; min-width: 0; font-size: 11px; color: var(--dim); white-space: nowrap; }
-  .fs-pie svg { flex: none; width: 68px; height: 68px; }
-  .fs-pie div { display: grid; grid-template-columns: 8px auto auto; gap: 2px 6px; align-items: center; }
-  .fs-pie i { width: 8px; height: 8px; border-radius: 2px; }
-  .fs-pie b { color: var(--text); font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+  .fs-e { display: flex; justify-content: space-between; gap: 18px; }
+  .fs-el { flex: 1 1 auto; min-width: 0; }
+  .fs-eb { display: flex; justify-content: space-between; gap: 10px; }
+  .fs-ring { flex: none; width: 66px; height: 66px; margin: 4px 4px 0 0; }
+  /* 图例占满卡片高度，六行正好 */
+  .fs-el2 { flex: none; display: grid; grid-template-columns: 8px auto auto; gap: 0 6px; align-items: center; align-content: start; font-size: 11px; line-height: 15.5px; color: var(--dim); white-space: nowrap; }
+  .fs-el2 i { width: 8px; height: 8px; border-radius: 2px; }
+  .fs-el2 span { max-width: 62px; overflow: hidden; text-overflow: ellipsis; }
+  .fs-el2 b { color: var(--text); font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
   .fs-p { position: relative; height: 28px; margin-top: 6px; }
   .fs-p svg { display: block; width: 100%; height: 28px; overflow: visible; }
   .fs-dot { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; box-shadow: 0 0 0 2px var(--card); pointer-events: none; }
@@ -209,8 +214,8 @@
   .fs-x svg.open { transform: rotate(180deg); }
   @container page (max-width: 1080px) {
     .fs-e { gap: 10px; }
-    .fs-pie { gap: 8px; }
-    .fs-pie svg { width: 54px; height: 54px; }
+    .fs-eb { gap: 6px; }
+    .fs-ring { width: 52px; height: 52px; margin-right: 0; }
   }
   @container page (max-width: 920px) {
     .fs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
