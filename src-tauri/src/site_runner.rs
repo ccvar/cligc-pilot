@@ -4532,7 +4532,7 @@ async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: boo
             Some(d) => crate::site_git::head_sha(&d).await,
             None => item.merge_sha.clone(),
         };
-        let sh = match ship(ctx, site, job, with_riders(site, spec_for(site, &item, false), &ride), &commit, if auto { "ops" } else { "manual" }).await {
+        let sh = match ship(ctx, site, job, with_riders(site, spec_for(site, &item, false), &ride), &commit, if auto { "ops" } else { "manual" }).await.map_err(|e| undelivered(site, &item, &ride, e)) {
             Ok(sh) => sh,
             Err(e) if e.starts_with(crate::site_verify::HARD_PREFIX) => return on_verify_failed(ctx, site, job, item_id, &e).await,
             Err(e) => {
@@ -4601,7 +4601,7 @@ async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: boo
         return Ok("已合并（站点没有配置部署）".into());
     }
     let ride = riders(ctx, site, &[item_id], job);
-    let sh = match ship(ctx, site, job, with_riders(site, spec_for(site, &item, false), &ride), &merge_sha, if auto { "ops" } else { "manual" }).await {
+    let sh = match ship(ctx, site, job, with_riders(site, spec_for(site, &item, false), &ride), &merge_sha, if auto { "ops" } else { "manual" }).await.map_err(|e| undelivered(site, &item, &ride, e)) {
         Ok(sh) => sh,
         Err(e) if e.starts_with(crate::site_verify::HARD_PREFIX) => return on_verify_failed(ctx, site, job, item_id, &e).await,
         Err(e) => {
@@ -4829,6 +4829,22 @@ fn shipped_now(ctx: &Ctx, site: &Site, item_id: &str) -> bool {
     site_ops::load_queue(&ctx.site_dir(&site.id)).iter().any(|i| i.id == item_id && i.status == "deployed")
 }
 
+/// 发布成功了，新页面却没出来
+const NOT_DELIVERED: &str = "程序已经更新到服务器，但新内容没发布出来：";
+
+/// 服务器上跑程序的站，验收只有这次新增的页面 404、首页和其它页面都正常：新版程序上去了，内容没跟着发布
+/// （uiddo 的文章在服务器的数据库里，发布脚本只换程序）。不是改动弄坏了网站，回滚没有意义，也不用暂停托管：
+/// 换成普通的「上线没完成」，留着改动等你把发布脚本补好
+fn undelivered(site: &Site, item: &QueueItem, ride: &[QueueItem], e: String) -> String {
+    let Some(why) = e.strip_prefix(crate::site_verify::HARD_PREFIX).filter(|_| site.deploy.mode == "vps") else { return e };
+    let new: Vec<String> = std::iter::once(item).chain(ride).flat_map(|i| &i.new_pages).map(|u| path_of(u)).collect();
+    let missing = |part: &str| part.trim().strip_suffix(" 返回 404").is_some_and(|p| new.iter().any(|n| n.trim_end_matches('/') == p.trim_end_matches('/')));
+    if !why.split('；').all(missing) {
+        return e;
+    }
+    format!("{NOT_DELIVERED}{why}。网站其它页面正常，改动都留着。多半是这个站的文章存在服务器的数据库里，发布脚本没有把新内容写进去；补好发布脚本后点「重新上线」")
+}
+
 /// 已经合并进主分支、还没上线的改动
 fn stuck_unshipped(i: &QueueItem) -> bool {
     i.status == "merged" && i.deployed_at == 0 && !i.merge_sha.is_empty()
@@ -4838,7 +4854,8 @@ fn stuck_unshipped(i: &QueueItem) -> bool {
 /// 接连失败的越隔越久（半小时、1、2、4、8 小时），不每半小时白试一次；卡在本机文件上的，文件变了马上试。
 fn reship_due(i: &QueueItem, now: u64) -> bool {
     let wait = 1800u64 << i.ship_fails.saturating_sub(1).min(4);
-    stuck_unshipped(i) && (i.note.contains(LOCAL_NOT_READY) || crate::machine_env::changed(&i.ship_env) || i.updated_at + wait < now)
+    // 新内容没发布出来的：发布脚本没改之前，再发多少遍都一样，还白白重启服务器上的程序
+    stuck_unshipped(i) && !i.note.contains(NOT_DELIVERED) && (i.note.contains(LOCAL_NOT_READY) || crate::machine_env::changed(&i.ship_env) || i.updated_at + wait < now)
 }
 
 /// 同样的失败提醒多久内不重复
@@ -5061,7 +5078,8 @@ pub async fn accept_many(ctx: &Ctx, site: &Site, job: &Job, ids: &str) -> Result
     let ride = riders(ctx, site, &ids_merged, job);
     let spec = with_riders(site, merged.iter().map(|(i, _)| spec_for(site, i, false)).reduce(join_specs).unwrap_or_default(), &ride);
     let last = merged.last().map(|(_, sha)| sha.clone()).unwrap_or_default();
-    match ship(ctx, site, job, spec, &last, "manual").await {
+    let others: Vec<QueueItem> = merged.iter().skip(1).map(|(i, _)| i.clone()).chain(ride.iter().cloned()).collect();
+    match ship(ctx, site, job, spec, &last, "manual").await.map_err(|e| undelivered(site, &merged[0].0, &others, e)) {
         Ok(sh) => {
             for (i, _) in &merged {
                 record_shipped(ctx, site, &i.id, &sh)?;
@@ -7159,6 +7177,27 @@ mod failure_notice_tests {
         i.ship_quiet_until = 0;
         set_unshipped(&mut i, &off, false, Vec::new(), t);
         assert!(site_ops::needs_you(&i) && !i.note.contains("自动再试"));
+    }
+
+    #[test]
+    fn new_pages_missing_after_a_good_release_do_not_roll_it_back() {
+        let site = |mode: &str| serde_json::from_value::<Site>(serde_json::json!({"id": "s", "name": "s", "source": "local", "domain": "uiddo.com", "created_at": 0, "updated_at": 0, "deploy": {"mode": mode}})).unwrap();
+        let mk = |p: &str| QueueItem { status: "merged".into(), merge_sha: "a".into(), new_pages: vec![format!("https://uiddo.com/guides/{p}"), format!("https://uiddo.com/zh/guides/{p}")], ..Default::default() };
+        let (a, ride) = (mk("psn"), vec![mk("eshop")]);
+        let bad = |s: &str| format!("{}{s}", crate::site_verify::HARD_PREFIX);
+        let e = bad("/guides/psn 返回 404；/zh/guides/psn 返回 404；/zh/guides/eshop 返回 404");
+        let got = undelivered(&site("vps"), &a, &ride, e.clone());
+        assert!(got.starts_with(NOT_DELIVERED) && !got.contains("回滚"));
+        let mut i = a.clone();
+        set_unshipped(&mut i, &got, false, Vec::new(), 0);
+        assert!(site_ops::deploy_stuck(&i) && failed_for_you(&i, &got), "留在「需要你」，提醒一次");
+        assert!(!reship_due(&i, 9_999_999), "发布脚本没改，不自己重发");
+        // 静态站、别的页面也坏了、不是 404、不是验收的错：照旧
+        assert_eq!(undelivered(&site("direct"), &a, &ride, e.clone()), e);
+        for s in ["/guides/psn 返回 404；/ 返回 404", "/guides/psn 返回 404；/guides 返回 500", "/guides/psn 返回 503"] {
+            assert_eq!(undelivered(&site("vps"), &a, &ride, bad(s)), bad(s));
+        }
+        assert_eq!(undelivered(&site("vps"), &a, &ride, "发布失败：退出码 1".into()), "发布失败：退出码 1");
     }
 
     #[test]
