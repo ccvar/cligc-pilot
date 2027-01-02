@@ -125,9 +125,10 @@
                 <div class="fs-el">
                   <div class="fs-h"><span data-tip={cellTip(c)}>{c.l}</span>{@render delta(c.m)}</div>
                   <div class="fs-eb">
-                    <div><b class="fs-n"><span data-tip={cellTip(c)}>{num(engines.sum)}</span></b><div class="fs-s" data-tip={cellTip(c)}>{@render marks(c.src)}<span>{c.sub}</span></div></div>
+                    <div><b class="fs-n"><span data-tip={cellTip(c)}>{num(engines.sum)}</span></b><div class="fs-s" data-tip={h >= 0 ? null : cellTip(c)}>{@render marks(c.src)}<span>{#if h >= 0}{md(Date.parse(c.end) - (p.length - 1 - h) * DAY)} <b>{num(c.m.trend[h])}</b>{:else}{c.sub}{/if}</span></div></div>
                     <svg class="fs-ring" viewBox="0 0 42 42" role="img" aria-label={engineLines} data-tip={engineLines}>{#each ring as b (b.l)}<circle cx="21" cy="21" r="15.915" fill="none" stroke={b.c} stroke-width="8" stroke-dasharray="{b.len} {100 - b.len}" stroke-dashoffset={25 - b.at} />{/each}</svg>
                   </div>
+                  {#if p.length > 1}{@render spark(c, 'eng')}{/if}
                 </div>
                 <div class="fs-el2" data-tip={engineLines}>{#each ring as b (b.l)}<i style="background:{b.c}"></i><span>{b.l}</span><b>{pct(b.v / engines.sum)}%</b>{/each}</div>
               </div>
@@ -185,7 +186,8 @@
   .fs-e { display: flex; justify-content: space-between; gap: 18px; }
   .fs-el { flex: 1 1 auto; min-width: 0; }
   .fs-eb { display: flex; justify-content: space-between; gap: 10px; }
-  .fs-ring { flex: none; width: 66px; height: 66px; margin: 4px 4px 0 0; }
+  /* 和左边的数字、来源两行一样高，下面的走势线才能和旁边卡片的对齐 */
+  .fs-ring { flex: none; width: 44px; height: 44px; margin: 3px 4px -4px 0; }
   /* 图例占满卡片高度，六行正好 */
   .fs-el2 { flex: none; display: grid; grid-template-columns: 8px auto auto; gap: 0 6px; align-items: center; align-content: start; font-size: 11px; line-height: 15.5px; color: var(--dim); white-space: nowrap; }
   .fs-el2 i { width: 8px; height: 8px; border-radius: 2px; }
@@ -215,7 +217,7 @@
   @container page (max-width: 1080px) {
     .fs-e { gap: 10px; }
     .fs-eb { gap: 6px; }
-    .fs-ring { width: 52px; height: 52px; margin-right: 0; }
+    .fs-ring { margin-right: 0; }
   }
   @container page (max-width: 920px) {
     .fs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
