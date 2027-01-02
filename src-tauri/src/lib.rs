@@ -42,6 +42,7 @@ mod convo;
 mod data_cmds;
 mod keychain;
 mod launch_cmds;
+mod machine_env;
 mod managed;
 mod model_catalog;
 mod managed_cmds;

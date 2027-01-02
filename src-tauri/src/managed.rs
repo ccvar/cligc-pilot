@@ -1894,9 +1894,21 @@ const LEAK_MARKERS: &[&str] = &["TODO", "FIXME", "TBD", "lorem ipsum", "placehol
 /// 「待补充」是正常说法里也会出现的词（「认证待补充」＝认证还没补）：前面紧挨着汉字、后面又没接着汉字的不算，
 /// 「（待补充）」「待补充：」「这里待补充数据」照样算。
 pub fn leak_marker(text: &str) -> Option<&'static str> {
+    leak_marker_except(text, &[])
+}
+
+const LEAK_NOTE: &str = "正文里像是混进了内部说明或占位（「";
+
+/// 判定说明里提到的是哪几个标记
+pub fn leak_marks_in(note: &str) -> Vec<String> {
+    note.split(LEAK_NOTE).skip(1).filter_map(|x| x.split('」').next()).map(str::to_string).collect()
+}
+
+/// 同上，`skip` 里的标记已经看过、没问题，不再报（别的照报）
+pub fn leak_marker_except(text: &str, skip: &[String]) -> Option<&'static str> {
     let lower = text.to_lowercase();
     let han = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
-    LEAK_MARKERS.iter().copied().find(|m| {
+    LEAK_MARKERS.iter().copied().filter(|m| !skip.iter().any(|s| s == m)).find(|m| {
         if *m == "待补充" {
             return text.match_indices(m).any(|(i, _)| !text[..i].chars().next_back().is_some_and(han) || text[i + m.len()..].chars().next().is_some_and(han));
         }
@@ -3635,7 +3647,7 @@ pub fn verdict(diff: &str, rules: &Rules) -> Vec<Block> {
             if !rules.lets("leak") {
                 for t in &texts {
                     if let Some(m) = leak_marker(t) {
-                        reasons.push(block("leak", format!("{file}：正文里像是混进了内部说明或占位（「{m}」），留给你确认")));
+                        reasons.push(block("leak", format!("{file}：{LEAK_NOTE}{m}」），留给你确认")));
                     }
                 }
             }

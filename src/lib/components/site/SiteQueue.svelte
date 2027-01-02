@@ -215,6 +215,8 @@
     {@const why = envItems[0].note.slice(ENV_BLOCKED.length)}
     {#if why.startsWith('站点文件夹里有')}
     <div class="qnote warn"><Icon name="info" size={13} /><span>{why}。{envItems.length} 条改好的改动留在分支上等着，托管在这之前也不派新任务。</span></div>
+    {:else if why.startsWith('发布脚本在这台电脑上就停了：')}
+    <div class="qnote warn"><Icon name="info" size={13} /><span>{why}。这和文章、代码都没关系，要你在这台电脑上处理；{envItems.length} 条改好的改动留在分支上等着，处理好后 Pilot 会自动接着上线。</span></div>
     {:else}
     <div class="qnote warn"><Icon name="info" size={13} /><span>站点自己的构建没通过（{why}）：改动前的代码在同样环境里也过不了，不是 AI 改坏的。{envItems.length} 条改好的改动留在分支上等着；在站点设置里修好构建或检查命令后，Pilot 会自动接着检查上线，托管在这之前也不派新任务。</span><button class="link-btn" onclick={() => (sites.tab = 'settings')}>去站点设置</button></div>
     {/if}

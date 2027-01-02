@@ -809,6 +809,12 @@ pub struct QueueItem {
     /// 合并了、因为网络问题没上线，托管会自己再试：这个时间之前不叫你处理（从第一次连不上算起，见 SHIP_QUIET）
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ship_quiet_until: u64,
+    /// 合并了、上线接连失败几次（网络问题不算）：越多隔得越久再试
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub ship_fails: u32,
+    /// 上线卡在这台电脑的文件上时，那些文件当时的样子：变了就马上再试（见 machine_env）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ship_env: crate::machine_env::Stamps,
     /// 托管方案自动重试过一次（中断、环境问题这类失败放回排队过）：再失败就留给你
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_retried: bool,

@@ -102,6 +102,9 @@ pub struct OpsState {
     /// 运营任务里发现站点自己构建不过（改动前的代码在同样环境里也不过）：（时间，原因）。之后有一次构建通过就清掉
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_broken: Option<(u64, String)>,
+    /// 上面那个问题点名的本机文件当时的样子：变了就当你处理过了，马上接着来（见 machine_env）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_files: crate::machine_env::Stamps,
     /// 上线后验收没过、回滚后同样的页面还是打不开（站点自己的问题）而暂停的托管：（暂停时间，打不开的页面网址）。
     /// 调度每 15 分钟复查一次这些页面，都能打开了就自动恢复托管（见 site_down_recheck）；你手动启停托管时清掉
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,11 +161,16 @@ async fn site_down_recheck(ctx: Ctx, site_id: String) {
 }
 
 fn set_env_broken(site_dir: &Path, why: Option<String>) {
+    set_env_broken_on(site_dir, why, Vec::new());
+}
+
+fn set_env_broken_on(site_dir: &Path, why: Option<String>, files: crate::machine_env::Stamps) {
     let mut s = load_state(site_dir);
     if s.env_broken.is_none() && why.is_none() {
         return;
     }
     s.env_broken = why.map(|w| (now(), w));
+    s.env_files = files;
     save_state(site_dir, &s);
 }
 
@@ -347,8 +355,13 @@ async fn preflight(site: &Site, site_dir: &Path, job: &Job, cb: &CodeBase, wt: &
                 Ok(())
             }
         }
-        // 卡在同一个地方：这个站空跑只能走到这（数据没提交进仓库、要读服务器上的配置、断网就跑不动），不算这次改动的问题
+        // 卡在同一个地方：先看真发布是不是也会停在这（uiddo 的密钥权限不对：照样合并的话，改动进了主分支才发现发不出去）
         Err(b) if crate::site_deploy::same_failure_in(&b, &dir, &e, wt) => {
+            if let Some(why) = crate::site_deploy::stuck_for_real(site, site_dir, &e) {
+                job.line(&format!("{why}。改动前的代码也一样，真发布也会停在这：先不合并"));
+                return Err(why);
+            }
+            // 不会：这个站空跑只能走到这（数据没提交进仓库、要读服务器上的配置、断网就跑不动），不算这次改动的问题
             job.line("改动前的代码空跑也卡在同一个地方：这个站的发布脚本空跑只能走到这，不算这次改动的问题，照常往下走");
             Ok(())
         }
@@ -3084,10 +3097,17 @@ async fn verify_and_ship(ctx: &Ctx, site: &Site, job: &Job, item: &QueueItem, le
             job.step("check", "failed", "主分支上线失败的问题还没修好");
         }
         Err(e) if !job.canceled() => {
-            if let Some(base_err) = base_failure(site, &site_dir, job, cb, &base_sha, &item.id).await {
+            // 发布脚本卡在本机的，空跑时已经拿改动前的代码比过了
+            let here = e.starts_with(crate::site_deploy::STUCK_HERE);
+            let base_err = if here { Some(e.clone()) } else { base_failure(site, &site_dir, job, cb, &base_sha, &item.id).await };
+            if let Some(base_err) = base_err {
                 let note = format!("{}{base_err}", site_ops::ENV_BLOCKED);
                 job.line(&format!("改动前的代码也过不了（{base_err}）：是站点自己的问题，不是这次改动的，不交给 AI 修；修好站点的构建后会自动接着检查这条"));
-                set_env_broken(&site_dir, Some(base_err));
+                let files = if here { crate::machine_env::stamps(&crate::site_deploy::machine_files(site, &site_dir, &base_err)) } else { Vec::new() };
+                if here {
+                    ctx.notify_failure(&format!("{} · 上线要你在本机处理一下", site.name), &base_err);
+                }
+                set_env_broken_on(&site_dir, Some(base_err), files);
                 site_ops::update_item(&site_dir, &item.id, now(), |i| {
                     i.status = "failed".into();
                     i.head_sha = head_sha.clone();
@@ -3752,12 +3772,21 @@ fn spec_for(site: &Site, item: &QueueItem, rollback: bool) -> crate::site_verify
             }
         }
         spec.new_pages = item.new_pages.clone();
+        spec.reviewed = reviewed_marks(item);
         // 早先从源码差异里猜出来的对照文字不可靠，不拿来验收
         if item.snippets_built {
             spec.snippets = item.snippets.clone();
         }
     }
     spec
+}
+
+/// 上线前已经看过、认为没问题的「内部痕迹」（coinufo 的「账户是否有待补充验证」）：上线后的验收不再拿同一处问一遍。
+/// 判断模型读过这次的每一页、都说没混进内部说明，上线判定才放行的；或者停下来问过你、你确认上线的
+fn reviewed_marks(item: &QueueItem) -> Vec<String> {
+    let clean = !item.quality.is_empty() && item.quality.iter().all(|q| q.reads_clean());
+    let notes = item.gate_notes.iter().filter(|_| clean).map(String::as_str);
+    notes.chain(std::iter::once(item.verdict.as_str())).flat_map(crate::managed::leak_marks_in).collect()
 }
 
 /// 合并后让改动上线并做线上验收：直接上传模式由 Pilot 构建上传；Pages 绑定 GitHub 时等 Cloudflare 构建完成。
@@ -4507,7 +4536,7 @@ async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: boo
             Ok(sh) => sh,
             Err(e) if e.starts_with(crate::site_verify::HARD_PREFIX) => return on_verify_failed(ctx, site, job, item_id, &e).await,
             Err(e) => {
-                mark_unshipped(ctx, site, &[item_id], &e);
+                mark_unshipped(ctx, site, &with_ride(item_id, &ride), &e);
                 let stuck: Vec<QueueItem> = std::iter::once(item.clone()).chain(ride.iter().cloned()).collect();
                 return match repair_main(ctx, site, job, &stuck, &e).await {
                     Some(m) if shipped_now(ctx, site, item_id) => Ok(format!("上线卡在本地的检查上（{}）；{m}", brief(&e))),
@@ -4576,7 +4605,7 @@ async fn accept_with(ctx: &Ctx, site: &Site, job: &Job, item_id: &str, auto: boo
         Ok(sh) => sh,
         Err(e) if e.starts_with(crate::site_verify::HARD_PREFIX) => return on_verify_failed(ctx, site, job, item_id, &e).await,
         Err(e) => {
-            mark_unshipped(ctx, site, &[item_id], &e);
+            mark_unshipped(ctx, site, &with_ride(item_id, &ride), &e);
             let stuck: Vec<QueueItem> = std::iter::once(item.clone()).chain(ride.iter().cloned()).collect();
             return match repair_main(ctx, site, job, &stuck, &e).await {
                 Some(m) if shipped_now(ctx, site, item_id) => Ok(format!("上线卡在本地的检查上（{}）；{m}", brief(&e))),
@@ -4611,6 +4640,11 @@ fn riders(ctx: &Ctx, site: &Site, except: &[&str], job: &Job) -> Vec<QueueItem> 
 
 fn with_riders(site: &Site, spec: crate::site_verify::Spec, ride: &[QueueItem]) -> crate::site_verify::Spec {
     ride.iter().fold(spec, |a, r| join_specs(a, spec_for(site, r, false)))
+}
+
+/// 这条和跟着它一起上线的：没上线成的话一起记，下次一起试，不各自计时
+fn with_ride<'a>(id: &'a str, ride: &'a [QueueItem]) -> Vec<&'a str> {
+    std::iter::once(id).chain(ride.iter().map(|r| r.id.as_str())).collect()
 }
 
 fn ride_note(ride: &[QueueItem]) -> String {
@@ -4691,14 +4725,23 @@ fn mark_unshipped(ctx: &Ctx, site: &Site, ids: &[&str], e: &str) {
         let cfg = crate::managed::load(&ctx.state().data_dir);
         !cfg.paused && cfg.group_of(&site.id).is_some_and(|g| g.active_for(&site.id))
     };
+    let site_dir = ctx.site_dir(&site.id);
+    let env = crate::machine_env::stamps(&if e.starts_with("发布失败：") { crate::site_deploy::machine_files(site, &site_dir, e) } else { Vec::new() });
     for id in ids {
-        let _ = site_ops::update_item(&ctx.site_dir(&site.id), id, now(), |x| set_unshipped(x, e, retries, now()));
+        let _ = site_ops::update_item(&site_dir, id, now(), |x| set_unshipped(x, e, retries, env.clone(), now()));
     }
     ctx.emit_queue(&site.id);
 }
 
-fn set_unshipped(x: &mut QueueItem, e: &str, retries: bool, now: u64) {
-    x.note = format!("已合并进主分支，上线没完成：{e}{}", if retries { "。Pilot 约半小时后会自动再试，也可以现在点「重新上线」" } else { "" });
+fn set_unshipped(x: &mut QueueItem, e: &str, retries: bool, env: crate::machine_env::Stamps, now: u64) {
+    let more = if retries { "。Pilot 约半小时后会自动再试，也可以现在点「重新上线」".to_string() } else { String::new() };
+    x.note = if env.is_empty() {
+        format!("已合并进主分支，上线没完成：{e}{more}")
+    } else {
+        format!("已合并进主分支，上线没完成：{}{}。这和文章、代码都没关系，要你在这台电脑上处理；处理好后点「重新上线」，托管中的站点也会自动接着上线", crate::site_deploy::STUCK_HERE, crate::machine_env::reason(e))
+    };
+    x.ship_fails = if ship_network(e) { 0 } else { x.ship_fails + 1 };
+    x.ship_env = env;
     // 从第一次连不上算起，后面再失败不往后推；换成别的原因就马上叫你
     x.ship_quiet_until = match (retries, x.ship_quiet_until) {
         (false, _) => 0,
@@ -4713,7 +4756,7 @@ const DEPLOY_FIX: &str = "deploy_fix";
 /// 上线没完成是不是卡在本地：构建 / 检查没过，或者发布脚本上传前自己的检查没过——主分支上的代码有问题，之后每次上线都会这样失败，
 /// AI 能修。装依赖（多半是网络）、连不上服务器、授权、发布命令设置、文件夹没准备好这些不算。
 /// VPS 的「发布失败」分不清是脚本上传前的检查还是服务器那边：在站点文件夹里断网空跑一遍发布脚本，没走到连服务器那一步就是本地的问题
-async fn failed_locally(site: &Site, job: &Job, e: &str) -> bool {
+async fn failed_locally(site: &Site, site_dir: &Path, job: &Job, e: &str) -> bool {
     if e.contains("发布命令少了参数") {
         return false;
     }
@@ -4721,6 +4764,11 @@ async fn failed_locally(site: &Site, job: &Job, e: &str) -> bool {
         return !e.starts_with("安装依赖失败");
     }
     if !e.starts_with("发布失败：") || !crate::site_deploy::can_preflight(site) {
+        return false;
+    }
+    // 卡在这台电脑的文件上（密钥权限、缺密钥）：主分支的代码没问题，AI 修不了
+    if !crate::site_deploy::machine_files(site, site_dir, e).is_empty() {
+        job.line("发布脚本卡在这台电脑的文件上，不是代码的问题，不交给 AI 修");
         return false;
     }
     let Ok(dir) = crate::site_git::code_dir(site, None) else { return false };
@@ -4741,7 +4789,7 @@ fn repair_main<'a>(ctx: &'a Ctx, site: &'a Site, job: &'a Job, stuck: &'a [Queue
         if site_ops::load_queue(&site_dir).iter().any(|i| i.opp.kind == DEPLOY_FIX && (i.created_at + DAY > now() || matches!(i.status.as_str(), "open" | "working" | "proposed"))) {
             return None;
         }
-        if !failed_locally(site, job, e).await {
+        if !failed_locally(site, &site_dir, job, e).await {
             return None;
         }
         let head = match crate::site_git::code_dir(site, None) {
@@ -4787,8 +4835,10 @@ fn stuck_unshipped(i: &QueueItem) -> bool {
 }
 
 /// 合并了、上线没完成的这条该不该再试：隔半小时；在等站点文件夹的不用等时间，文件夹好了就试。
+/// 接连失败的越隔越久（半小时、1、2、4、8 小时），不每半小时白试一次；卡在本机文件上的，文件变了马上试。
 fn reship_due(i: &QueueItem, now: u64) -> bool {
-    stuck_unshipped(i) && (i.note.contains(LOCAL_NOT_READY) || i.updated_at + 1800 < now)
+    let wait = 1800u64 << i.ship_fails.saturating_sub(1).min(4);
+    stuck_unshipped(i) && (i.note.contains(LOCAL_NOT_READY) || crate::machine_env::changed(&i.ship_env) || i.updated_at + wait < now)
 }
 
 /// 同样的失败提醒多久内不重复
@@ -4928,6 +4978,8 @@ async fn mark_merged(ctx: &Ctx, site: &Site, item: &QueueItem, merge_sha: &str, 
         i.status = "merged".into();
         i.merge_sha = merge_sha.to_string();
         i.ship_quiet_until = 0;
+        i.ship_fails = 0;
+        i.ship_env.clear();
         i.auto = auto;
         // 合进去了，之前「文件夹没准备好」的说明就过时了
         if i.note.contains(LOCAL_NOT_READY) {
@@ -5076,7 +5128,7 @@ pub async fn accept_many(ctx: &Ctx, site: &Site, job: &Job, ids: &str) -> Result
 
 /// 几条改动一起上线：验收的页面、新页面、文字片段合在一起查。
 fn join_specs(mut a: crate::site_verify::Spec, b: crate::site_verify::Spec) -> crate::site_verify::Spec {
-    for (to, from) in [(&mut a.pages, b.pages), (&mut a.primary, b.primary), (&mut a.new_pages, b.new_pages), (&mut a.snippets, b.snippets)] {
+    for (to, from) in [(&mut a.pages, b.pages), (&mut a.primary, b.primary), (&mut a.new_pages, b.new_pages), (&mut a.snippets, b.snippets), (&mut a.reviewed, b.reviewed)] {
         for x in from {
             if !to.contains(&x) {
                 to.push(x);
@@ -6878,6 +6930,10 @@ pub fn start_scheduler(app: tauri::AppHandle) {
                     }
                     // AI 已经提交到分支、后面推送 / 中断才失败的：自动「重新检查」接着用（每条一次），不用你点；
                     // 因为站点自己构建不过卡住的，站点修好了也接着查
+                    // 卡在本机文件上的：文件变了（改好了权限、补上了密钥）就当处理过了
+                    if crate::machine_env::changed(&load_state(&dir).env_files) {
+                        set_env_broken(&dir, None);
+                    }
                     let env_ok = st.sites.get(id).is_ok_and(|s| site_build_broken(&s, &dir).is_none());
                     // 站点自己构建不过、托管停派任务的：不干等明天的体检，隔 3 小时再体检一次（不用 AI），过了就接着派
                     if !env_ok && broken_recheck_due(&load_state(&dir), now()) && start(ctx.clone(), id, "health", "schedule", None).is_ok() {
@@ -7085,24 +7141,57 @@ mod failure_notice_tests {
         let off = format!("{} 1.2.3.4（x）", crate::site_deploy::SERVER_OFFLINE);
         assert!(ship_network(&off) && !ship_network("发布失败：退出码 1"));
         let mut i = QueueItem { status: "merged".into(), merge_sha: "abc".into(), ..Default::default() };
-        set_unshipped(&mut i, &off, true, t);
+        set_unshipped(&mut i, &off, true, Vec::new(), t);
         assert!(!site_ops::deploy_stuck(&i) && !site_ops::needs_you(&i) && !failed_for_you(&i, &off));
         assert!(i.note.contains("自动再试"));
         i.updated_at = t;
         assert!(reship_due(&i, t + 1801), "安静归安静，照样会再试");
         let first = i.ship_quiet_until;
-        set_unshipped(&mut i, &off, true, t + 1800);
+        set_unshipped(&mut i, &off, true, Vec::new(), t + 1800);
         assert_eq!(i.ship_quiet_until, first, "再失败不往后推");
         let mut late = i.clone();
-        set_unshipped(&mut late, &off, true, t);
+        set_unshipped(&mut late, &off, true, Vec::new(), t);
         late.ship_quiet_until = t - 1;
         assert!(site_ops::needs_you(&late), "几个小时还没好就叫你");
         // 换成别的原因、或者没有托管会去再试：马上叫你
-        set_unshipped(&mut i, "发布失败：退出码 1", false, t);
+        set_unshipped(&mut i, "发布失败：退出码 1", false, Vec::new(), t);
         assert!(site_ops::needs_you(&i));
         i.ship_quiet_until = 0;
-        set_unshipped(&mut i, &off, false, t);
+        set_unshipped(&mut i, &off, false, Vec::new(), t);
         assert!(site_ops::needs_you(&i) && !i.note.contains("自动再试"));
+    }
+
+    #[test]
+    fn repeated_failures_back_off_until_the_file_is_fixed() {
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("key");
+        let env = || crate::machine_env::stamps(&[key.clone()]);
+        let e = format!("发布失败：退出码 2\nSSH key not found: {}", key.display());
+        let mut i = QueueItem { status: "merged".into(), merge_sha: "abc".into(), updated_at: 0, ..Default::default() };
+        set_unshipped(&mut i, &e, false, env(), 0);
+        assert!(reship_due(&i, 1801) && site_ops::needs_you(&i));
+        assert!(i.note.contains("在这台电脑上处理") && !i.note.contains("退出码"));
+        set_unshipped(&mut i, &e, false, env(), 0);
+        set_unshipped(&mut i, &e, false, env(), 0);
+        assert!(!reship_due(&i, 7200) && reship_due(&i, 7201), "第三次隔两小时");
+        for _ in 0..40 {
+            set_unshipped(&mut i, &e, false, env(), 0);
+        }
+        assert!(!reship_due(&i, 28_800) && reship_due(&i, 28_801), "最多隔 8 小时");
+        std::fs::write(&key, "k").unwrap();
+        assert!(reship_due(&i, 60), "补上了密钥：马上试");
+    }
+
+    #[test]
+    fn marks_judged_harmless_before_shipping_are_not_raised_again() {
+        let note = "internal/web/learn/a.zh.html：正文里像是混进了内部说明或占位（「待补充」），留给你确认".to_string();
+        let q = |leftover: f64| crate::jev_checks::PageQuality { leftover, ..Default::default() };
+        let item = |g: Vec<String>, v: &str, qs: Vec<crate::jev_checks::PageQuality>| QueueItem { gate_notes: g, verdict: v.into(), quality: qs, ..Default::default() };
+        assert_eq!(reviewed_marks(&item(vec![note.clone()], "auto", vec![q(0.22), q(0.15)])), vec!["待补充"]);
+        assert!(reviewed_marks(&item(vec![note.clone()], "auto", vec![q(0.15), q(0.9)])).is_empty(), "有一页说混进了");
+        assert!(reviewed_marks(&item(vec![note.clone()], "auto", vec![])).is_empty(), "没判过");
+        assert_eq!(reviewed_marks(&item(vec![], &note, vec![])), vec!["待补充"], "问过你、你确认的");
+        assert!(reviewed_marks(&item(vec!["a.md：别的".into()], "auto", vec![q(0.1)])).is_empty());
     }
 
     #[test]

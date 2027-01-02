@@ -50,6 +50,8 @@ pub struct Spec {
     pub only_new: bool,
     /// 上线前这些页面内容的指纹（路径 → `page_sig`）：上线后变了，说明新版本已经在线上
     pub before_sig: std::collections::HashMap<String, u64>,
+    /// 上线前已经看过、没问题的内部痕迹标记：不再报
+    pub reviewed: Vec<String>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -350,7 +352,7 @@ pub async fn run(spec: &Spec, job: &Job, patient: bool) -> Report {
         }
         let p = path_of(u);
         let main = spec.new_pages.iter().chain(&spec.primary).any(|x| same_page(x, u));
-        let mut issues = page_issues(f, u, main);
+        let mut issues = page_issues(f, u, main, &spec.reviewed);
         let is_new = spec.new_pages.iter().any(|x| same_page(x, u));
         let unknown = caused_by_this(spec, &p, is_new, &mut issues);
         if !unknown.is_empty() {
@@ -456,7 +458,7 @@ fn tags<'a>(html: &'a str, name: &str) -> Vec<&'a str> {
 }
 
 /// 一个页面的 SEO 基本项和内部痕迹问题。`main`：这条任务本身要改的页面 / 新页面，另外查 noindex 和 canonical。
-fn page_issues(f: &Fetched, u: &str, main: bool) -> Vec<String> {
+fn page_issues(f: &Fetched, u: &str, main: bool, reviewed: &[String]) -> Vec<String> {
     let mut issues = Vec::new();
     if html_title(&f.body).is_empty() {
         issues.push("没有标题".to_string());
@@ -473,7 +475,7 @@ fn page_issues(f: &Fetched, u: &str, main: bool) -> Vec<String> {
     if main && !canon.is_empty() && !same_page(&canon, &landed) {
         issues.push(format!("canonical 指向了 {canon}"));
     }
-    if let Some(m) = crate::managed::leak_marker(&block_text(&f.body)) {
+    if let Some(m) = crate::managed::leak_marker_except(&block_text(&f.body), reviewed) {
         issues.push(format!("页面里有内部痕迹「{m}」"));
     }
     issues
@@ -523,7 +525,7 @@ pub async fn snapshot(spec: &Spec) -> (std::collections::HashMap<String, Vec<Str
         sigs.insert(path_of(u), page_sig(&f.body));
         let checkable = !hidden_page(&f.body) && is_html(&f.body);
         let main = spec.primary.iter().any(|x| same_page(x, u));
-        out.insert(path_of(u), if checkable { page_issues(&f, u, main) } else { Vec::new() });
+        out.insert(path_of(u), if checkable { page_issues(&f, u, main, &spec.reviewed) } else { Vec::new() });
     }
     // 新页面只记指纹（问题不记：新页面的问题都算这次改动的）。上线前不存在记 0；
     // 有的站不存在的网址也返回首页的内容，那就记下那份内容，上线后不一样了才算新页面到了

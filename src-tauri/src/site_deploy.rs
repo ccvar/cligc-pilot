@@ -1337,6 +1337,42 @@ pub fn same_failure_in(a: &str, a_dir: &Path, b: &str, b_dir: &Path) -> bool {
     same_failure(&strip(a, a_dir), &strip(b, b_dir))
 }
 
+/// 合并前空跑停下的地方，是不是真发布时也会停（不是断网空跑才有的限制）。是就返回原因：再合并也发不出去，要先在本机处理。
+/// - 上一次真发布就停在同一个地方；
+/// - 这个站还没发布成功过，报错又点名了这台电脑上的文件（密钥权限不对、缺密钥文件）。
+/// 发布成功过的站（最近一次是成功的）空跑一直停在这：只是空跑的限制，不算
+pub fn stuck_for_real(site: &Site, site_dir: &Path, err: &str) -> Option<String> {
+    let root = crate::sites::build_root(site_dir);
+    let hist = load_history(site_dir);
+    let again = hist.first().is_some_and(|r| !r.ok && same_stop(&r.error, err, &root));
+    let never = !hist.iter().any(|r| r.ok) && !machine_files(site, site_dir, err).is_empty();
+    (again || never).then(|| format!("{STUCK_HERE}{}", crate::machine_env::reason(err)))
+}
+
+/// 发布脚本还没连服务器就停了，原因在这台电脑上
+pub const STUCK_HERE: &str = "发布脚本在这台电脑上就停了：";
+
+/// 报错里点名的、站点代码之外的本机文件
+pub fn machine_files(site: &Site, site_dir: &Path, err: &str) -> Vec<PathBuf> {
+    let root = crate::sites::build_root(site_dir);
+    let main = crate::site_git::code_dir(site, None).unwrap_or_else(|_| root.clone());
+    crate::machine_env::named_files(err, &[&root, &main])
+}
+
+/// 空跑和真发布的检出目录不一样：目录里的路径只比文件名
+fn same_stop(a: &str, b: &str, root: &Path) -> bool {
+    let root = root.to_string_lossy().to_string();
+    let norm = |s: &str| {
+        s.lines()
+            .filter(|l| !l.contains("退出码 "))
+            .map(|l| l.split_whitespace().map(|w| if w.contains(&root) { format!("<dir>/{}", w.rsplit('/').next().unwrap_or("")) } else { w.to_string() }).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let (a, b) = (norm(a), norm(b));
+    !a.trim().is_empty() && same_failure(&a, &b)
+}
+
 pub fn same_failure(a: &str, b: &str) -> bool {
     let norm = |s: &str| -> Vec<String> {
         let lines: Vec<String> = s
@@ -1509,6 +1545,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dry_run_that_would_fail_for_real_holds_the_merge() {
+        use super::*;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("sites/s");
+        std::fs::create_dir_all(&dir).unwrap();
+        let site = serde_json::from_value::<Site>(serde_json::json!({"id": "s", "name": "s", "source": "local", "local_dir": t.path(), "created_at": 0, "updated_at": 0})).unwrap();
+        let key = format!("Other users can read this key. Run: chmod 600 '{}/env-x/id_rsa.pem'", std::env::var("HOME").unwrap());
+        let dry = |e: &str| format!("发布脚本上传前的检查没过（合并前空跑）：退出码 2\n{e}");
+        let save = |r: &[(bool, String)]| {
+            let _ = std::fs::remove_file(history_path(&dir));
+            for (ok, error) in r {
+                push_history(&dir, &DeployRecord { ok: *ok, error: error.clone(), ..Default::default() });
+            }
+        };
+        let root = crate::sites::build_root(&dir);
+        let missing = |id: &str| format!("Missing {}/work/{id}/data/snapshot.json", root.display());
+        // 从没发布成功过：点名了本机文件就停；只是检出的目录里缺东西，说不准，照旧往下走
+        save(&[]);
+        assert!(stuck_for_real(&site, &dir, &dry(&key)).unwrap().starts_with(STUCK_HERE));
+        assert!(stuck_for_real(&site, &dir, &dry(&missing("a"))).is_none());
+        // 一直发布得出去的站，空跑停在哪都只是空跑的限制
+        save(&[(true, String::new())]);
+        assert!(stuck_for_real(&site, &dir, &dry(&key)).is_none());
+        // 上次真发布就停在同一处（检出目录不同不算区别）；停在别处的不算
+        save(&[(true, String::new()), (false, format!("发布失败：退出码 1\n{}", missing("b")))]);
+        assert!(stuck_for_real(&site, &dir, &dry(&missing("a"))).is_some());
+        assert!(stuck_for_real(&site, &dir, &dry("i18n: 6 problem(s)")).is_none());
+    }
 
     #[test]
     fn network_blips_are_told_apart_from_real_upload_errors() {

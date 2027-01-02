@@ -51,6 +51,13 @@ pub struct PageQuality {
     pub answer_slotted: bool,
 }
 
+impl PageQuality {
+    /// 判断模型认为这一页没混进写给编辑或 AI 的话
+    pub fn reads_clean(&self) -> bool {
+        self.leftover < MAX_LEFTOVER
+    }
+}
+
 /// 正文里数据位（〔…〕）占到这个比例算数据页。excxf 的币对比较页（Go 模板 + 代码里的多语种句子）判出来
 /// 「回答问题」1.5、「信息量」1.1 被拦，答案、例子、费率差全在〔数据〕里；同一页在本地跑起来、数值填好后
 /// 再判是 3.0 / 2.8。手写的页面偶尔插个站名、日期，占比在几个百分点以内
